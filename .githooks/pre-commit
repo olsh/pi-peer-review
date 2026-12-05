@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+# Tests create separate repositories; do not export the invoking Git index/dir.
+unset $(git rev-parse --local-env-vars)
+npm run static </dev/null

@@ -4,16 +4,28 @@
   "private": true,
   "type": "module",
   "description": "Independent Pi code review and evidence-based debate before Git push",
-  "keywords": ["pi-package"],
+  "keywords": [
+    "pi-package"
+  ],
   "license": "Apache-2.0",
   "repository": "git+https://github.com/olsh/pi-peer-review.git",
-  "engines": { "node": ">=22.19.0" },
-  "pi": { "extensions": ["./src/extension.ts"] },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "pi": {
+    "extensions": [
+      "./src/extension.ts"
+    ]
+  },
   "scripts": {
-    "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test",
+    "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test \"test/*.test.ts\"",
     "typecheck": "tsc --noEmit",
-    "lint": "biome lint src test",
-    "check": "npm run typecheck && npm run lint && npm test"
+    "lint": "biome lint src test && eslint src test --max-warnings=0",
+    "check": "npm run static && npm test",
+    "format": "biome format --write src test fixtures eslint.config.js",
+    "format:check": "biome format src test fixtures eslint.config.js",
+    "static": "npm run format:check && npm run typecheck && npm run lint",
+    "hooks:install": "git config --local core.hooksPath .githooks"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",
@@ -27,7 +39,9 @@
     "@earendil-works/pi-ai": "1.8.0",
     "@earendil-works/pi-coding-agent": "1.8.0",
     "@types/node": "^22.19.0",
+    "eslint": "^10.16.0",
     "typebox": "1.1.36",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.74.0"
   }
 }

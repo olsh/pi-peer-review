@@ -1,0 +1,93 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import {
+	git,
+	scope,
+	lock,
+	diff,
+	replay,
+	same,
+	intercept,
+	type Intent,
+} from "../src/git.ts";
+const intent: Intent = {
+	remote: "origin",
+	src: "HEAD",
+	dst: "reviewed",
+	upstream: true,
+};
+await test("local bare remote: exact approval, multiple commits, races, upstream and locks", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "pi review git "));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	process.env.GIT_CONFIG_GLOBAL = join(dir, "empty");
+	process.env.GIT_CONFIG_NOSYSTEM = "1";
+	const work = join(dir, "work"),
+		remote = join(dir, "bare");
+	await mkdir(work);
+	await git(dir, ["init", "--bare", remote]);
+	const g = (...a: string[]) => git(work, a);
+	await g("init", "-b", "main");
+	await g("config", "user.name", "Test");
+	await g("config", "user.email", "test@example.invalid");
+	await g("remote", "add", "origin", remote);
+	const commit = async (file: string) => {
+		await writeFile(join(work, file), `${file}\n`);
+		await g("add", file);
+		await g("commit", "-m", file);
+	};
+	await commit("original");
+	await commit("second");
+	const release = await lock(work);
+	await assert.rejects(lock(work));
+	await release();
+	await assert.rejects(scope(work, { upstream: false }));
+	const a = await scope(work, intent);
+	assert.match(await diff(a), /original/);
+	assert.match(await diff(a), /second/);
+	await commit("fix");
+	const b = await scope(work, intent);
+	assert.equal(same(a, b), false);
+	assert.equal(same(a, b, true), true);
+	const s = new AbortController().signal;
+	await assert.rejects(replay(a, intent, s));
+	await assert.rejects(replay(b, { ...intent, dst: "other" }, s));
+	await g("remote", "add", "other", remote);
+	await assert.rejects(replay(b, { ...intent, remote: "other" }, s));
+	assert.equal(await git(remote, ["branch", "--list"]), "");
+	assert.equal(await replay(b, intent, s), "pushed");
+	assert.equal(await git(remote, ["rev-parse", "refs/heads/reviewed"]), b.tip);
+	assert.equal(await g("config", "branch.main.merge"), "refs/heads/reviewed");
+	await commit("third");
+	await g("config", "push.default", "upstream");
+	const c = await scope(work, { upstream: false });
+	assert.equal(c.base, b.tip);
+	assert.equal(c.dest, "refs/heads/reviewed");
+	await git(remote, ["update-ref", c.dest, a.tip, b.tip]);
+	await assert.rejects(replay(c, { upstream: false }, s));
+	assert.equal(await git(remote, ["rev-parse", c.dest]), a.tip);
+	await writeFile(join(work, "dirty"), "x");
+	await assert.rejects(scope(work, intent), /stash/);
+});
+await test("shell interpretation is restricted to a standalone supported refspec", () => {
+	for (const cmd of [
+		"git push -f",
+		"git push --tags",
+		"git push origin :delete",
+		"git push origin HEAD:x && echo ok",
+		"cd elsewhere; git push",
+		"git -C x push",
+		"git push origin HEAD:x HEAD:y",
+		"git push origin '$branch'",
+	])
+		assert.equal(intercept(cmd), "unsupported", cmd);
+	assert.equal(intercept("git status"), undefined);
+	assert.deepEqual(intercept(' git.exe   push -u "origin" HEAD:topic '), {
+		remote: "origin",
+		src: "HEAD",
+		dst: "topic",
+		upstream: true,
+	});
+});
