@@ -8,7 +8,14 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { readFileSync } from "node:fs";
 import { realpath, readFile } from "node:fs/promises";
-import { relative, resolve, isAbsolute, sep } from "node:path";
+import {
+	basename,
+	dirname,
+	relative,
+	resolve,
+	isAbsolute,
+	sep,
+} from "node:path";
 import { randomUUID } from "node:crypto";
 import type { Config } from "./config.ts";
 import { changesets, git, type Scope } from "./git.ts";
@@ -86,6 +93,53 @@ export type Resources = Pick<
 	BuildSystemPromptOptions,
 	"contextFiles" | "skills"
 >;
+export async function reviewContext(
+	files: Resources["contextFiles"],
+	scope: Scope,
+	signal: AbortSignal,
+): Promise<NonNullable<Resources["contextFiles"]>> {
+	const inTree = (path: string) => {
+		const rel = relative(scope.root, path);
+		return rel &&
+			!isAbsolute(rel) &&
+			rel !== ".." &&
+			!rel.startsWith(`..${sep}`)
+			? rel.split(sep).join("/")
+			: undefined;
+	};
+	const context: NonNullable<Resources["contextFiles"]> = [];
+	for (const file of files ?? []) {
+		const path = resolve(scope.root, file.path);
+		// Check the parent when Pi loaded context via a checkout path alias,
+		// without following a symlink at the context-file path itself.
+		const rel =
+			inTree(path) ??
+			inTree(
+				resolve(
+					await realpath(dirname(path)).catch(() => dirname(path)),
+					basename(path),
+				),
+			);
+		if (!rel) {
+			context.push(file);
+			continue;
+		}
+		const entry = await git(
+			scope.root,
+			["ls-tree", scope.tip, "--", `:(literal)${rel}`],
+			signal,
+		);
+		if (!/^100(?:644|755) blob /.test(entry)) continue;
+		const content = await git(
+			scope.root,
+			["cat-file", "blob", `${scope.tip}:${rel}`],
+			signal,
+		);
+		context.push({ path: file.path, content: content.replace(/^\uFEFF/, "") });
+	}
+	return context;
+}
+
 export function reviewer(
 	ctx: ExtensionToolContext,
 	resources: Resources,

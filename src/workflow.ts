@@ -32,7 +32,7 @@ export type WorkflowEvent =
 	  };
 export interface Host {
 	snapshot(mode?: "before-fix" | "fix"): Promise<Scope>;
-	create(scope: Scope): Reviewer;
+	create(scope: Scope): Reviewer | Promise<Reviewer>;
 	patch(scope: Scope, round: number): Promise<string>;
 	finish(scope: Scope): Promise<string>;
 	note(event: WorkflowEvent): void;
@@ -187,7 +187,7 @@ export class Workflow {
 				text: `Round ${this.round} · Independent investigation`,
 			});
 			this.scope = await this.host.snapshot();
-			this.agent = this.host.create(this.scope);
+			this.agent = await this.host.create(this.scope);
 			const patch = await this.host.patch(this.scope, this.round);
 			check(
 				patch.length <= 240000,

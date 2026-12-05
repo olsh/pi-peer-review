@@ -19,7 +19,7 @@ import {
 	type Scope,
 } from "./git.ts";
 import { check } from "./protocol.ts";
-import { result, reviewer, type Resources } from "./reviewer.ts";
+import { result, reviewContext, reviewer, type Resources } from "./reviewer.ts";
 import { Workflow } from "./workflow.ts";
 import { settings } from "./ui.ts";
 import { Transcript } from "./transcript.ts";
@@ -190,14 +190,21 @@ export default function extension(pi: ExtensionAPI) {
 			r.wf = new Workflow(cfg, {
 				signal,
 				snapshot,
-				create(s: Scope) {
-					check(
-						r.live && resources,
-						"Missing live Pi tool or resource context",
-					);
+				async create(s: Scope) {
+					const live = r.live;
+					check(live && resources, "Missing live Pi tool or resource context");
+					const inheritedResources = {
+						...resources,
+						contextFiles: await reviewContext(
+							resources.contextFiles,
+							s,
+							signal,
+						),
+					};
+					signal.throwIfAborted();
 					r.agent = reviewer(
-						r.live,
-						resources,
+						live,
+						inheritedResources,
 						model,
 						cfg,
 						s,
@@ -216,7 +223,7 @@ export default function extension(pi: ExtensionAPI) {
 								transcript.activity(event);
 						},
 					);
-					r.agent.bind(r.live);
+					r.agent.bind(live);
 					return r.agent;
 				},
 				async patch(s, round) {

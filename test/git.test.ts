@@ -14,6 +14,7 @@ import {
 	intercept,
 	type Intent,
 } from "../src/git.ts";
+import { reviewContext } from "../src/reviewer.ts";
 const intent: Intent = {
 	remote: "origin",
 	src: "HEAD",
@@ -82,8 +83,25 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	await writeFile(join(work, "original"), "staged-only\n");
 	await g("add", "original");
 	await writeFile(join(work, "original"), "unstaged-only\n");
+	await writeFile(join(work, "AGENTS.md"), "untracked instructions\n");
 	const status = await g("status", "--porcelain");
 	const dirty = await scope(work, intent);
+	const external = {
+		path: join(dir, "AGENTS.md"),
+		content: "inherited instructions",
+	};
+	assert.deepEqual(
+		await reviewContext(
+			[
+				external,
+				{ path: join(work, "original"), content: "unstaged-only" },
+				{ path: join(work, "AGENTS.md"), content: "untracked instructions" },
+			],
+			dirty,
+			s,
+		),
+		[external, { path: join(work, "original"), content: "original" }],
+	);
 	assert.doesNotMatch(await diff(dirty), /(?:untracked|staged|unstaged)-only/);
 	assert.equal(await replay(dirty, intent, s), "pushed");
 	assert.equal(await git(remote, ["rev-parse", dirty.dest]), c.tip);
