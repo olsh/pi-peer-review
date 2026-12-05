@@ -86,6 +86,34 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	await g("update-ref", "-d", "refs/remotes/origin/reviewed");
 	await g("fetch", "origin");
 	await commit("third");
+
+	// A destination created at an advanced main must not prevent review of the
+	// pending topic patch, but the extension must not overwrite that destination.
+	await g("switch", "-c", "diverged", b.tip);
+	await commit("remote-only");
+	await g("push", "other", "HEAD:refs/heads/diverged");
+	await g("switch", "main");
+	const divergentIntent = {
+		...intent,
+		remote: "other",
+		dst: "refs/heads/diverged",
+	};
+	const divergent = await scope(work, divergentIntent);
+	assert.notEqual(divergent.old, b.tip);
+	assert.equal(divergent.base, b.tip);
+	const pending = await diff(divergent);
+	assert.match(pending, /\+third/);
+	assert.doesNotMatch(pending, /remote-only/);
+	assert.equal(
+		await diff(await scope(work, undefined, s, "other/diverged")),
+		pending,
+	);
+	await assert.rejects(
+		replay(divergent, divergentIntent, s),
+		/would not fast-forward/,
+	);
+	assert.equal(await git(remote, ["rev-parse", divergent.dest]), divergent.old);
+
 	await g("config", "push.default", "upstream");
 	const c = await scope(work, { upstream: false });
 	assert.equal(c.base, b.tip);
@@ -95,16 +123,13 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	try {
 		assert.deepEqual(await scope(work, { upstream: false }), c);
 		assert.match(await diff(c), /\+third/);
-		await assert.rejects(replay(c, { upstream: false }, s), /ls-remote/);
+		await assert.rejects(replay(c, { upstream: false }, s), /Git push failed/);
 	} finally {
 		await rename(offline, remote);
 	}
 	await git(remote, ["update-ref", c.dest, a.tip, b.tip]);
 	assert.deepEqual(await scope(work, { upstream: false }), c);
-	await assert.rejects(
-		replay(c, { upstream: false }, s),
-		/differs from the local tracking ref/,
-	);
+	await assert.rejects(replay(c, { upstream: false }, s), /Git push failed/);
 	assert.equal(await git(remote, ["rev-parse", c.dest]), a.tip);
 	await g("fetch", "origin");
 	await writeFile(join(work, "dirty"), "untracked-only\n");

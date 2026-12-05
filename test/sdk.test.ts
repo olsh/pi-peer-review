@@ -482,6 +482,34 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		const push = call("bash", {
 			command: "git push origin HEAD:refs/heads/reviewed",
 		});
+		await g("config", "remote.origin.pushOption", "ci.skip");
+		primary.setResponses([
+			push,
+			exchange({}),
+			reply("Reviewed without pushing."),
+		]);
+		let reviewedWithoutPushPlan = false;
+		peer.setResponses([
+			(ctx) => {
+				assert.match(JSON.stringify(ctx), /\+better/);
+				reviewedWithoutPushPlan = true;
+				return verdict();
+			},
+		]);
+		await session.prompt(
+			"Review even if the configured push cannot be replayed",
+		);
+		assert.equal(reviewedWithoutPushPlan, true);
+		assert.match(
+			notifications.at(-1) ?? "",
+			/completed[\s\S]+Push: not attempted[\s\S]+Configured push refspecs\/options unsupported/,
+		);
+		assert.equal(
+			await git(remote, ["rev-parse", "refs/heads/reviewed"]),
+			final,
+		);
+		await g("config", "--unset", "remote.origin.pushOption");
+
 		primary.setResponses([
 			push,
 			exchange({}),
@@ -492,7 +520,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			),
 			push,
 			(ctx) => {
-				assert.match(JSON.stringify(ctx), /Review failed this turn/);
+				assert.match(JSON.stringify(ctx), /Do not retry automatically/);
 				return reply("Stopped after review failure.");
 			},
 		]);

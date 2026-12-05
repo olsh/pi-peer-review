@@ -149,6 +149,17 @@ async function emptyTree(cwd: string, signal?: AbortSignal) {
 		? "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
 		: "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 }
+// Select the pending patch, without requiring the destination to be an ancestor.
+async function reviewBase(
+	root: string,
+	tip: string,
+	ref: string,
+	signal?: AbortSignal,
+) {
+	const fork =
+		ref && (await localGit(root, ["merge-base", ref, tip], signal, true));
+	return fork || (await emptyTree(root, signal));
+}
 export async function scope(
 	cwd: string,
 	i: Intent | undefined,
@@ -164,10 +175,6 @@ export async function scope(
 	check(source.startsWith("refs/heads/"), "A checked-out branch is required");
 	const name = branch(source),
 		tip = await g(["rev-parse", "--verify", source]);
-	check(
-		(await g(["rev-parse", "--is-shallow-repository"])) === "false",
-		"Shallow history is unsupported",
-	);
 	const common = {
 		root,
 		source,
@@ -180,14 +187,18 @@ export async function scope(
 	};
 	if (!i) {
 		if (manualBase) check(simple.test(manualBase), "Invalid base ref");
-		const upstream = await g(["for-each-ref", "--format=%(upstream)", source]);
-		return {
-			...common,
-			base:
-				manualBase || upstream
-					? await g(["merge-base", tip, manualBase || upstream])
-					: await emptyTree(root, signal),
-		};
+		const ref =
+			manualBase || (await g(["for-each-ref", "--format=%(upstream)", source]));
+		const oid = ref
+			? await localGit(
+					root,
+					["rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
+					signal,
+					true,
+				)
+			: "";
+		check(!manualBase || oid, "Review base not found in this checkout");
+		return { ...common, base: await reviewBase(root, tip, oid, signal) };
 	}
 	check(
 		!i.dst || i.dst.startsWith("refs/heads/"),
@@ -266,17 +277,12 @@ export async function scope(
 				true,
 			)
 		: "";
-	if (old)
-		check(
-			(await localGit(root, ["merge-base", old, tip], signal, true)) === old,
-			"Local destination tracking ref is not an ancestor of HEAD; reconcile it first",
-		);
 	return {
 		...common,
 		remote,
 		dest,
 		old,
-		base: old || (await emptyTree(root, signal)),
+		base: await reviewBase(root, tip, old, signal),
 		endpoint: fingerprint(endpoint),
 		upstream: i.upstream,
 	};
@@ -367,19 +373,20 @@ export async function replay(s: Scope, i: Intent, signal: AbortSignal) {
 		same(s, await scope(s.root, i, signal)),
 		"Outgoing state changed before push",
 	);
-	const endpoint = await pushEndpoint(s.root, s.remote, signal);
-	check(fingerprint(endpoint) === s.endpoint, "Push endpoint changed");
-	const refs = await git(
-		s.root,
-		["ls-remote", "--refs", "--", endpoint, s.dest],
-		signal,
+	check(
+		!s.old || s.base === s.old,
+		"Review finished, but this push would not fast-forward. Update your branch before pushing; nothing was pushed.",
 	);
 	check(
-		refs === (s.old ? `${s.old}\t${s.dest}` : ""),
-		"Remote branch differs from the local tracking ref; fetch and retry the review",
+		(await localGit(
+			s.root,
+			["rev-parse", "--is-shallow-repository"],
+			signal,
+		)) === "false",
+		"Review finished, but a shallow checkout cannot authorize an automatic push.",
 	);
 	signal.throwIfAborted();
-	// The explicit lease is a compare-and-swap, NOT permission to overwrite history: scope() proved old <= tip.
+	// If old exists it is the reviewed merge base, so the lease only guards against races.
 	// An immutable source OID also prevents a concurrent local commit from hitching a ride.
 	await git(
 		s.root,
