@@ -8,7 +8,7 @@ import { Type } from "typebox";
 import { defaults, load, modelFor, type TranscriptLogLevel } from "./config.ts";
 import {
 	diff,
-	git,
+	localGit as git,
 	intercept,
 	lock,
 	replay,
@@ -349,7 +349,7 @@ export default function extension(pi: ExtensionAPI) {
 			}
 			if (i === "unsupported")
 				throw new Error(
-					"Push blocked: use a standalone git push [remote [branch[:destination]]] from the repository, not a wrapper, compound command, or unsupported flag",
+					"Push blocked: use a standalone git push [remote [branch[:refs/heads/destination]]] from the repository, not a wrapper, compound command, or unsupported flag",
 				);
 			return await start(ctx, i, undefined, operator);
 		} catch (e) {

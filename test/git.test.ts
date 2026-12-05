@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 import {
 	git,
+	localGit,
 	scope,
 	scopeStats,
 	lock,
@@ -18,7 +20,7 @@ import { reviewContext } from "../src/reviewer.ts";
 const intent: Intent = {
 	remote: "origin",
 	src: "HEAD",
-	dst: "reviewed",
+	dst: "refs/heads/reviewed",
 	upstream: true,
 };
 await test("local bare remote: exact approval, multiple commits, races, upstream and locks", async (t) => {
@@ -46,6 +48,10 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	await assert.rejects(lock(work));
 	await release();
 	await assert.rejects(scope(work, { upstream: false }));
+	await assert.rejects(
+		scope(work, { ...intent, dst: "reviewed" }),
+		/explicit refs\/heads/,
+	);
 	await g("config", "--add", "remote.origin.pushOption", "ci.skip");
 	await assert.rejects(scope(work, intent), /options/);
 	await g("config", "--unset-all", "remote.origin.pushOption");
@@ -64,13 +70,21 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	assert.equal(same(a, b, true), true);
 	const s = new AbortController().signal;
 	await assert.rejects(replay(a, intent, s));
-	await assert.rejects(replay(b, { ...intent, dst: "other" }, s));
+	await assert.rejects(replay(b, { ...intent, dst: "refs/heads/other" }, s));
 	await g("remote", "add", "other", remote);
 	await assert.rejects(replay(b, { ...intent, remote: "other" }, s));
 	assert.equal(await git(remote, ["branch", "--list"]), "");
 	assert.equal(await replay(b, intent, s), "pushed");
 	assert.equal(await git(remote, ["rev-parse", "refs/heads/reviewed"]), b.tip);
 	assert.equal(await g("config", "branch.main.merge"), "refs/heads/reviewed");
+	await g(
+		"config",
+		"--replace-all",
+		"remote.origin.fetch",
+		"+refs/heads/reviewed:refs/remotes/origin/upstream-main",
+	);
+	await g("update-ref", "-d", "refs/remotes/origin/reviewed");
+	await g("fetch", "origin");
 	await commit("third");
 	await g("config", "push.default", "upstream");
 	const c = await scope(work, { upstream: false });
@@ -125,6 +139,49 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	);
 	assert.equal(await g("status", "--porcelain"), status);
 });
+await test("local Git reads do not fetch missing promised blobs even without the lazy-fetch flag", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "pi review partial "));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const remote = join(dir, "remote"),
+		work = join(dir, "work"),
+		partial = join(dir, "partial");
+	await git(dir, ["init", "--bare", remote]);
+	await git(remote, ["config", "uploadpack.allowFilter", "true"]);
+	await git(dir, ["init", "-b", "main", work]);
+	await writeFile(join(work, "value"), "promised content\n");
+	await git(work, ["add", "value"]);
+	await git(work, [
+		"-c",
+		"user.name=Test",
+		"-c",
+		"user.email=test@example.invalid",
+		"commit",
+		"-m",
+		"initial",
+	]);
+	await git(work, ["push", remote, "main"]);
+	await git(dir, [
+		"clone",
+		"--branch",
+		"main",
+		"--no-checkout",
+		"--filter=blob:none",
+		pathToFileURL(remote).href,
+		partial,
+	]);
+	const blob = await git(work, ["rev-parse", "HEAD:value"]);
+	const args = ["cat-file", "blob", blob];
+	const legacy = { GIT_NO_LAZY_FETCH: undefined };
+	await assert.rejects(
+		localGit(partial, args, undefined, false, legacy),
+		/cat-file/,
+	);
+	assert.equal(
+		await git(partial, args, undefined, false, legacy),
+		"promised content",
+	);
+});
+
 await test("scope statistics count commits and the net diff (including renamed and binary files)", async (t) => {
 	const work = await mkdtemp(join(tmpdir(), "pi review stats "));
 	t.after(() => rm(work, { recursive: true, force: true }));

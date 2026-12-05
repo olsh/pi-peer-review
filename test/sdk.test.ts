@@ -170,7 +170,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		),
 	]);
 	primary.setResponses([
-		call("bash", { command: "git push -u origin HEAD:reviewed" }),
+		call("bash", { command: "git push -u origin HEAD:refs/heads/reviewed" }),
 		async (ctx) => {
 			assert.ok(JSON.stringify(ctx).includes("investigation"));
 			assert.equal(footerStatus, "PR (test) 1/3");
@@ -471,13 +471,17 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		await writeFile(join(work, "scratch"), "UNTRACKED_ONLY\n");
 		await writeFile(join(work, ".gitattributes"), "value -diff\n");
 		await g("add", ".gitattributes");
+		await writeFile(join(work, ".diff-order"), "value\n");
+		await g("config", "diff.orderFile", ".diff-order");
 		const outgoing = await g("rev-parse", "HEAD");
 		assert.match(
 			await g("diff", final, outgoing, "--", "value"),
 			/Binary files/,
 		);
 		const status = await g("status", "--porcelain");
-		const push = call("bash", { command: "git push origin HEAD:reviewed" });
+		const push = call("bash", {
+			command: "git push origin HEAD:refs/heads/reviewed",
+		});
 		primary.setResponses([
 			push,
 			exchange({}),

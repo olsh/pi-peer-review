@@ -18,7 +18,12 @@ import {
 } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { Config } from "./config.ts";
-import { changesets, committedGit, git, type Scope } from "./git.ts";
+import {
+	changesets,
+	committedGit,
+	localGit as git,
+	type Scope,
+} from "./git.ts";
 import { check, integer, string } from "./protocol.ts";
 const rubric = readFileSync(
 	new URL("../docs/vendor/rubric.md", import.meta.url),
@@ -260,15 +265,8 @@ export function reviewer(
 				await committedGit(
 					scope.root,
 					commit,
-					[
-						"show",
-						"--no-ext-diff",
-						"--no-textconv",
-						"--no-color",
-						"--format=medium",
-						commit,
-						"--",
-					],
+					"show",
+					["--format=medium", commit, "--"],
 					s,
 				),
 			);

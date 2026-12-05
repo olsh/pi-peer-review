@@ -36,9 +36,13 @@ export async function git(
 		);
 	}
 }
+// An empty transport allowlist also blocks lazy fetches on older Git versions.
+export const localGit: typeof git = (cwd, args, signal, absent, env) =>
+	git(cwd, args, signal, absent, { ...env, GIT_ALLOW_PROTOCOL: "" });
+
 export async function lock(cwd: string) {
 	const common = await realpath(
-		resolve(cwd, await git(cwd, ["rev-parse", "--git-common-dir"])),
+		resolve(cwd, await localGit(cwd, ["rev-parse", "--git-common-dir"])),
 	);
 	const path = resolve(common, "pi-peer-review.lock");
 	try {
@@ -90,7 +94,36 @@ export interface Scope {
 	upstream: boolean;
 }
 const config = (root: string, key: string, s?: AbortSignal) =>
-	git(root, ["config", "--get-all", key], s, true);
+	localGit(root, ["config", "--get-all", key], s, true);
+
+function trackingRef(fetch: string, dest: string) {
+	const mapped = new Set<string>();
+	for (const spec of fetch.split(/\r?\n/)) {
+		const [pattern, local] = spec.replace(/^[+^]/, "").split(":");
+		const star = pattern.indexOf("*");
+		let capture = "";
+		if (star === -1) {
+			if (pattern !== dest) continue;
+		} else {
+			const prefix = pattern.slice(0, star),
+				suffix = pattern.slice(star + 1);
+			if (
+				dest.length < prefix.length + suffix.length ||
+				!dest.startsWith(prefix) ||
+				!dest.endsWith(suffix)
+			)
+				continue;
+			capture = dest.slice(prefix.length, dest.length - suffix.length);
+		}
+		if (spec.startsWith("^")) return undefined;
+		if (local) mapped.add(local.replace("*", capture));
+	}
+	check(
+		mapped.size < 2,
+		"Multiple local tracking refs for the push destination",
+	);
+	return [...mapped][0];
+}
 const branch = (v: string) => v.replace(/^refs\/heads\//, "");
 const fingerprint = (endpoint: string) =>
 	createHash("sha256").update(endpoint).digest("hex");
@@ -99,7 +132,7 @@ async function pushEndpoint(
 	remote: string,
 	signal?: AbortSignal,
 ) {
-	const endpoint = await git(
+	const endpoint = await localGit(
 		root,
 		["remote", "get-url", "--push", "--all", remote],
 		signal,
@@ -108,8 +141,11 @@ async function pushEndpoint(
 	return endpoint;
 }
 async function emptyTree(cwd: string, signal?: AbortSignal) {
-	return (await git(cwd, ["rev-parse", "--show-object-format"], signal)) ===
-		"sha256"
+	return (await localGit(
+		cwd,
+		["rev-parse", "--show-object-format"],
+		signal,
+	)) === "sha256"
 		? "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
 		: "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 }
@@ -120,9 +156,9 @@ export async function scope(
 	manualBase?: string,
 ): Promise<Scope> {
 	const root = await realpath(
-		await git(cwd, ["rev-parse", "--show-toplevel"], signal),
+		await localGit(cwd, ["rev-parse", "--show-toplevel"], signal),
 	);
-	const g = (a: string[]) => git(root, a, signal),
+	const g = (a: string[]) => localGit(root, a, signal),
 		conf = (k: string) => config(root, k, signal);
 	const source = await g(["symbolic-ref", "HEAD"]);
 	check(source.startsWith("refs/heads/"), "A checked-out branch is required");
@@ -153,6 +189,10 @@ export async function scope(
 					: await emptyTree(root, signal),
 		};
 	}
+	check(
+		!i.dst || i.dst.startsWith("refs/heads/"),
+		"Use an explicit refs/heads/... destination after the colon",
+	);
 	check(
 		!i.src || i.src === source || i.src === name || i.src === "HEAD",
 		"Only the checked-out branch can be remediated",
@@ -192,11 +232,7 @@ export async function scope(
 		check(!v || ["no", "false", "off", "0"].includes(v), `Unsupported ${k}`);
 	}
 	const merge = await conf(`branch.${name}.merge`);
-	let dest = i.dst ? `refs/heads/${branch(i.dst)}` : source;
-	check(
-		!i.dst?.startsWith("refs/") || i.dst.startsWith("refs/heads/"),
-		"Only branch destinations supported",
-	);
+	let dest = i.dst || source;
 	if (!i.src) {
 		const mode = (await conf("push.default")) || "simple";
 		check(
@@ -220,16 +256,19 @@ export async function scope(
 	await g(["check-ref-format", dest]);
 	// Use local tracking data for the review. The destination is verified only
 	// after review; stale cache entries cannot authorize transmission.
-	const tracking = `refs/remotes/${remote}/${branch(dest)}`;
-	const old = await git(
-		root,
-		["rev-parse", "--verify", "--quiet", tracking],
-		signal,
-		true,
-	);
+	const tracking = trackingRef(await conf(`remote.${remote}.fetch`), dest);
+	if (tracking) await g(["check-ref-format", tracking]);
+	const old = tracking
+		? await localGit(
+				root,
+				["rev-parse", "--verify", "--quiet", tracking],
+				signal,
+				true,
+			)
+		: "";
 	if (old)
 		check(
-			(await g(["merge-base", old, tip])) === old,
+			(await localGit(root, ["merge-base", old, tip], signal, true)) === old,
 			"Local destination tracking ref is not an ancestor of HEAD; reconcile it first",
 		);
 	return {
@@ -256,7 +295,7 @@ export async function changesets(
 	signal?: AbortSignal,
 ) {
 	const range = await commitRange(s, signal);
-	return git(
+	return localGit(
 		s.root,
 		["log", "--format=%H %s", `--skip=${offset}`, "-100", range, "--"],
 		signal,
@@ -265,34 +304,40 @@ export async function changesets(
 export async function committedGit(
 	root: string,
 	tree: string,
+	command: "diff" | "show",
 	args: string[],
 	signal?: AbortSignal,
 ) {
-	const dir = await git(root, ["rev-parse", "--absolute-git-dir"], signal);
+	const dir = await localGit(root, ["rev-parse", "--absolute-git-dir"], signal);
 	// Run without a checkout or index. Newer Git reads committed attributes via
 	// the environment; older Git ignores it and uses normal binary detection.
-	return git(dir, ["--bare", ...args], signal, false, {
-		GIT_DIR: dir,
-		GIT_WORK_TREE: undefined,
-		GIT_INDEX_FILE: resolve(tmpdir(), `pi-peer-review-${randomUUID()}.index`),
-		GIT_ATTR_SOURCE: tree,
-	});
+	return localGit(
+		dir,
+		[
+			"--bare",
+			command,
+			"--no-ext-diff",
+			"--no-textconv",
+			"--no-color",
+			"-O/dev/null",
+			...args,
+		],
+		signal,
+		false,
+		{
+			GIT_DIR: dir,
+			GIT_WORK_TREE: undefined,
+			GIT_INDEX_FILE: resolve(tmpdir(), `pi-peer-review-${randomUUID()}.index`),
+			GIT_ATTR_SOURCE: tree,
+		},
+	);
 }
 const committedDiff = (s: Scope, options: string[], signal?: AbortSignal) =>
 	committedGit(
 		s.root,
 		s.tip,
-		[
-			"diff",
-			"--no-ext-diff",
-			"--no-textconv",
-			"--no-color",
-			"--submodule=short",
-			...options,
-			s.base,
-			s.tip,
-			"--",
-		],
+		"diff",
+		["--submodule=short", ...options, s.base, s.tip, "--"],
 		signal,
 	);
 
@@ -302,7 +347,7 @@ export const diff = (s: Scope, signal?: AbortSignal) =>
 export async function scopeStats(s: Scope, signal?: AbortSignal) {
 	const [count, numstat] = await Promise.all([
 		commitRange(s, signal).then((range) =>
-			git(s.root, ["rev-list", "--count", range, "--"], signal),
+			localGit(s.root, ["rev-list", "--count", range, "--"], signal),
 		),
 		committedDiff(s, ["--numstat"], signal),
 	]);
@@ -324,22 +369,10 @@ export async function replay(s: Scope, i: Intent, signal: AbortSignal) {
 	);
 	const endpoint = await pushEndpoint(s.root, s.remote, signal);
 	check(fingerprint(endpoint) === s.endpoint, "Push endpoint changed");
-	const shortDest = i.dst && !i.dst.startsWith("refs/") ? i.dst : undefined;
 	const refs = await git(
 		s.root,
-		[
-			"ls-remote",
-			"--refs",
-			"--",
-			endpoint,
-			s.dest,
-			...(shortDest ? [`refs/tags/${shortDest}`] : []),
-		],
+		["ls-remote", "--refs", "--", endpoint, s.dest],
 		signal,
-	);
-	check(
-		!shortDest || !refs.includes(`\trefs/tags/${shortDest}`),
-		"Ambiguous short destination; specify refs/heads/... explicitly",
 	);
 	check(
 		refs === (s.old ? `${s.old}\t${s.dest}` : ""),
