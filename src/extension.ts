@@ -1,0 +1,398 @@
+import {
+	getAgentDir,
+	type ExtensionAPI,
+	type ExtensionContext,
+	type ExtensionToolContext,
+} from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { load, modelFor } from "./config.ts";
+import {
+	diff,
+	git,
+	intercept,
+	lock,
+	replay,
+	same,
+	scope,
+	type Intent,
+	type Scope,
+} from "./git.ts";
+import { check } from "./protocol.ts";
+import { result, reviewer, type Resources } from "./reviewer.ts";
+import { Workflow } from "./workflow.ts";
+import { settings } from "./ui.ts";
+const error = (e: unknown) =>
+	e instanceof Error ? e.message : "Peer review failed";
+type Run = {
+	controller: AbortController;
+	busy: boolean;
+	release?: () => Promise<void>;
+	wf?: Workflow;
+	live?: ExtensionToolContext;
+	agent?: ReturnType<typeof reviewer>;
+	reminders: number;
+};
+export default function extension(pi: ExtensionAPI) {
+	let run: Run | undefined,
+		resources: Resources | undefined,
+		latch = "",
+		transcript: string[] = [];
+	const status = (ctx: ExtensionContext, w?: Workflow) =>
+		ctx.ui.setStatus(
+			"peer-review",
+			w
+				? `Peer review ${w.cfg.reviewer.provider}/${w.cfg.reviewer.model} · ${w.round}/${w.cfg.review.maxRounds} ${w.phase} · ${w.history.length} findings`
+				: undefined,
+		);
+	async function close(ctx: ExtensionContext, r: Run, reason?: string) {
+		if (run !== r) return;
+		if (reason) {
+			latch = reason;
+			if (r.wf && r.wf.phase !== "failed") r.wf.fail(reason);
+		}
+		if (r.wf?.phase === "failed") latch = r.wf.stopReason;
+		r.wf?.dispose();
+		r.controller.abort();
+		try {
+			await r.release?.();
+		} finally {
+			run = undefined;
+			status(ctx);
+			const summary = r.wf
+				? JSON.stringify(r.wf.summary())
+				: reason || "Review ended";
+			ctx.ui.notify(summary, latch ? "warning" : "info");
+		}
+	}
+	async function cancel(ctx: ExtensionContext, reason: string) {
+		const r = run;
+		if (!r) return;
+		r.controller.abort(new Error(reason));
+		if (!r.busy) await close(ctx, r, reason);
+	}
+	async function start(ctx: ExtensionContext, intent?: Intent, base?: string) {
+		check(
+			!run,
+			"Review already active; do not start another or retry the push",
+		);
+		check(
+			!latch,
+			"Automatic review paused after failure; inspect /peer-review transcript, then use /peer-review retry",
+		);
+		const r: Run = {
+			controller: new AbortController(),
+			busy: true,
+			reminders: 0,
+		};
+		run = r;
+		transcript = [];
+		const signal = r.controller.signal;
+		try {
+			const cfg = await load(getAgentDir());
+			check(cfg, "Select a reviewer in /peer-review-settings first");
+			r.release = await lock(ctx.cwd);
+			const initial = await scope(ctx.cwd, intent, signal, base);
+			if (intent && !intent.upstream && initial.old === initial.tip) {
+				await close(ctx, r);
+				return "Destination already at local commit; nothing to review or push";
+			}
+			const model = await modelFor(ctx, cfg);
+			signal.throwIfAborted();
+			const note = (s: string) => {
+				transcript.push(s);
+				if (s.startsWith("Nested tools shared:"))
+					ctx.ui.notify(
+						"Reviewer tool permissions recorded in /peer-review transcript",
+						"info",
+					);
+			};
+			note(
+				`Scope ${initial.root}: ${initial.base}..${initial.tip} ${initial.source} → ${intent ? `${initial.remote}/${initial.dest}` : "manual review only"}`,
+			);
+			const snapshot = async (allowFix: boolean) => {
+				const previous = r.wf?.scope ?? initial;
+				const now = await scope(ctx.cwd, intent, signal, base);
+				check(
+					same(now, previous, allowFix),
+					"Review scope or Git state changed",
+				);
+				if (allowFix && now.tip !== previous.tip) {
+					await git(
+						now.root,
+						["merge-base", "--is-ancestor", previous.tip, now.tip],
+						signal,
+					);
+					check(
+						!(await git(
+							now.root,
+							["rev-list", "--merges", `${previous.tip}..${now.tip}`],
+							signal,
+						)),
+						"Merge commits during remediation unsupported",
+					);
+				}
+				return now;
+			};
+			r.wf = new Workflow(cfg, {
+				signal,
+				snapshot,
+				create(s: Scope) {
+					check(
+						r.live && resources,
+						"Missing live Pi tool or resource context",
+					);
+					r.agent = reviewer(r.live, resources, model, cfg, s, signal, note);
+					r.agent.bind(r.live);
+					return r.agent;
+				},
+				patch: (diffScope) => diff(diffScope, signal),
+				finish: (s) =>
+					intent
+						? replay(s, intent, signal)
+						: Promise.resolve("manual; no push requested"),
+				note,
+			});
+			status(ctx, r.wf);
+			r.busy = false;
+			return r.wf.last;
+		} catch (e) {
+			await close(ctx, r, error(e));
+			throw e;
+		}
+	}
+	pi.on("before_agent_start", (e) => {
+		resources = {
+			skills: e.systemPromptOptions.skills,
+			contextFiles: e.systemPromptOptions.contextFiles,
+		};
+	});
+	pi.on("agent_before_settle", async (e, ctx) => {
+		const r = run;
+		if (!r?.wf || r.busy) return;
+		if (
+			e.outcome !== "completed" ||
+			!e.context.canContinue ||
+			++r.reminders > 2
+		) {
+			await cancel(ctx, "Primary stopped without a valid workflow response");
+			return;
+		}
+		return {
+			entries: [
+				...e.entries,
+				{
+					type: "custom_message",
+					customType: "peer-review",
+					display: false,
+					content: `Complete the active peer review before settling. ${r.wf.last}`,
+				},
+			],
+			continue: true,
+		};
+	});
+	pi.on("agent_settled", async (e, ctx) => {
+		if (e.aborted || (run && !run.busy))
+			await cancel(ctx, "Primary session stopped before review completed");
+	});
+	pi.on("session_shutdown", async (_e, ctx) => {
+		await cancel(ctx, "Session ended");
+		resources = undefined;
+	});
+	const trigger = async (
+		ctx: ExtensionContext,
+		command: string,
+		nested = false,
+	) => {
+		const i = intercept(command);
+		if (!i) return;
+		try {
+			if (!run && (await load(getAgentDir()))?.triggers.beforePush === false)
+				return;
+			if (i === "unsupported" || nested)
+				throw new Error(
+					"Push blocked: use a standalone git push [remote [branch[:destination]]] from the repository, not a wrapper, compound command, or unsupported flag",
+				);
+			return await start(ctx, i);
+		} catch (e) {
+			return error(e);
+		}
+	};
+	pi.on("tool_call", async (e, ctx) => {
+		const args = e.input as Record<string, unknown>;
+		if (
+			(e.toolName === "bash" || e.toolName === "powershell") &&
+			typeof args.command === "string"
+		) {
+			const reason = await trigger(ctx, args.command, false);
+			if (reason) return { block: true, reason };
+		} else if (/(?:^|[_.-])push(?:$|[_.-])/i.test(e.toolName)) {
+			try {
+				if (!run && (await load(getAgentDir()))?.triggers.beforePush === false)
+					return;
+			} catch {
+				/* invalid settings: stay closed */
+			}
+			return {
+				block: true,
+				reason: "Custom push tool not replayable. Use standalone git push.",
+			};
+		}
+	});
+	pi.on("user_bash", async (e, ctx) => {
+		const reason = await trigger(ctx, e.command);
+		if (!reason) return;
+		if (run?.wf && ctx.isIdle())
+			pi.sendMessage(
+				{ customType: "peer-review", display: false, content: run.wf.last },
+				{ triggerTurn: true },
+			);
+		return {
+			result: {
+				output: reason,
+				exitCode: 1,
+				cancelled: false,
+				truncated: false,
+			},
+		};
+	});
+	pi.registerTool({
+		name: "peer_review",
+		label: "Start peer review",
+		description:
+			"Begin independent review of clean committed HEAD against optional base. Manual mode never pushes.",
+		exposure: "model-only",
+		parameters: Type.Object({ base: Type.Optional(Type.String()) }),
+		async execute(_id, { base }, _s, _u, ctx) {
+			return result(await start(ctx, undefined, base));
+		},
+	});
+	async function withRun(
+		ctx: ExtensionToolContext,
+		s: AbortSignal | undefined,
+		fn: (r: Run, w: Workflow) => Promise<string>,
+	) {
+		const r = run;
+		check(r?.wf && !r.busy, "No available active review");
+		const w = r.wf;
+		r.busy = true;
+		r.live = ctx;
+		r.agent?.bind(ctx);
+		const abort = () =>
+			r.controller.abort(new Error("Review exchange cancelled"));
+		s?.addEventListener("abort", abort, { once: true });
+		try {
+			s?.throwIfAborted();
+			r.controller.signal.throwIfAborted();
+			const out = await fn(r, w);
+			r.controller.signal.throwIfAborted();
+			r.reminders = 0;
+			if (w.phase === "complete" || w.phase === "failed") await close(ctx, r);
+			else status(ctx, w);
+			return result(out);
+		} catch (e) {
+			await close(ctx, r, error(e));
+			throw e;
+		} finally {
+			s?.removeEventListener("abort", abort);
+			r.agent?.unbind();
+			r.live = undefined;
+			r.busy = false;
+		}
+	}
+	pi.registerTool({
+		name: "peer_review_exchange",
+		label: "Review exchange",
+		description:
+			"Advance the active review by one step. Pass {} inside reply to start an investigation or the requested v1 protocol message.",
+		parameters: Type.Object({ reply: Type.Unknown() }),
+		exposure: "model-only",
+		executionMode: "sequential",
+		reachesTools: () => "all",
+		execute: (_id, { reply }, s, _u, ctx) =>
+			withRun(ctx, s, (_r, w) => w.step(reply)),
+	});
+	pi.registerTool({
+		name: "peer_review_validate",
+		label: "Validate review fixes",
+		description:
+			"Run appropriate tests via primary bash on the clean committed fix state. Select a test command whose exit status reports success/failure. Do not include secrets.",
+		parameters: Type.Object({ command: Type.String() }),
+		exposure: "model-only",
+		reachesTools: () => ["bash"],
+		executionMode: "sequential",
+		execute: (_id, { command }, s, _u, ctx) =>
+			withRun(ctx, s, async (r, w) => {
+				check(
+					w.phase === "remediate" && !intercept(command),
+					"Validation requires remediation and a non-push test command",
+				);
+				const before = await w.host.snapshot(true);
+				check(before.tip !== w.scope?.tip, "Commit fixes before validation");
+				const outcome = await ctx.executeTool(
+					"bash",
+					{ command },
+					{ signal: r.controller.signal },
+				);
+				check(!outcome.isError, "Validation command failed; push is blocked");
+				check(
+					same(before, await w.host.snapshot(true)),
+					"Git state changed during tests",
+				);
+				w.validated = { tip: before.tip, command };
+				return `Validation succeeded on ${before.tip}. Submit FIX_RESULT.`;
+			}),
+	});
+	pi.registerCommand("peer-review-settings", {
+		description: "Choose reviewer and review policy",
+		async handler(_a, ctx) {
+			try {
+				check(!run, "Stop the active review first");
+				await settings(
+					ctx,
+					pi.getAllTools().map((t) => t.name),
+				);
+				latch = "";
+			} catch (e) {
+				ctx.ui.notify(error(e), "warning");
+			}
+		},
+	});
+	pi.registerCommand("peer-review-stop", {
+		description: "Cancel active review; no push approval",
+		async handler(_a, ctx) {
+			await cancel(ctx, "Cancelled by operator");
+		},
+	});
+	pi.registerCommand("peer-review", {
+		description:
+			"Review committed changes [base], inspect transcript, or retry after failure",
+		async handler(args, ctx) {
+			try {
+				if (args.trim() === "transcript") {
+					await ctx.ui.editor(
+						"Peer review transcript (session only)",
+						transcript.join("\n\n") || "No review",
+					);
+					return;
+				}
+				if (args.trim() === "retry") {
+					check(!run, "Review still active");
+					latch = "";
+					ctx.ui.notify(
+						"Failure latch reset. Retry the original push to start a new full review.",
+						"info",
+					);
+					return;
+				}
+				resources = ctx.getSystemPromptOptions();
+				const text = await start(ctx, undefined, args.trim() || undefined);
+				pi.sendMessage(
+					{ customType: "peer-review", content: text, display: true },
+					{ triggerTurn: true },
+				);
+			} catch (e) {
+				ctx.ui.notify(error(e), "warning");
+			}
+		},
+	});
+}

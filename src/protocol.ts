@@ -1,33 +1,197 @@
-export const priorities = ['P0','P1','P2','P3'] as const;
-export type Priority = typeof priorities[number];
-export function check(condition: unknown, message: string): asserts condition { if (!condition) throw new Error(message); }
-export function obj(value: unknown): Record<string,unknown> { check(value && typeof value === 'object' && !Array.isArray(value),'Expected JSON object'); return value as Record<string,unknown>; }
-export function string(v: unknown): string { check(typeof v === 'string' && v.trim(),'Expected nonempty string'); return v; }
-export function integer(v: unknown,min: number,max: number): number { check(typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max,`Expected integer ${min}..${max}`); return v; }
-export function priority(v: unknown): Priority { check(priorities.some(p=>p===v),'Invalid priority'); return v as Priority; }
-function score(v: unknown) { check(typeof v==='number' && v>=0 && v<=1,'Invalid confidence'); return v; }
-export interface Finding {id:string; priority:Priority; title:string; body:string; confidence:number; file:string; start:number; end:number; state:'open'|'confirmed'|'withdrawn'|'disputed'; fix:'pending'|'fixed'|'failed'|'not required'}
-function codexFinding(value:unknown,id:string): Finding {
- const f=obj(value), loc=obj(f.code_location), range=obj(loc.line_range), start=integer(range.start,1,1e9), p=priorities[integer(f.priority,0,3)];
- const title=string(f.title); check(title.startsWith(`[${p}]`),'Inconsistent priority in title');
- return {id,priority:p,title,body:string(f.body),confidence:score(f.confidence_score),file:string(loc.absolute_file_path),start,end:integer(range.end,start,1e9),state:'open',fix:'not required'};
+export const priorities = ["P0", "P1", "P2", "P3"] as const;
+export type Priority = (typeof priorities)[number];
+export function check(condition: unknown, message: string): asserts condition {
+	if (!condition) throw new Error(message);
 }
-export function findings(value:unknown,round:number) {
- const v=obj(value); check(Array.isArray(v.findings),'Missing findings'); string(v.overall_explanation); score(v.overall_confidence_score);
- check(v.overall_correctness==='patch is correct'||v.overall_correctness==='patch is incorrect','Missing verdict'); check(v.findings.length || v.overall_correctness==='patch is correct','Incorrect verdict without findings');
- return v.findings.map((f,i)=>codexFinding(f,`R${round}F${i+1}`));
+export function obj(value: unknown): Record<string, unknown> {
+	check(
+		value && typeof value === "object" && !Array.isArray(value),
+		"Expected JSON object",
+	);
+	return value as Record<string, unknown>;
 }
-export type Author={id:string;decision:'accept'|'challenge'|'needs_evidence';evidence:string};
-export type Reviewer={id:string;decision:'confirm'|'withdraw'|'revise';evidence:string; revision?:Finding};
-export type Fix={id:string;status:'fixed'|'failed';evidence:string};
-export type MessageType='REVIEW_REQUEST'|'REVIEW_FINDINGS'|'AUTHOR_RESPONSE'|'REVIEWER_RESPONSE'|'FIX_REQUEST'|'FIX_RESULT'|'REVIEW_COMPLETED'|'REVIEW_FAILED';
-export const message=(type:MessageType,round:number,payload:unknown)=>({version:1,type,round,payload});
-function rows(value:unknown,type:MessageType,round:number,expected:Finding[]) {
- const v=obj(value); check(v.version===1 && v.type===type && v.round===round,`Expected v1 ${type} round ${round}`); const p=obj(v.payload); check(Array.isArray(p.items),'Missing payload.items');
- const ids=new Set(expected.map(f=>f.id)); const items=p.items.map(item=>{const r=obj(item); const id=string(r.id);check(ids.delete(id),'Unknown or duplicate ID');return {...r,id,evidence:string(r.evidence)};});check(ids.size===0,'Missing IDs');return {items,p};
+export function string(v: unknown): string {
+	check(typeof v === "string" && v.trim(), "Expected nonempty string");
+	return v;
 }
-export function author(value:unknown,r:number,open:Finding[]):Author[] { return rows(value,'AUTHOR_RESPONSE',r,open).items.map(x=>{const d=obj(x).decision;check(d==='accept'||d==='challenge'||d==='needs_evidence','Invalid author decision');return {...x,decision:d};}); }
-export function replies(value:unknown,r:number,open:Finding[]):Reviewer[] { return rows(value,'REVIEWER_RESPONSE',r,open).items.map(x=>{const row=obj(x),d=row.decision;check(d==='confirm'||d==='withdraw'||d==='revise','Invalid reviewer decision');return {...x,decision:d,revision:d==='revise'?codexFinding(row.revision,x.id):undefined};}); }
-export function fixes(value:unknown,r:number,confirmed:Finding[]) { const {items,p}=rows(value,'FIX_RESULT',r,confirmed);check(typeof p.passed==='boolean','Missing validation result');return {passed:p.passed,validation:string(p.validation),head:string(p.head),items:items.map((x):Fix=>{const s=obj(x).status;check(s==='fixed'||s==='failed','Invalid fix status');return {...x,status:s};})}; }
-export function resolve(open:Finding[],args:Author[],responses:Reviewer[],last:boolean){ for(const f of open){const a=args.find(x=>x.id===f.id),b=responses.find(x=>x.id===f.id);check(a&&b,'Incomplete exchange');if(b.decision==='withdraw')f.state='withdrawn';else if(b.decision==='confirm'&&a.decision==='accept'){f.state='confirmed';f.fix='pending';}else {if(b.revision)Object.assign(f,b.revision);if(last)f.state='disputed';}} }
-export const repeat=(all:Finding[],threshold:Priority)=>all.some(f=>f.state==='confirmed'&&f.priority<=threshold);
+export function integer(v: unknown, min: number, max: number): number {
+	check(
+		typeof v === "number" && Number.isInteger(v) && v >= min && v <= max,
+		`Expected integer ${min}..${max}`,
+	);
+	return v;
+}
+export function priority(v: unknown): Priority {
+	check(
+		priorities.some((p) => p === v),
+		"Invalid priority",
+	);
+	return v as Priority;
+}
+function score(v: unknown) {
+	check(typeof v === "number" && v >= 0 && v <= 1, "Invalid confidence");
+	return v;
+}
+export interface Finding {
+	id: string;
+	priority: Priority;
+	title: string;
+	body: string;
+	confidence: number;
+	file: string;
+	start: number;
+	end: number;
+	state: "open" | "confirmed" | "withdrawn" | "disputed";
+	fix: "pending" | "fixed" | "failed" | "not required";
+}
+function codexFinding(value: unknown, id: string): Finding {
+	const f = obj(value),
+		loc = obj(f.code_location),
+		range = obj(loc.line_range),
+		start = integer(range.start, 1, 1e9),
+		p = priorities[integer(f.priority, 0, 3)];
+	const title = string(f.title);
+	check(title.startsWith(`[${p}]`), "Inconsistent priority in title");
+	return {
+		id,
+		priority: p,
+		title,
+		body: string(f.body),
+		confidence: score(f.confidence_score),
+		file: string(loc.absolute_file_path),
+		start,
+		end: integer(range.end, start, 1e9),
+		state: "open",
+		fix: "not required",
+	};
+}
+export function findings(value: unknown, round: number) {
+	const v = obj(value);
+	check(Array.isArray(v.findings), "Missing findings");
+	string(v.overall_explanation);
+	score(v.overall_confidence_score);
+	check(
+		v.overall_correctness === "patch is correct" ||
+			v.overall_correctness === "patch is incorrect",
+		"Missing verdict",
+	);
+	check(
+		v.findings.length || v.overall_correctness === "patch is correct",
+		"Incorrect verdict without findings",
+	);
+	return v.findings.map((f, i) => codexFinding(f, `R${round}F${i + 1}`));
+}
+export type Author = {
+	id: string;
+	decision: "accept" | "challenge" | "needs_evidence";
+	evidence: string;
+};
+export type Reviewer = {
+	id: string;
+	decision: "confirm" | "withdraw" | "revise";
+	evidence: string;
+	revision?: Finding;
+};
+export type Fix = { id: string; status: "fixed" | "failed"; evidence: string };
+export type MessageType =
+	| "REVIEW_REQUEST"
+	| "REVIEW_FINDINGS"
+	| "AUTHOR_RESPONSE"
+	| "REVIEWER_RESPONSE"
+	| "FIX_REQUEST"
+	| "FIX_RESULT"
+	| "REVIEW_COMPLETED"
+	| "REVIEW_FAILED";
+export const message = (
+	type: MessageType,
+	round: number,
+	payload: unknown,
+) => ({ version: 1, type, round, payload });
+function rows(
+	value: unknown,
+	type: MessageType,
+	round: number,
+	expected: Finding[],
+) {
+	const v = obj(value);
+	check(
+		v.version === 1 && v.type === type && v.round === round,
+		`Expected v1 ${type} round ${round}`,
+	);
+	const p = obj(v.payload);
+	check(Array.isArray(p.items), "Missing payload.items");
+	const ids = new Set(expected.map((f) => f.id));
+	const items = p.items.map((item) => {
+		const r = obj(item);
+		const id = string(r.id);
+		check(ids.delete(id), "Unknown or duplicate ID");
+		return { ...r, id, evidence: string(r.evidence) };
+	});
+	check(ids.size === 0, "Missing IDs");
+	return { items, p };
+}
+export function author(value: unknown, r: number, open: Finding[]): Author[] {
+	return rows(value, "AUTHOR_RESPONSE", r, open).items.map((x) => {
+		const d = obj(x).decision;
+		check(
+			d === "accept" || d === "challenge" || d === "needs_evidence",
+			"Invalid author decision",
+		);
+		return { ...x, decision: d };
+	});
+}
+export function replies(
+	value: unknown,
+	r: number,
+	open: Finding[],
+): Reviewer[] {
+	return rows(value, "REVIEWER_RESPONSE", r, open).items.map((x) => {
+		const row = obj(x),
+			d = row.decision;
+		check(
+			d === "confirm" || d === "withdraw" || d === "revise",
+			"Invalid reviewer decision",
+		);
+		return {
+			...x,
+			decision: d,
+			revision: d === "revise" ? codexFinding(row.revision, x.id) : undefined,
+		};
+	});
+}
+export function fixes(value: unknown, r: number, confirmed: Finding[]) {
+	const { items, p } = rows(value, "FIX_RESULT", r, confirmed);
+	check(typeof p.passed === "boolean", "Missing validation result");
+	return {
+		passed: p.passed,
+		validation: string(p.validation),
+		head: string(p.head),
+		items: items.map((x): Fix => {
+			const s = obj(x).status;
+			check(s === "fixed" || s === "failed", "Invalid fix status");
+			return { ...x, status: s };
+		}),
+	};
+}
+export function resolve(
+	open: Finding[],
+	args: Author[],
+	responses: Reviewer[],
+	last: boolean,
+) {
+	for (const f of open) {
+		const a = args.find((x) => x.id === f.id),
+			b = responses.find((x) => x.id === f.id);
+		check(a && b, "Incomplete exchange");
+		if (b.decision === "withdraw") f.state = "withdrawn";
+		else if (b.decision === "confirm" && a.decision === "accept") {
+			f.state = "confirmed";
+			f.fix = "pending";
+		} else {
+			if (b.revision) Object.assign(f, b.revision);
+			if (last) f.state = "disputed";
+		}
+	}
+}
+export const repeat = (all: Finding[], threshold: Priority) =>
+	all.some((f) => f.state === "confirmed" && f.priority <= threshold);
