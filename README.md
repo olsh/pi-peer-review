@@ -47,7 +47,7 @@ New settings automatically share callable tools marked read-only by Pi, subject 
 
 The overlay follows the latest exchange. Use **↑/↓** or **Page Up/Page Down** to scroll, **End** to resume following, and **Esc** or **Alt+R** to close without cancelling review. Reviewer text is marked unvalidated while streaming and replaced by formatted findings or decisions after validation. The view includes tool activity, not raw tool inputs/results, the input diff, or private reasoning. The most recent run stays available in memory until the next review or session shutdown; very large entries and older history may be clipped.
 
-The primary can call `peer_review` with an optional `base`. `peer_review_exchange` and `peer_review_validate` are model-only workflow tools. Do not call them from another orchestration tool. The status line shows reviewer, round, phase and finding count. The final record includes disposition and fix counts, priority totals, validation evidence, stop reason and push result.
+The primary can call `peer_review` with an optional `base`. `peer_review_exchange` and `peer_review_validate` are model-only workflow tools. Do not call them from another orchestration tool. The status line shows the reviewer model, current round and cumulative findings by priority, e.g. `PR (sol6.2) 1/3: P0 1, P2 3, P3 4`. Zero counts are omitted. The line stays visible after the review ends until the next conversation turn starts. The final record includes disposition and fix counts, priority totals, validation evidence, stop reason and push result.
 
 ### Automatic push
 

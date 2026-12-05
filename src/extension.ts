@@ -25,6 +25,7 @@ import { Transcript } from "./transcript.ts";
 import { transcriptShortcut, transcriptView } from "./transcript-view.ts";
 const error = (e: unknown) =>
 	e instanceof Error ? e.message : "Peer review failed";
+const statusKey = "peer-review";
 type Run = {
 	controller: AbortController;
 	busy: boolean;
@@ -44,13 +45,16 @@ export default function extension(pi: ExtensionAPI) {
 	const record = (r: Run, label: string, text: string) => {
 		if (r.transcriptRun === transcript.runId) transcript.add(label, text);
 	};
-	const status = (ctx: ExtensionContext, w?: Workflow) =>
+	const status = (ctx: ExtensionContext, w: Workflow) => {
+		const counts = Object.entries(w.summary().byPriority)
+			.filter(([, count]) => count > 0)
+			.map(([priority, count]) => `${priority} ${count}`)
+			.join(", ");
 		ctx.ui.setStatus(
-			"peer-review",
-			w
-				? `Peer review ${w.cfg.reviewer.provider}/${w.cfg.reviewer.model} · ${w.round}/${w.cfg.review.maxRounds} ${w.phase} · ${w.history.length} findings`
-				: undefined,
+			statusKey,
+			`PR (${w.cfg.reviewer.model}) ${w.round}/${w.cfg.review.maxRounds}${counts ? `: ${counts}` : ""}`,
 		);
+	};
 	async function close(ctx: ExtensionContext, r: Run, reason?: string) {
 		if (run !== r) return;
 		if (reason) {
@@ -66,7 +70,7 @@ export default function extension(pi: ExtensionAPI) {
 			await r.release?.();
 		} finally {
 			run = undefined;
-			status(ctx);
+			if (r.wf && r.transcriptRun === transcript.runId) status(ctx, r.wf);
 			const summary = r.wf
 				? JSON.stringify(r.wf.summary())
 				: reason || "Review ended";
@@ -89,6 +93,7 @@ export default function extension(pi: ExtensionAPI) {
 			"Automatic review paused after failure; inspect /peer-review transcript, then use /peer-review retry",
 		);
 		transcript.reset();
+		ctx.ui.setStatus(statusKey, undefined);
 		const r: Run = {
 			controller: new AbortController(),
 			busy: true,
@@ -196,7 +201,9 @@ export default function extension(pi: ExtensionAPI) {
 			throw e;
 		}
 	}
-	pi.on("before_agent_start", (e) => {
+	pi.on("before_agent_start", (e, ctx) => {
+		// Tool calls start more model turns in the same run, including the final reply.
+		if (!run) ctx.ui.setStatus(statusKey, undefined);
 		resources = {
 			skills: e.systemPromptOptions.skills,
 			contextFiles: e.systemPromptOptions.contextFiles,
@@ -233,6 +240,7 @@ export default function extension(pi: ExtensionAPI) {
 	pi.on("session_shutdown", async (_e, ctx) => {
 		view.close();
 		transcript.reset();
+		ctx.ui.setStatus(statusKey, undefined);
 		await cancel(ctx, "Session ended");
 		resources = undefined;
 	});

@@ -99,17 +99,21 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			line_range: { start: 1, end: 1 },
 		},
 	};
-	const verdict = (found: boolean) =>
+	const verdict = (...findings: (typeof body)[]) =>
 		reply(
 			JSON.stringify({
-				findings: found ? [body] : [],
-				overall_correctness: found ? "patch is incorrect" : "patch is correct",
+				findings,
+				overall_correctness: findings.length
+					? "patch is incorrect"
+					: "patch is correct",
 				overall_confidence_score: 1,
 				overall_explanation: "Verified the contract.",
 			}),
 		);
 	const evidence = "Inspected value:1 against the requirement";
 	const id = "R1F1";
+	const followupId = "R2F1";
+	let footerStatus: string | undefined;
 	const checks: string[] = [];
 	peer.setResponses([
 		(ctx) => {
@@ -129,7 +133,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		(ctx) => {
 			assert.ok(JSON.stringify(ctx).includes("REQUIREMENT_42"));
 			checks.push("mcp");
-			return verdict(true);
+			return verdict(body);
 		},
 		(ctx) => {
 			assert.ok(JSON.stringify(ctx).includes("REQUIREMENT_42"));
@@ -150,13 +154,26 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 					text.includes("+right"),
 			);
 			checks.push("fresh");
-			return verdict(false);
+			assert.equal(footerStatus, "PR (test) 2/3: P1 1");
+			return verdict({
+				...body,
+				title: "[P0] Restore the required value",
+				priority: 0,
+			});
 		},
+		reply(
+			JSON.stringify(
+				message("REVIEWER_RESPONSE", 2, {
+					items: [{ id: followupId, decision: "withdraw", evidence }],
+				}),
+			),
+		),
 	]);
 	primary.setResponses([
 		call("bash", { command: "git push -u origin HEAD:reviewed" }),
 		async (ctx) => {
 			assert.ok(JSON.stringify(ctx).includes("investigation"));
+			assert.equal(footerStatus, "PR (test) 1/3");
 			assert.equal(await git(remote, ["branch", "--list"]), "");
 			return exchange({});
 		},
@@ -179,8 +196,17 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 				}),
 			),
 		exchange({}),
+		() => {
+			assert.equal(footerStatus, "PR (test) 2/3: P0 1, P1 1");
+			return exchange(
+				message("AUTHOR_RESPONSE", 2, {
+					items: [{ id: followupId, decision: "challenge", evidence }],
+				}),
+			);
+		},
 		(ctx) => {
 			assert.ok(JSON.stringify(ctx).includes("PRIMARY_ONLY"));
+			assert.equal(footerStatus, "PR (test) 2/3: P0 1, P1 1");
 			checks.push("primary retained");
 			return reply("Finished.");
 		},
@@ -264,7 +290,9 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			return undefined;
 		},
 		notify() {},
-		setStatus() {},
+		setStatus(key, text) {
+			if (key === "peer-review") footerStatus = text;
+		},
 	};
 	try {
 		await session.bindExtensions({
@@ -272,6 +300,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			mode: "tui",
 		});
 		await session.prompt("PRIMARY_ONLY push committed work");
+		assert.equal(footerStatus, "PR (test) 2/3: P0 1, P1 1");
 		assert.equal(sawPartial, true);
 		assert.equal(
 			openings,
@@ -300,18 +329,23 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 
 		await session.prompt("/peer-review transcript");
 		assert.equal(renderPanel(), "");
+		assert.equal(footerStatus, "PR (test) 2/3: P0 1, P1 1");
 		primary.setResponses([
-			call("peer_review", { base: initial }),
+			() => {
+				assert.equal(footerStatus, undefined);
+				return call("peer_review", { base: initial });
+			},
 			exchange({}),
 			reply("Stopped."),
 		]);
-		peer.setResponses([verdict(false)]);
+		peer.setResponses([verdict()]);
 		cancelOnPreview = true;
 		await session.prompt("Start manual review and cancel during streaming");
 		assert.ok(stopRequest);
 		await stopRequest;
 		assert.equal(openings, 3, "manual review also auto-opens");
 		assert.match(renderPanel(), /Failed · Cancelled by operator/);
+		assert.equal(footerStatus, "PR (test) 1/3");
 		assert.doesNotMatch(
 			renderPanel(),
 			/streaming \(unvalidated\)|Verified the contract/,
@@ -337,7 +371,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			exchange({}),
 			reply("Finished manual review."),
 		]);
-		peer.setResponses([verdict(false)]);
+		peer.setResponses([verdict()]);
 		await session.prompt("Review using settings without the new UI option");
 		assert.equal(openings, 3, "existing settings do not auto-open the overlay");
 		await session.prompt("/peer-review permissions");
@@ -355,4 +389,5 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		session.dispose();
 	}
 	assert.equal(renderPanel(), "", "shutdown dismisses the overlay");
+	assert.equal(footerStatus, undefined, "shutdown clears the footer");
 });
