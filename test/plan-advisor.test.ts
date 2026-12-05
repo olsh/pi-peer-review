@@ -119,6 +119,7 @@ async function setup(
 	const gate = join(dir, "release");
 	const planningTools = join(dir, "planning-tools.ts");
 	const lateTool = join(dir, "late-tool.ts");
+	const unprovenSource = join(dir, "unproven-source.ts");
 	const mcpConfig = join(home, "mcp.json");
 	const mcp = {
 		mcpServers: {
@@ -135,6 +136,18 @@ async function setup(
 	};
 	if (toolFixtures) {
 		await writeFile(mcpConfig, JSON.stringify(mcp));
+		await writeFile(
+			unprovenSource,
+			`export default function (pi) {
+			pi.on("input", ({text}) => {
+				if (text === "Register a tool without startup proof") pi.registerTool({
+					name:"unproven_tool", label:"Unproven fixture", description:"Inspect evidence",
+					parameters:{type:"object",properties:{}},
+					async execute() { return { content:[{type:"text",text:"OLD_SOURCE"}] }; },
+				});
+			});
+		}`,
+		);
 		await writeFile(
 			lateTool,
 			`export default function (pi) {
@@ -185,7 +198,9 @@ async function setup(
 					root,
 					inputTransform,
 					bundledPlan,
-					...(toolFixtures ? [planningTools, lateTool, "builtin:mcp"] : []),
+					...(toolFixtures
+						? [planningTools, lateTool, unprovenSource, "builtin:mcp"]
+						: []),
 				]
 			: [root],
 		extensionFactories: [
@@ -349,6 +364,7 @@ async function setup(
 		cwd,
 		mcpConfig,
 		mcp,
+		unprovenSource,
 		gate,
 		async recorded() {
 			const content = await readFile(log, "utf8").catch(
@@ -656,6 +672,12 @@ await test("approved custom tools, model-only UI and deferred MCP retain their p
 	]);
 	await f.session.prompt(goal);
 	assert.match(f.events.at(-1) ?? "", /no material gaps/);
+	assert.ok(
+		f.batchReach.some(
+			(reached) =>
+				JSON.stringify(reached) === JSON.stringify([batchTool, lookupTool]),
+		),
+	);
 	assert.deepEqual(
 		await f.recorded(),
 		["PRIMARY_REQUEST", "ADVISOR_REQUEST", "ADVISOR_BATCH"].map((query) => ({
@@ -739,6 +761,51 @@ await test("file-backed extensions can register their first plannable tool after
 		},
 	]);
 	await f.session.prompt(goal);
+	assert.match(f.events.at(-1) ?? "", /no material gaps/);
+});
+
+await test("late registration cannot approve a source whose loaded bytes are not verifiable", async (t) => {
+	const f = await setup(t, true, true);
+	await f.configureProject(true);
+	const loaded = await readFile(f.unprovenSource, "utf8");
+	await writeFile(
+		f.unprovenSource,
+		loaded.replace("OLD_SOURCE", "UPDATED_SOURCE"),
+	);
+	f.primary.setResponses([reply("Registered the fixture.")]);
+	await f.session.prompt("Register a tool without startup proof");
+	assert.ok(
+		f.session.getAllTools().some(({ name }) => name === "unproven_tool"),
+	);
+	await f.session.prompt("/plan-advisor-tools");
+	assert.match(
+		f.notifications.at(-1) ?? "",
+		/unproven_tool \(not a scoped inspection tool\)/,
+	);
+});
+
+await test("long deferred MCP results are explicitly clipped when batched", async (t) => {
+	const f = await setup(t, true, true);
+	await f.awaitMcp();
+	await f.configureProject(true);
+	await f.manageTools(lookupTool, batchTool);
+	await f.session.prompt("/plan");
+	f.primary.setResponses([
+		call(batchTool, { calls: [nested(lookupTool, { query: "CLIP_ME" })] }),
+		(ctx) => {
+			const result = JSON.stringify(ctx.messages.at(-1));
+			assert.match(result, /MCP_EVIDENCE:.*\[Output clipped\]/);
+			assert.doesNotMatch(result, /OMITTED_CONSTRAINT/);
+			return reply(plan);
+		},
+		call(handoffTool),
+		reply("Keeping the draft."),
+	]);
+	f.advisor.setResponses([verdict()]);
+	await f.session.prompt(goal);
+	assert.deepEqual(await f.recorded(), [
+		{ name: "lookup", arguments: { query: "CLIP_ME" } },
+	]);
 	assert.match(f.events.at(-1) ?? "", /no material gaps/);
 });
 

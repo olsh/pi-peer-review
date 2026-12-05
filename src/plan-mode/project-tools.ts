@@ -184,6 +184,13 @@ export async function projectGuidance(
 	return { instructions, skills };
 }
 
+export function clipInspection(text: string, limit: number) {
+	const marker = "\n[Output clipped]";
+	if (text.length <= limit) return text;
+	if (limit < marker.length) return marker.trim().slice(0, limit);
+	return `${text.slice(0, limit - marker.length)}${marker}`;
+}
+
 export function inspectionTools(
 	ctx: ExtensionToolContext,
 	shared: ReadonlySet<string>,
@@ -219,13 +226,7 @@ export function inspectionTools(
 						.flatMap((block) => (block.type === "text" ? [block.text] : []))
 						.join("\n");
 					const limit = Math.min(8_000, remaining);
-					const text =
-						full.length > limit
-							? `${full.slice(0, Math.max(0, limit - 20))}\n[Output clipped]`.slice(
-									0,
-									limit,
-								)
-							: full;
+					const text = clipInspection(full, limit);
 					remaining -= text.length;
 					return { content: [{ type: "text", text }], details: undefined };
 				},

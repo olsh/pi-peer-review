@@ -40,7 +40,13 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 		}
 		result = {
 			content: [
-				{ type: "text", text: `MCP_EVIDENCE:${params.arguments.query}` },
+				{
+					type: "text",
+					text:
+						params.arguments.query === "CLIP_ME"
+							? `MCP_EVIDENCE:${"x".repeat(2200)}:OMITTED_CONSTRAINT`
+							: `MCP_EVIDENCE:${params.arguments.query}`,
+				},
 			],
 		};
 	}

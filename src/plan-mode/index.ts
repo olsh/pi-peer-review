@@ -36,6 +36,7 @@ import { approvalCatalog, disabledTools } from "./approvals.ts";
 import { check } from "../protocol.ts";
 import {
 	batchTool,
+	clipInspection,
 	eligibleTool,
 	gitParameters,
 	gitTool,
@@ -48,6 +49,42 @@ import {
 } from "./project-tools.ts";
 import { extractPlan, markCompletedSteps, type TodoItem } from "./utils.ts";
 
+const batchSize = 4;
+const batchDepth = 3;
+
+function batchReachability(
+	input: unknown,
+	callable: (name: string) => boolean,
+) {
+	const reached = new Set<string>();
+	function visit(args: unknown, depth: number) {
+		if (
+			depth >= batchDepth ||
+			!args ||
+			typeof args !== "object" ||
+			!("calls" in args) ||
+			!Array.isArray(args.calls) ||
+			args.calls.length > batchSize
+		)
+			return;
+		for (const call of args.calls as unknown[]) {
+			if (
+				!call ||
+				typeof call !== "object" ||
+				!("name" in call) ||
+				typeof call.name !== "string" ||
+				!callable(call.name)
+			)
+				continue;
+			reached.add(call.name);
+			if (call.name === batchTool && "args" in call)
+				visit(call.args, depth + 1);
+		}
+	}
+	visit(input, 0);
+	return [...reached];
+}
+
 const batchParameters = Type.Object({
 	cursor: Type.Optional(Type.Integer({ minimum: 0, maximum: 1000 })),
 	describe: Type.Optional(Type.String()),
@@ -58,7 +95,7 @@ const batchParameters = Type.Object({
 				name: Type.String(),
 				args: Type.Record(Type.String(), Type.Unknown()),
 			}),
-			{ minItems: 1, maxItems: 4 },
+			{ minItems: 1, maxItems: batchSize },
 		),
 	),
 });
@@ -277,15 +314,14 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			"List approved tool names with {} and follow nextCursor using {cursor}. Get a tool's description and schema with {describe:name} and follow nextSchemaOffset using {describe:name,schemaOffset}. Or run up to four named calls with {calls:[{name,args}]}. Use only to gather plan evidence.",
 		parameters: batchParameters,
 		executionMode: "sequential",
-		reachesTools: ({ calls }) => {
-			if (!planningContext || !project || !Array.isArray(calls)) return [];
+		reachesTools: (input) => {
+			if (!planningContext || !project || !input.calls) return [];
 			const tools = access(planningContext, project);
-			return calls.flatMap((call: unknown) => {
-				const name = (call as { name?: unknown } | null)?.name;
-				return typeof name === "string" && tools.get(name)?.callable
-					? [name]
-					: [];
-			});
+			const shared = planning?.handoff?.shared;
+			return batchReachability(
+				input,
+				(name) => !!tools.get(name)?.callable && (!shared || shared.has(name)),
+			);
 		},
 		async execute(
 			id,
@@ -352,7 +388,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			const results: string[] = [];
 			for (const { name, args } of calls) {
 				signal?.throwIfAborted();
-				if (origin.budget.calls >= 12 || origin.depth >= 3) {
+				if (origin.budget.calls >= 12 || origin.depth >= batchDepth) {
 					results.push("Planning inspection budget exhausted.");
 					break;
 				}
@@ -372,14 +408,18 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				const text =
 					out.isError || !available().some((tool) => tool.name === name)
 						? "Inspection failed or was blocked by Pi permissions"
-						: out.result.content
-								.flatMap((part) => (part.type === "text" ? [part.text] : []))
-								.join("\n")
-								.slice(0, 1800);
+						: clipInspection(
+								out.result.content
+									.flatMap((part) => (part.type === "text" ? [part.text] : []))
+									.join("\n"),
+								1800,
+							);
 				results.push(`${name}: ${text}`);
 			}
 			return {
-				content: [{ type: "text", text: results.join("\n").slice(0, 8000) }],
+				content: [
+					{ type: "text", text: clipInspection(results.join("\n"), 8000) },
+				],
 				details: undefined,
 			};
 		},
@@ -673,7 +713,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 					seen: new Set<string>(),
 				};
 			const depth = parent ? parent.depth + 1 : 0;
-			if (++budget.calls > 12 || depth > 3)
+			if (++budget.calls > 12 || depth > batchDepth)
 				return block("Planning inspection budget exhausted");
 			try {
 				await scopePath(consent.root, name, event.input, ctx.cwd);

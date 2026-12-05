@@ -147,15 +147,12 @@ export function approvalCatalog(pi: ExtensionAPI) {
 		let config: Servers | null | undefined;
 		let registrations: ReturnType<ExtensionAPI["getMcpServers"]> | undefined;
 		function sourceProof(path: string) {
+			const baseline = sources.get(path);
+			if (!baseline) return; // Do not substitute disk bytes observed after loading.
 			if (!sourceProofs.has(path)) {
 				try {
 					const proof = digest([realpathSync(path), smallFile(path)]);
-					// A tool may be the first public resource Pi reports for its extension.
-					if (!sources.has(path)) sources.set(path, proof);
-					sourceProofs.set(
-						path,
-						sources.get(path) === proof ? proof : undefined,
-					);
+					sourceProofs.set(path, baseline === proof ? proof : undefined);
 				} catch {
 					sourceProofs.set(path, undefined);
 				}
