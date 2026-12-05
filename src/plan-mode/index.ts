@@ -26,26 +26,50 @@ import {
 	advisorSettings,
 	consultAdvisor,
 	currentProject,
+	projectPolicy,
+	sameConsent,
 	type Advice,
 	type DraftInput,
 	type ProjectConsent,
 } from "./advisor.ts";
+import { approvalCatalog, disabledTools } from "./approvals.ts";
+import { check } from "../protocol.ts";
 import {
+	batchTool,
 	eligibleTool,
 	gitParameters,
 	gitTool,
 	handoffAvailability,
 	handoffTool,
 	inspectGit,
-	inspectionNames,
 	inspectionTools,
 	projectGuidance,
 	scopePath,
-	showInspection,
 } from "./project-tools.ts";
 import { extractPlan, markCompletedSteps, type TodoItem } from "./utils.ts";
 
-const disabledTools = new Set(["bash", "powershell", "edit", "write"]);
+const batchParameters = Type.Object({
+	calls: Type.Optional(
+		Type.Array(
+			Type.Object({
+				name: Type.String(),
+				args: Type.Record(Type.String(), Type.Unknown()),
+			}),
+			{ minItems: 1, maxItems: 4 },
+		),
+	),
+});
+type Budget = { calls: number; seen: Set<string> };
+type Dispatch = {
+	name: string;
+	consent: ProjectConsent;
+	author: string;
+	advisor: boolean;
+	budget: Budget;
+	depth: number;
+};
+const authorModel = (ctx: ExtensionContext) =>
+	JSON.stringify([ctx.model?.provider, ctx.model?.id]);
 
 interface PlanModeState {
 	enabled: boolean;
@@ -66,6 +90,7 @@ type Handoff = {
 	shared: ReadonlySet<string>;
 	candidate: Candidate;
 	callId?: string;
+	budget: Budget;
 	advice?: Advice;
 };
 type Planning = {
@@ -94,6 +119,10 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	let pendingRefinement: string | undefined;
 	let project: ProjectConsent | undefined;
 	let policyResolved = false;
+	let restricted = false;
+	let author = "";
+	const approvals = approvalCatalog(pi);
+	const dispatched = new Map<string, Dispatch>();
 	let policyGeneration = 0;
 	let resources:
 		| Pick<BuildSystemPromptOptions, "contextFiles" | "skills">
@@ -107,30 +136,106 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		pendingRefinement = undefined;
 		project = undefined;
 		policyResolved = false;
+		restricted = false;
 		policyGeneration++;
 		resources = undefined;
 		declared.clear();
 		recentAdvice = undefined;
 	}
 
-	const activeInspection = () => {
+	function access(
+		ctx: ExtensionContext,
+		consent: ProjectConsent,
+		name?: string,
+	) {
 		const active = new Set(pi.getActiveTools());
-		return new Set(
-			pi
-				.getAllTools()
-				.filter((tool) => active.has(tool.name) && eligibleTool(tool))
-				.map((tool) => tool.name),
+		const grants = new Map(
+			consent.tools?.map((tool) => [tool.name, tool.fingerprint]),
 		);
-	};
+		return new Map(
+			pi.getAllTools().flatMap((tool) => {
+				if (name && tool.name !== name) return [];
+				const direct = active.has(tool.name) && tool.exposure !== "hidden";
+				const callable =
+					tool.exposure === "codemode" ||
+					tool.exposure === "deferred" ||
+					(direct && tool.exposure === "direct");
+				const grant = grants.get(tool.name);
+				return (direct || callable) &&
+					(eligibleTool(tool) ||
+						(grant && approvals.candidate(tool, ctx)?.fingerprint === grant))
+					? ([[tool.name, { direct, callable }]] as const)
+					: [];
+			}),
+		);
+	}
 	const handoffStatus = () =>
 		handoffAvailability(pi.getAllTools(), pi.getActiveTools());
-	const displayInspection = (ctx: ExtensionContext) =>
-		showInspection(
-			ctx,
-			pi.getAllTools(),
-			activeInspection(),
-			pi.getActiveTools(),
+	function displayInspection(ctx: ExtensionContext, consent: ProjectConsent) {
+		const tools = access(ctx, consent);
+		const advisor = [...tools]
+			.filter(([, item]) => item.callable)
+			.map(([name]) => name);
+		const primary = [...tools]
+			.filter(
+				([, item]) => item.direct || (item.callable && tools.has(batchTool)),
+			)
+			.map(([name, item]) =>
+				item.direct ? name : `${name} (via ${batchTool})`,
+			);
+		const catalog = pi.getAllTools();
+		const excluded = catalog
+			.filter(({ name }) => name !== handoffTool && !tools.has(name))
+			.map((tool) => {
+				const candidate = approvals.candidate(tool, ctx);
+				const grant = consent.tools?.find(({ name }) => name === tool.name);
+				const reason =
+					eligibleTool(tool) ||
+					(candidate && grant?.fingerprint === candidate.fingerprint)
+						? "inactive"
+						: candidate
+							? grant
+								? "changed; reapproval required"
+								: "not approved"
+							: grant
+								? "unverifiable; reapproval required"
+								: "not a scoped inspection tool";
+				return `${tool.name} (${reason})`;
+			});
+		for (const { name } of consent.tools ?? []) {
+			if (!catalog.some((tool) => tool.name === name))
+				excluded.push(`${name} (not registered or not connected)`);
+		}
+		const advisorOnly = [...tools]
+			.filter(([, item]) => !item.direct && !tools.has(batchTool))
+			.map(([name]) => name);
+		if (advisorOnly.length)
+			excluded.push(`primary needs ${batchTool} for ${advisorOnly.join(", ")}`);
+		ctx.ui.notify(
+			`Primary planning tools: ${primary.join(", ") || "none"}. Project Advisor tools: ${advisor.join(", ") || "none"}. Excluded: ${excluded.join(", ") || "none"}. Required handoff (${handoffTool}): ${handoffStatus()}.`,
+			"info",
 		);
+	}
+	async function stillApproved(
+		ctx: ExtensionContext,
+		consent: ProjectConsent,
+		model: string,
+	) {
+		const currentTurn = () =>
+			planModeEnabled &&
+			project === consent &&
+			authorModel(ctx) === model &&
+			!ctx.signal?.aborted;
+		try {
+			return (
+				currentTurn() &&
+				sameConsent(consent, await currentProject(ctx)) &&
+				currentTurn()
+			);
+		} catch {
+			return false;
+		}
+	}
 
 	pi.registerTool({
 		name: gitTool,
@@ -153,6 +258,81 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			return { content: [{ type: "text", text }], details: undefined };
 		},
 	});
+	pi.registerTool({
+		name: batchTool,
+		label: "Run approved planning tools",
+		description:
+			"List approved callable inspection tools with no arguments, or run up to four named calls with {calls:[{name,args}]}. Use only to gather plan evidence.",
+		parameters: batchParameters,
+		executionMode: "sequential",
+		reachesTools: ({ calls }) => {
+			const grants = new Set(project?.tools?.map(({ name }) => name));
+			return Array.isArray(calls)
+				? calls.flatMap((call: unknown) => {
+						const name = (call as { name?: unknown } | null)?.name;
+						return typeof name === "string" && grants.has(name) ? [name] : [];
+					})
+				: [];
+		},
+		async execute(id, { calls }, signal, _update, ctx) {
+			const origin = dispatched.get(id);
+			check(
+				origin?.name === batchTool &&
+					(await stillApproved(ctx, origin.consent, origin.author)),
+				"No approved planning batch",
+			);
+			const available = () => {
+				const tools = access(ctx, origin.consent);
+				return ctx.tools.filter(({ name }) => tools.get(name)?.callable);
+			};
+			if (!calls) {
+				const inventory = JSON.stringify(
+					available().map(({ name, description, parameters }) => ({
+						name,
+						description,
+						parameters,
+					})),
+				);
+				return {
+					content: [{ type: "text", text: inventory.slice(0, 8000) }],
+					details: undefined,
+				};
+			}
+			const results: string[] = [];
+			for (const { name, args } of calls) {
+				signal?.throwIfAborted();
+				if (origin.budget.calls >= 12 || origin.depth >= 3) {
+					results.push("Planning inspection budget exhausted.");
+					break;
+				}
+				check(
+					await stillApproved(ctx, origin.consent, origin.author),
+					"Planning approval changed",
+				);
+				if (!available().some((tool) => tool.name === name)) {
+					results.push(`${name}: not approved or not callable`);
+					continue;
+				}
+				const out = await ctx.executeTool(name, args, { signal });
+				check(
+					await stillApproved(ctx, origin.consent, origin.author),
+					"Planning approval changed",
+				);
+				const text =
+					out.isError || !available().some((tool) => tool.name === name)
+						? "Inspection failed or was blocked by Pi permissions"
+						: out.result.content
+								.flatMap((part) => (part.type === "text" ? [part.text] : []))
+								.join("\n")
+								.slice(0, 1800);
+				results.push(`${name}: ${text}`);
+			}
+			return {
+				content: [{ type: "text", text: results.join("\n").slice(0, 8000) }],
+				details: undefined,
+			};
+		},
+	});
 	// Only a real Pi tool gets the nested execution capability and permission
 	// hooks. Expose this one-shot handoff only after a valid draft is captured.
 	pi.registerTool({
@@ -163,7 +343,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		parameters: Type.Object({}),
 		exposure: "model-only",
 		executionMode: "sequential",
-		reachesTools: () => inspectionNames,
+		reachesTools: () => [...(planning?.handoff?.shared ?? [])],
 		async execute(id, _args, signal, _update, ctx) {
 			const h = planning?.handoff;
 			if (!planModeEnabled || !h || h.callId)
@@ -173,14 +353,23 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			const allowed = (name: string) =>
 				!turn?.aborted &&
 				planning?.handoff === h &&
-				activeInspection().has(name);
-			const tools = inspectionTools(ctx, h.shared, allowed);
+				!!access(ctx, h.consent, name).get(name)?.callable;
+			const origin = author;
+			const verify = async () => {
+				check(
+					(await stillApproved(ctx, h.consent, origin)) &&
+						[...h.shared].every(allowed),
+					"Planning approval or tool identity changed",
+				);
+			};
+			const tools = inspectionTools(ctx, h.shared, allowed, verify);
 			const read = tools.find(({ name }) => name === "read");
 			try {
 				h.advice = tools.length
 					? await consultAdvisor(ctx, h.input, turn, undefined, {
 							consent: h.consent,
 							tools,
+							verify,
 							guidance: (signal) =>
 								projectGuidance(
 									h.consent.root,
@@ -281,9 +470,14 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		description: "Toggle automatic plan feedback and select an advisor model",
 		handler: async (_args, ctx) => {
 			try {
-				await advisorSettings(ctx);
+				await advisorSettings(ctx, () =>
+					pi
+						.getAllTools()
+						.flatMap((tool) => approvals.candidate(tool, ctx) ?? []),
+				);
 				recentAdvice = undefined;
-				if (await currentProject(ctx)) displayInspection(ctx);
+				const consent = await currentProject(ctx);
+				if (consent) displayInspection(ctx, consent);
 			} catch (error) {
 				ctx.ui.notify(
 					error instanceof Error
@@ -299,8 +493,8 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		description:
 			"Show Project Advisor inspection tools and exclusions for this workspace",
 		handler: async (_args, ctx) => {
-			if (await currentProject(ctx).catch(() => undefined))
-				displayInspection(ctx);
+			const consent = await currentProject(ctx).catch(() => undefined);
+			if (consent) displayInspection(ctx, consent);
 			else
 				ctx.ui.notify(
 					"Project-aware Plan Advisor is not approved for this workspace.",
@@ -331,17 +525,22 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	});
 
 	// Filter request declarations, never mutate or persist Pi's active tool loadout.
-	pi.on("context_with_system", (event) => {
-		const active = project && activeInspection();
+	pi.on("context_with_system", (event, ctx) => {
+		const active = project && access(ctx, project);
 		const allows = (name: string) => {
-			if (!planModeEnabled) return name !== handoffTool && name !== gitTool;
+			if (!planModeEnabled)
+				return name !== handoffTool && name !== gitTool && name !== batchTool;
 			if (!policyResolved || planning?.revision || planning?.finish)
 				return false;
 			if (planning?.handoff)
 				return name === handoffTool && handoffStatus() === "available";
-			if (active) return active.has(name);
+			if (active) return !!active.get(name)?.direct;
 			return (
-				!disabledTools.has(name) && name !== handoffTool && name !== gitTool
+				!restricted &&
+				!disabledTools.has(name) &&
+				name !== handoffTool &&
+				name !== gitTool &&
+				name !== batchTool
 			);
 		};
 		const messages = event.messages.map((message) =>
@@ -377,8 +576,11 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				return block("No pending Plan Advisor handoff");
 			return;
 		}
-		if (name === gitTool && (!planModeEnabled || !project))
-			return block("Git inspection requires approved Project-aware Plan Mode");
+		if (
+			(name === gitTool || name === batchTool) &&
+			(!planModeEnabled || !project)
+		)
+			return block("Tool requires approved Project-aware Plan Mode");
 		if (!planModeEnabled) return;
 		if (!policyResolved)
 			return block(
@@ -391,33 +593,86 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				reason:
 					"Advisor follow-up is for drafting only. Respond with the final Plan: text without calling tools.",
 			};
-		if (project) {
+		const consent = project;
+		if (consent) {
+			const parentId = event.parentToolCallId;
+			const parent = parentId ? dispatched.get(parentId) : undefined;
+			const fromHandoff = !!h?.callId && parentId === h.callId;
+			const advisor = fromHandoff || parent?.advisor === true;
+			const origin = parent?.author ?? author;
+			const notApproved = () =>
+				block(`Plan mode: ${name} is not approved for inspection`);
 			if (
-				!activeInspection().has(name) ||
-				(h &&
-					(!h.callId ||
-						event.parentToolCallId !== h.callId ||
-						!h.shared.has(name))) ||
-				(!h && !declared.has(name))
+				(parentId &&
+					!fromHandoff &&
+					(parent?.name !== batchTool || parent.consent !== consent)) ||
+				(h && (!advisor || !h.shared.has(name))) ||
+				(!h && advisor) ||
+				(!parentId && !declared.has(name))
 			)
-				return block(
-					`Plan mode: ${name} is not approved for workspace inspection`,
-				);
+				return notApproved();
+			if (!(await stillApproved(ctx, consent, origin))) return notApproved();
+			const item = access(ctx, consent, name).get(name);
+			if (!item || !(parentId ? item.callable : item.direct))
+				return notApproved();
+			const budget = parent?.budget ??
+				(fromHandoff ? h?.budget : undefined) ?? {
+					calls: 0,
+					seen: new Set<string>(),
+				};
+			const depth = parent ? parent.depth + 1 : 0;
+			if (++budget.calls > 12 || depth > 3)
+				return block("Planning inspection budget exhausted");
 			try {
-				await scopePath(project.root, name, event.input, ctx.cwd);
+				await scopePath(consent.root, name, event.input, ctx.cwd);
 			} catch (error) {
 				return {
 					block: true,
 					reason: error instanceof Error ? error.message : "Path not approved",
 				};
 			}
+			budget.seen.add(name);
+			dispatched.set(event.toolCallId, {
+				name,
+				consent,
+				author: origin,
+				advisor,
+				budget,
+				depth,
+			});
 			return;
 		}
+		if (restricted)
+			return block("Project-aware approval is required for planning tools");
 		if (disabledTools.has(name))
 			return {
 				block: true,
 				reason: `Plan mode: ${name} is unavailable while planning. Use an active inspection tool instead.`,
 			};
+	});
+
+	pi.on("tool_result", async (event, ctx) => {
+		const call = dispatched.get(event.toolCallId);
+		if (!call) return;
+		const valid =
+			(await stillApproved(ctx, call.consent, call.author)) &&
+			[...(call.name === batchTool ? call.budget.seen : [call.name])].every(
+				(name) => access(ctx, call.consent, name).has(name),
+			);
+		if (!valid)
+			return {
+				content: [
+					{
+						type: "text",
+						text: "Inspection result withheld: approval or tool identity changed.",
+					},
+				],
+				details: {},
+				isError: true,
+			};
+	});
+	pi.on("tool_execution_end", ({ toolCallId }) => {
+		dispatched.delete(toolCallId);
 	});
 
 	// The critique is displayed in history but directs only the one drafting follow-up.
@@ -466,9 +721,11 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			project = undefined;
 			policyResolved = false;
 			try {
-				const approved = await currentProject(ctx);
+				const policy = await projectPolicy(ctx);
 				if (planModeEnabled && policyGeneration === generation) {
-					project = approved;
+					project = policy.project;
+					restricted = policy.restricted;
+					author = authorModel(ctx);
 					policyResolved = true;
 					const { contextFiles, skills } = event.systemPromptOptions;
 					resources = { contextFiles, skills };
@@ -491,7 +748,7 @@ You are in plan mode - a read-only exploration mode for safe code analysis.
 
 Restrictions:
 - Built-in shells, edit and write are unavailable.
-${project ? "- Use only the scoped workspace inspection tools declared on this request. Their read-only scope is shared with the Plan Advisor." : "- Other currently active tools remain available. Use dedicated inspection tools for exploration."}
+${project ? "- Use the declared inspection tools only to gather evidence. Approved extensions and MCP tools may reach beyond the workspace. If plan_batch is declared, call it with {} to list approved callable tools, including deferred MCP tools." : restricted ? "- Project-aware access is not approved for this workspace/model. Draft without tools and note any assumptions you could not verify." : "- Other currently active tools remain available. Use dedicated inspection tools for exploration."}
 
 Ask clarifying questions when important requirements are missing. If available, use the questionnaire tool.
 
@@ -649,7 +906,12 @@ After completing a step, put its [DONE:n] tag on a separate line.`,
 		}
 		if (project) {
 			const availability = handoffStatus();
-			if (availability !== "available" || !declared.size) {
+			const shared = new Set(
+				[...access(ctx, project)]
+					.filter(([, item]) => item.callable)
+					.map(([name]) => name),
+			);
+			if (availability !== "available" || !shared.size) {
 				flow.candidate = candidate;
 				candidate.status = `Plan mode — unreviewed (${availability === "available" ? "no active inspection tools" : `advisor handoff ${availability}`})`;
 				return;
@@ -657,7 +919,8 @@ After completing a step, put its [DONE:n] tag on a separate line.`,
 			flow.handoff = {
 				input,
 				consent: project,
-				shared: new Set(declared),
+				shared,
+				budget: { calls: 0, seen: new Set() },
 				candidate,
 			};
 			candidate.status =
@@ -833,6 +1096,7 @@ After completing a step, put its [DONE:n] tag on a separate line.`;
 		updateStatus(ctx);
 	}
 	pi.on("session_start", (_event, ctx) => {
+		approvals.start(ctx);
 		const forcePlan = pi.getFlag("plan") === true;
 		restoreState(ctx, forcePlan);
 		if (forcePlan) persistState();

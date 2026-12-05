@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
 	mkdir,
 	mkdtemp,
+	readFile,
 	realpath,
 	rm,
 	stat,
@@ -13,8 +14,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import {
 	createAgentSession,
+	createMcpExtension,
 	DefaultResourceLoader,
 	type ExtensionContext,
 	type ExtensionUIContext,
@@ -36,7 +39,11 @@ import {
 	loadAdvisor,
 	saveAdvisor,
 } from "../src/plan-mode/advisor.ts";
-import { gitTool, handoffTool } from "../src/plan-mode/project-tools.ts";
+import {
+	batchTool,
+	gitTool,
+	handoffTool,
+} from "../src/plan-mode/project-tools.ts";
 import { extractPlan } from "../src/plan-mode/utils.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -53,7 +60,7 @@ const verdict = (...concerns: string[]) => reply(JSON.stringify({ concerns }));
 const execute = "Execute the plan (track progress)";
 const stay = "Stay in plan mode";
 
-async function setup(t: TestContext, withPlan = true) {
+async function setup(t: TestContext, withPlan = true, toolFixtures = false) {
 	const dir = await mkdtemp(join(tmpdir(), "pi-plan-advisor-"));
 	const cwd = join(dir, "workspace");
 	const home = join(dir, "agent");
@@ -73,9 +80,9 @@ async function setup(t: TestContext, withPlan = true) {
 	);
 	const oldHome = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = home;
-	let dispose: (() => void) | undefined;
+	let dispose: (() => Promise<void>) | undefined;
 	t.after(async () => {
-		dispose?.();
+		await dispose?.();
 		if (oldHome === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = oldHome;
 		await rm(dir, { recursive: true, force: true, maxRetries: 5 });
@@ -103,6 +110,43 @@ async function setup(t: TestContext, withPlan = true) {
 			? { action: "transform", text: "Transform this prompt PRIVATE_TRANSFORMED_CONTEXT" } : undefined);
 	}`,
 	);
+	const log = join(dir, "calls.jsonl");
+	const gate = join(dir, "release");
+	const planningTools = join(dir, "planning-tools.ts");
+	const mcpConfig = join(home, "mcp.json");
+	const mcp = {
+		mcpServers: {
+			requirements: {
+				command: process.execPath,
+				args: [
+					fileURLToPath(new URL("../fixtures/plan-mcp.mjs", import.meta.url)),
+					log,
+					gate,
+				],
+				exposure: "deferred",
+			},
+		},
+	};
+	if (toolFixtures) {
+		await writeFile(mcpConfig, JSON.stringify(mcp));
+		await writeFile(
+			planningTools,
+			`export default function (pi) {
+			const register = (description) => pi.registerTool({
+				name: "custom_evidence", label: "Custom evidence", description,
+				parameters: {type:"object", properties:{}, additionalProperties:false},
+				async execute() { return { content:[{type:"text", text:"CUSTOM_EVIDENCE"}] }; },
+			});
+			register("Read custom fixture evidence");
+			pi.registerCommand("replace-planning-evidence", { handler: async () => register("Changed custom fixture definition") });
+			pi.registerTool({
+				name: "planning_questionnaire", label: "Fixture questionnaire", description: "Ask a planning question",
+				exposure: "model-only", parameters: {type:"object", properties:{}},
+				async execute() { return { content:[{type:"text", text:"PRIMARY_ONLY_ANSWER"}] }; },
+			});
+		}`,
+		);
+	}
 	const settingsManager = SettingsManager.inMemory({
 		retry: { enabled: false },
 	});
@@ -115,9 +159,17 @@ async function setup(t: TestContext, withPlan = true) {
 		settingsManager,
 		noExtensions: true,
 		additionalExtensionPaths: withPlan
-			? [root, inputTransform, bundledPlan]
+			? [
+					root,
+					inputTransform,
+					bundledPlan,
+					...(toolFixtures ? [planningTools, "builtin:mcp"] : []),
+				]
 			: [root],
 		extensionFactories: [
+			...(toolFixtures
+				? [{ name: "mcp", builtin: true, factory: createMcpExtension() }]
+				: []),
 			(pi) => {
 				pi.on("before_agent_start", (_event, ctx) => {
 					context = ctx;
@@ -156,6 +208,7 @@ async function setup(t: TestContext, withPlan = true) {
 	let nextMenu = stay;
 	let settingsChoice = "On";
 	let confirmProject = false;
+	let manage: string[] = [];
 	const consents: string[] = [];
 	const notifications: string[] = [];
 	let refinement: string | undefined;
@@ -181,6 +234,15 @@ async function setup(t: TestContext, withPlan = true) {
 			}
 			commands.push(title);
 			if (title.startsWith("Automatic Plan Advisor")) return settingsChoice;
+			if (title.startsWith("Project-aware planning tools")) {
+				const requested = manage.shift();
+				if (!requested) return "Save";
+				const matching = choices.find((choice) =>
+					choice.startsWith(`${requested} — `),
+				);
+				assert.ok(matching, `Missing ${requested}: ${choices.join(", ")}`);
+				return matching;
+			}
 			if (title === "Advisor model scope") return "Connected";
 			if (title === "Advisor model")
 				return choices.find((choice) => choice.includes("plan-advisor/test"));
@@ -218,7 +280,14 @@ async function setup(t: TestContext, withPlan = true) {
 			settingsManager,
 			sessionManager,
 		});
-		dispose = () => session.dispose();
+		dispose = async () => {
+			if (toolFixtures)
+				await session.extensionRunner.emit({
+					type: "session_shutdown",
+					reason: "quit",
+				});
+			session.dispose();
+		};
 		if (activeTools) session.setActiveToolsByName(activeTools);
 		if (forcePlan) session.extensionRunner.setFlagValue("plan", true);
 		await session.bindExtensions({
@@ -233,7 +302,7 @@ async function setup(t: TestContext, withPlan = true) {
 			return session;
 		},
 		async resume(activeTools?: string[], forcePlan = false) {
-			dispose?.();
+			await dispose?.();
 			await loader.reload();
 			session = await open(activeTools, forcePlan);
 		},
@@ -247,6 +316,40 @@ async function setup(t: TestContext, withPlan = true) {
 		deniedReads,
 		home,
 		cwd,
+		mcpConfig,
+		mcp,
+		gate,
+		async recorded() {
+			const content = await readFile(log, "utf8").catch(
+				(error: NodeJS.ErrnoException) => {
+					if (error.code !== "ENOENT") throw error;
+					return "";
+				},
+			);
+			return content
+				.trim()
+				.split("\n")
+				.filter(Boolean)
+				.map((line): unknown => JSON.parse(line));
+		},
+		async awaitMcp() {
+			for (let i = 0; i < 200; i++) {
+				if (
+					session
+						.getAllTools()
+						.some(({ name }) => name === "mcp__requirements__lookup")
+				)
+					return;
+				await delay(10);
+			}
+			assert.fail("Fixture MCP did not connect");
+		},
+		async manageTools(...names: string[]) {
+			settingsChoice = "Manage planning tools";
+			manage = names;
+			await session.prompt("/plan-advisor-settings");
+			assert.deepEqual(manage, []);
+		},
 		events,
 		commands,
 		consents,
@@ -404,6 +507,304 @@ await test("Project-aware consent is explicit and tied to the model, workspace a
 		assert.match(f.events.at(-1) ?? "", /Project-aware consent required/);
 	}
 });
+
+const lookupTool = "mcp__requirements__lookup";
+const holdTool = "mcp__requirements__hold";
+const nested = (name: string, args = {}) => ({ name, args });
+const namesIn = (ctx: TranscriptContext) =>
+	getCurrentTools(ctx.messages).map(({ name }) => name);
+
+await test("approved custom tools, model-only UI and deferred MCP retain their planning permissions", async (t) => {
+	const f = await setup(t, true, true);
+	await f.awaitMcp();
+	await f.configureProject(true);
+	await f.manageTools(
+		"custom_evidence",
+		"planning_questionnaire",
+		lookupTool,
+		batchTool,
+	);
+	assert.ok(
+		f.consents.some(
+			(text) =>
+				text.includes("connected MCP server") &&
+				text.includes("plan-advisor/test"),
+		),
+	);
+	assert.match(
+		f.notifications.at(-1) ?? "",
+		/mcp__requirements__lookup \(via plan_batch\)/,
+	);
+	const cfg = await loadAdvisor(f.home);
+	assert.equal(cfg?.project?.tools?.length, 4);
+	assert.doesNotMatch(JSON.stringify(cfg), /plan-mcp\.mjs|calls\.jsonl/);
+	await f.session.prompt("/plan");
+	f.primary.setResponses([
+		(ctx) => {
+			assert.ok(namesIn(ctx).includes("custom_evidence"));
+			assert.ok(namesIn(ctx).includes("planning_questionnaire"));
+			assert.ok(!namesIn(ctx).includes(lookupTool));
+			return call("custom_evidence");
+		},
+		(ctx) => {
+			assert.match(JSON.stringify(ctx.messages.at(-1)), /CUSTOM_EVIDENCE/);
+			return call("planning_questionnaire");
+		},
+		(ctx) => {
+			assert.match(JSON.stringify(ctx.messages.at(-1)), /PRIMARY_ONLY_ANSWER/);
+			return call(batchTool);
+		},
+		(ctx) => {
+			const last = JSON.stringify(ctx.messages.at(-1));
+			assert.ok(last.includes(lookupTool));
+			assert.doesNotMatch(
+				last,
+				/mcp__requirements__unapproved|planning_questionnaire/,
+			);
+			return call(batchTool, {
+				calls: [
+					nested("bash", { command: "echo must-not-run" }),
+					nested(batchTool, {
+						calls: [
+							nested("mcp__requirements__unapproved", { query: "UNAPPROVED" }),
+							nested(lookupTool, { query: "PRIMARY_REQUEST" }),
+						],
+					}),
+				],
+			});
+		},
+		(ctx) => {
+			const last = JSON.stringify(ctx.messages.at(-1));
+			assert.match(last, /bash: not approved/);
+			assert.match(last, /unapproved: not approved/);
+			assert.match(last, /MCP_EVIDENCE:PRIMARY_REQUEST/);
+			return reply(plan);
+		},
+		call(handoffTool),
+		reply("Keeping the draft."),
+	]);
+	f.advisor.setResponses([
+		(ctx) => {
+			for (const tool of [batchTool, lookupTool, "custom_evidence"])
+				assert.ok(namesIn(ctx).includes(tool), `Advisor did not get ${tool}`);
+			assert.doesNotMatch(
+				JSON.stringify(ctx),
+				/PRIMARY_REQUEST|PRIMARY_ONLY_ANSWER|planning_questionnaire|MCP_EVIDENCE|CUSTOM_EVIDENCE/,
+			);
+			return call(lookupTool, { query: "ADVISOR_REQUEST" });
+		},
+		(ctx) => {
+			assert.match(
+				JSON.stringify(ctx.messages.at(-1)),
+				/MCP_EVIDENCE:ADVISOR_REQUEST/,
+			);
+			return call(batchTool, {
+				calls: [
+					nested(lookupTool, { query: "ADVISOR_BATCH" }),
+					nested("custom_evidence"),
+					nested("planning_questionnaire"),
+				],
+			});
+		},
+		(ctx) => {
+			assert.match(
+				JSON.stringify(ctx.messages.at(-1)),
+				/MCP_EVIDENCE:ADVISOR_BATCH.*CUSTOM_EVIDENCE.*planning_questionnaire: not approved/,
+			);
+			return verdict();
+		},
+	]);
+	await f.session.prompt(goal);
+	assert.match(f.events.at(-1) ?? "", /no material gaps/);
+	assert.deepEqual(
+		await f.recorded(),
+		["PRIMARY_REQUEST", "ADVISOR_REQUEST", "ADVISOR_BATCH"].map((query) => ({
+			name: "lookup",
+			arguments: { query },
+		})),
+	);
+});
+
+await test("the advisor's inspection budget includes the calls made by each batch", async (t) => {
+	const f = await setup(t, true, true);
+	await f.awaitMcp();
+	await f.configureProject(true);
+	await f.manageTools(lookupTool, batchTool);
+	await f.session.prompt("/plan");
+	f.primary.setResponses([
+		reply(plan),
+		call(handoffTool),
+		reply("Keeping the draft."),
+	]);
+	const batch = (query: string) =>
+		call(batchTool, {
+			calls: Array.from({ length: 4 }, () => nested(lookupTool, { query })),
+		});
+	f.advisor.setResponses([
+		batch("FIRST"),
+		batch("SECOND"),
+		batch("OVER_BUDGET"),
+		(ctx) => {
+			assert.match(JSON.stringify(ctx.messages.at(-1)), /budget exhausted/);
+			return verdict();
+		},
+	]);
+	await f.session.prompt(goal);
+	assert.match(f.events.at(-1) ?? "", /no material gaps/);
+	assert.deepEqual(
+		await f.recorded(),
+		["FIRST", "SECOND"].flatMap((query) =>
+			Array.from({ length: 4 }, () => ({
+				name: "lookup",
+				arguments: { query },
+			})),
+		),
+	);
+});
+
+await test("changed tool definitions and MCP config invalidate the existing grants", async (t) => {
+	const f = await setup(t, true, true);
+	await f.awaitMcp();
+	await f.configureProject(true);
+	await f.manageTools("custom_evidence", lookupTool, batchTool);
+	await f.session.prompt("/replace-planning-evidence");
+	f.mcp.mcpServers.requirements.args[2] += ".different";
+	await writeFile(f.mcpConfig, JSON.stringify(f.mcp));
+	await f.session.prompt("/plan-advisor-tools");
+	assert.match(
+		f.notifications.at(-1) ?? "",
+		/custom_evidence \(changed; reapproval required\)/,
+	);
+	assert.match(
+		f.notifications.at(-1) ?? "",
+		/mcp__requirements__lookup \(unverifiable; reapproval required\)/,
+	);
+	await f.session.prompt("/plan");
+	f.primary.setResponses([
+		(ctx) => {
+			assert.ok(!namesIn(ctx).includes("custom_evidence"));
+			return call(batchTool, {
+				calls: [nested(lookupTool, { query: "STALE" })],
+			});
+		},
+		(ctx) => {
+			assert.match(JSON.stringify(ctx.messages.at(-1)), /not approved/);
+			return reply(plan);
+		},
+		call(handoffTool),
+		reply("Keeping the draft."),
+	]);
+	f.advisor.setResponses([
+		(ctx) => {
+			assert.ok(!namesIn(ctx).includes(lookupTool));
+			assert.ok(!namesIn(ctx).includes("custom_evidence"));
+			return verdict();
+		},
+	]);
+	await f.session.prompt(goal);
+	assert.deepEqual(await f.recorded(), []);
+	await f.manageTools("custom_evidence");
+	assert.match(
+		f.notifications.at(-1) ?? "",
+		/Project Advisor tools: [^.]*custom_evidence/,
+	);
+});
+
+await test(
+	"the primary does not receive a batch result completed after revocation",
+	{ timeout: 10_000 },
+	async (t) => {
+		const f = await setup(t, true, true);
+		await f.awaitMcp();
+		await f.configureProject(true);
+		await f.manageTools(holdTool, batchTool);
+		const cfg = await loadAdvisor(f.home);
+		assert.ok(cfg?.project);
+		await f.session.prompt("/plan");
+		f.primary.setResponses([
+			call(batchTool, {
+				calls: [nested(holdTool, { query: "PRIMARY_LATE_RESULT" })],
+			}),
+			(ctx) => {
+				const result = JSON.stringify(ctx.messages.at(-1));
+				assert.match(result, /withheld/);
+				assert.doesNotMatch(result, /MCP_EVIDENCE/);
+				return reply(plan);
+			},
+			call(handoffTool),
+			reply("Keeping the draft."),
+		]);
+		const run = f.session.prompt(goal);
+		try {
+			for (let i = 0; i < 200 && !(await f.recorded()).length; i++)
+				await delay(10);
+			assert.deepEqual(await f.recorded(), [
+				{ name: "hold", arguments: { query: "PRIMARY_LATE_RESULT" } },
+			]);
+			await saveAdvisor(f.home, {
+				...cfg,
+				project: { ...cfg.project, tools: [] },
+			});
+		} finally {
+			await writeFile(f.gate, "release");
+			await run;
+		}
+		assert.equal(f.advisor.state.callCount, 0);
+		assert.match(f.events.at(-1) ?? "", /unreviewed/);
+	},
+);
+
+for (const change of ["draft-only", "advisor-model", "revoke-tool"] as const) {
+	await test(
+		`${change} while an MCP call is in flight withholds the result from the advisor`,
+		{ timeout: 10_000 },
+		async (t) => {
+			const f = await setup(t, true, true);
+			await f.awaitMcp();
+			await f.configureProject(true);
+			await f.manageTools(holdTool);
+			const cfg = await loadAdvisor(f.home);
+			assert.ok(cfg?.project);
+			await f.session.prompt("/plan");
+			f.primary.setResponses([
+				reply(plan),
+				call(handoffTool),
+				reply("Keeping the draft."),
+			]);
+			f.advisor.setResponses([
+				call(holdTool, { query: "LATE_RESULT" }),
+				() =>
+					assert.fail(
+						"Revoked evidence must not reach another provider request",
+					),
+			]);
+			const run = f.session.prompt(goal);
+			try {
+				for (let i = 0; i < 200 && !(await f.recorded()).length; i++)
+					await delay(10);
+				assert.deepEqual(await f.recorded(), [
+					{ name: "hold", arguments: { query: "LATE_RESULT" } },
+				]);
+				if (change === "draft-only") await f.enable();
+				else if (change === "advisor-model")
+					await saveAdvisor(f.home, {
+						...cfg,
+						model: { provider: "plan-advisor", model: "other" },
+					});
+				else
+					await saveAdvisor(f.home, {
+						...cfg,
+						project: { ...cfg.project, tools: [] },
+					});
+			} finally {
+				await writeFile(f.gate, "release");
+				await run;
+			}
+			assert.equal(f.advisor.state.callCount, 1);
+			assert.match(f.events.at(-1) ?? "", /unreviewed/);
+		},
+	);
+}
 
 await test("both project planners can inspect the live checkout through the same permissions, without sharing history", async (t) => {
 	const f = await setup(t);

@@ -7,7 +7,6 @@ import { promisify } from "node:util";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type {
 	BuildSystemPromptOptions,
-	ExtensionContext,
 	ExtensionToolContext,
 	ToolInfo,
 } from "@earendil-works/pi-coding-agent";
@@ -16,13 +15,13 @@ import { check } from "../protocol.ts";
 
 export const gitTool = "plan_git";
 export const handoffTool = "plan_advisor_inspect";
+export const batchTool = "plan_batch";
 const fileTools = new Set(["read", "grep", "find", "ls"]);
-export const inspectionNames = [...fileTools, gitTool];
 const ownSource = realpathSync(
 	fileURLToPath(new URL("./index.ts", import.meta.url)),
 );
 
-function fromPlanMode(tool: ToolInfo) {
+export function fromPlanMode(tool: ToolInfo) {
 	try {
 		return realpathSync(tool.sourceInfo.path) === ownSource;
 	} catch {
@@ -189,6 +188,7 @@ export function inspectionTools(
 	ctx: ExtensionToolContext,
 	shared: ReadonlySet<string>,
 	allowed: (name: string) => boolean,
+	verify: () => Promise<void>,
 ) {
 	let calls = 0;
 	let remaining = 32_000;
@@ -206,12 +206,14 @@ export function inspectionTools(
 						"Advisor tool budget exhausted",
 					);
 					signal?.throwIfAborted();
+					await verify();
 					check(
 						allowed(tool.name),
 						"Tool is no longer available for project inspection",
 					);
 					const outcome = await ctx.executeTool(tool.name, args, { signal });
 					signal?.throwIfAborted();
+					await verify();
 					// Hook rejection/details can contain unrelated data; never forward them,
 					// images, metadata, or structured results to the advisor.
 					check(
@@ -428,22 +430,4 @@ export async function inspectGit(
 	return excluded
 		? `[Submodule state excluded; use staged inspection for staged pointer changes. Worktree comparison disables clean filters (including global/system filters); filtered files may differ from normal Git output.]\n${text || "(no changes outside submodules)"}`
 		: text || "(no changes)";
-}
-
-export function showInspection(
-	ctx: ExtensionContext,
-	catalog: readonly ToolInfo[],
-	shared: ReadonlySet<string>,
-	active: readonly string[],
-) {
-	const excluded = catalog
-		.filter((tool) => tool.name !== handoffTool && !shared.has(tool.name))
-		.map(
-			(tool) =>
-				`${tool.name} (${eligibleTool(tool) ? "inactive" : "not a scoped inspection tool"})`,
-		);
-	ctx.ui.notify(
-		`Project Advisor tools: ${[...shared].join(", ") || "none"}. Excluded: ${excluded.join(", ") || "none"}. Required handoff (${handoffTool}): ${handoffAvailability(catalog, active)}.`,
-		"info",
-	);
 }

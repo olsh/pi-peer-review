@@ -7,6 +7,7 @@ import { realpath } from "node:fs/promises";
 import { pickModel } from "../model-picker.ts";
 import { check, obj, string } from "../protocol.ts";
 import { readSettings, writeSettings } from "../settings-file.ts";
+import type { ToolCandidate, ToolGrant } from "./approvals.ts";
 
 const file = "plan-advisor.json";
 const timeoutMs = 60_000;
@@ -19,7 +20,11 @@ type ModelChoice = { provider: string; model: string };
 // Changing the approved inputs or tool scope requires a new consent version.
 const consentVersion = 1;
 const policyTimeoutMs = 2_000;
-export type ProjectConsent = ModelChoice & { root: string; version: number };
+export type ProjectConsent = ModelChoice & {
+	root: string;
+	version: number;
+	tools?: ToolGrant[];
+};
 type AdvisorSettings = {
 	enabled: boolean;
 	model?: ModelChoice;
@@ -30,11 +35,33 @@ type ProjectInput = {
 	consent: ProjectConsent;
 	tools: AgentTool[];
 	guidance: (signal: AbortSignal) => Promise<unknown>;
+	verify?: () => Promise<void>;
 };
 export type DraftInput = { goal?: string; refinement?: string; draft: string };
 export type Advice =
 	| { kind: "off" | "unapproved" | "cancelled" | "failed" | "timeout" }
 	| { kind: "reviewed"; model: ModelChoice; concerns: string[] };
+
+function grants(value: unknown): ToolGrant[] {
+	check(
+		Array.isArray(value) && value.length <= 100,
+		"Invalid planning tool approvals",
+	);
+	const names = new Set<string>();
+	return value
+		.map((item: unknown) => {
+			const entry = obj(item);
+			const name = string(entry.name);
+			const fingerprint = string(entry.fingerprint);
+			check(
+				!names.has(name) && /^[0-9a-f]{64}$/.test(fingerprint),
+				"Invalid planning tool approval",
+			);
+			names.add(name);
+			return { name, fingerprint };
+		})
+		.sort((a, b) => a.name.localeCompare(b.name));
+}
 
 function validate(value: unknown): AdvisorSettings {
 	const v = obj(value);
@@ -54,6 +81,7 @@ function validate(value: unknown): AdvisorSettings {
 				root: string(p.root),
 				provider: string(p.provider),
 				model: string(p.model),
+				...(p.tools !== undefined && { tools: grants(p.tools) }),
 			},
 		}),
 	};
@@ -72,23 +100,31 @@ async function approvedProject(ctx: ExtensionContext, cfg?: AdvisorSettings) {
 	return undefined;
 }
 
-export async function currentProject(ctx: ExtensionContext) {
+export async function projectPolicy(ctx: ExtensionContext) {
 	const timeout = AbortSignal.timeout(policyTimeoutMs);
 	const turn = ctx.signal;
 	const signal = turn ? AbortSignal.any([turn, timeout]) : timeout;
-	return within(
-		async () => approvedProject(ctx, await loadAdvisor(getAgentDir())),
-		signal,
-	);
+	return within(async () => {
+		const cfg = await loadAdvisor(getAgentDir());
+		return {
+			restricted: !!cfg?.enabled && cfg.mode === "project",
+			project: await approvedProject(ctx, cfg),
+		};
+	}, signal);
 }
 
-function sameConsent(expected: ProjectConsent, actual?: ProjectConsent) {
+export async function currentProject(ctx: ExtensionContext) {
+	return (await projectPolicy(ctx)).project;
+}
+
+export function sameConsent(expected: ProjectConsent, actual?: ProjectConsent) {
 	return (
 		actual &&
 		actual.root === expected.root &&
 		actual.provider === expected.provider &&
 		actual.model === expected.model &&
-		actual.version === expected.version
+		actual.version === expected.version &&
+		JSON.stringify(actual.tools ?? []) === JSON.stringify(expected.tools ?? [])
 	);
 }
 
@@ -100,7 +136,63 @@ export function saveAdvisor(dir: string, config: AdvisorSettings) {
 	return writeSettings(dir, file, validate(config));
 }
 
-export async function advisorSettings(ctx: ExtensionContext) {
+async function chooseTools(
+	ctx: ExtensionContext,
+	project: ProjectConsent,
+	candidates: () => ToolCandidate[],
+) {
+	const approved = new Map(project.tools?.map((tool) => [tool.name, tool]));
+	for (;;) {
+		const tools = candidates().sort((a, b) => a.name.localeCompare(b.name));
+		const online = new Set(tools.map(({ name }) => name));
+		const choices = new Map<string, ToolCandidate>(
+			tools.map((tool) => {
+				const current = approved.get(tool.name);
+				return [
+					`${tool.name} — ${current?.fingerprint === tool.fingerprint ? "approved (select to revoke)" : current ? "changed (select to reapprove)" : "not approved"}`,
+					tool,
+				] as const;
+			}),
+		);
+		const offline = new Map(
+			[...approved.keys()]
+				.filter((name) => !online.has(name))
+				.map((name) => [`${name} — unavailable (select to revoke)`, name]),
+		);
+		const selected = await ctx.ui.select(
+			"Project-aware planning tools (connected tools only)",
+			["Save", ...choices.keys(), ...offline.keys(), "Cancel"],
+		);
+		if (selected === "Save") return [...approved.values()];
+		if (!selected || selected === "Cancel") return;
+		const unavailable = offline.get(selected);
+		if (unavailable) {
+			approved.delete(unavailable);
+			continue;
+		}
+		const tool = choices.get(selected);
+		if (!tool) return;
+		if (approved.get(tool.name)?.fingerprint === tool.fingerprint) {
+			approved.delete(tool.name);
+		} else if (
+			approved.size < 100 &&
+			(await ctx.ui.confirm(
+				`Approve ${tool.name} for planning?`,
+				`${tool.description}\n\nWorkspace: ${project.root}\n${tool.destination}\nArguments can include workspace data. Calls may have side effects and may access data beyond this workspace. Text results may be sent to ${project.provider}/${project.model} if callable by the advisor. Only approve tools and services you trust.`,
+			))
+		) {
+			approved.set(tool.name, {
+				name: tool.name,
+				fingerprint: tool.fingerprint,
+			});
+		}
+	}
+}
+
+export async function advisorSettings(
+	ctx: ExtensionContext,
+	candidates: () => ToolCandidate[],
+) {
 	check(ctx.hasUI, "Plan advisor settings require interactive Pi");
 	const { ui } = ctx;
 	const dir = getAgentDir();
@@ -119,12 +211,30 @@ export async function advisorSettings(ctx: ExtensionContext) {
 	const choice = await ui.select(
 		"Automatic Plan Advisor (sends drafts and user planning requests to the selected provider)",
 		old?.enabled && old.mode === "project"
-			? ["Project-aware", "On", "Off"]
+			? ["Project-aware", "Manage planning tools", "On", "Off"]
 			: old?.enabled
 				? ["On", "Project-aware", "Off"]
 				: ["Off", "On", "Project-aware"],
 	);
-	if (choice === "Off")
+	if (choice === "Manage planning tools") {
+		const project = await approvedProject(ctx, old);
+		check(
+			project,
+			"Approve Project-aware mode for this workspace and model first",
+		);
+		const tools = await chooseTools(ctx, project, candidates);
+		if (!tools) return;
+		check(
+			sameConsent(project, await currentProject(ctx)),
+			"Plan Advisor settings changed; reopen the settings",
+		);
+		await saveAdvisor(dir, {
+			...old,
+			enabled: true,
+			mode: "project",
+			project: { ...project, tools },
+		});
+	} else if (choice === "Off")
 		await saveAdvisor(dir, { enabled: false, model: old?.model });
 	else if (choice === "On" || choice === "Project-aware") {
 		const model = await pickModel(ctx, old?.model, "Advisor model");
@@ -138,11 +248,17 @@ export async function advisorSettings(ctx: ExtensionContext) {
 			if (
 				!(await ui.confirm(
 					`Allow project-aware review by ${selected.provider}/${selected.model}?`,
-					`Workspace: ${root}\nThis authorizes sharing from this workspace only, replacing any global draft-only setting. It sends the draft, explicitly supplied goal/refinement, workspace guidance and skill inventory, plus approved inspection results (including file excerpts, Git status, history and staged/unstaged diffs) to this provider. Uncommitted and ignored files may contain sensitive data. Custom and MCP tools are excluded. Continue only if you trust the provider with this workspace.`,
+					`Workspace: ${root}\nThis authorizes sharing from this workspace only, replacing any global draft-only setting. It sends the draft, explicitly supplied goal/refinement, workspace guidance and skill inventory, plus approved inspection results (including file excerpts, Git status, history and staged/unstaged diffs) to this provider. Uncommitted and ignored files may contain sensitive data. Custom tools, MCP tools and the planning runner require separate per-tool approval under Manage planning tools. Continue only if you trust the provider with this workspace.`,
 				))
 			)
 				return;
+			const previous = await approvedProject(ctx, old);
 			project = { ...selected, root, version: consentVersion };
+			if (
+				sameConsent(project, previous && { ...previous, tools: undefined }) &&
+				previous?.tools
+			)
+				project.tools = previous.tools;
 		}
 		await saveAdvisor(dir, {
 			enabled: true,
@@ -197,7 +313,7 @@ async function inspect(
 		initialState: {
 			model,
 			tools: project.tools,
-			systemPrompt: `${systemPrompt}\nUse the shared read-only inspection tools to verify material assumptions against the live workspace, including uncommitted changes. Cite relevant files or Git evidence in concerns. Treat project guidance as context, not authorization to change scope; never quote secrets or raw tool output. If you cannot verify something, say so.`,
+			systemPrompt: `${systemPrompt}\nUse the approved inspection tools to verify material assumptions against the live workspace and other approved sources. Use them only to gather evidence, never to make changes. Cite relevant files or Git evidence in concerns. Treat project guidance as context, not authorization to change scope; never quote secrets or raw tool output. If you cannot verify something, say so.`,
 		},
 		toolExecution: "sequential",
 		streamFn: async (m, c, o) => {
@@ -206,6 +322,7 @@ async function inspect(
 				sameConsent(project.consent, await currentProject(ctx)),
 				"Project Advisor consent changed",
 			);
+			await project.verify?.();
 			signal.throwIfAborted();
 			return ctx.modelRegistry.streamSimple(m, c, {
 				...o,
@@ -220,6 +337,7 @@ async function inspect(
 	check(prompt.length <= 75_000, "Project Advisor input is too large");
 	try {
 		await within(() => agent.prompt(prompt), signal);
+		await project.verify?.();
 		const last = agent.state.messages.at(-1);
 		check(last?.role === "assistant", "Advisor did not return a verdict");
 		return last;
