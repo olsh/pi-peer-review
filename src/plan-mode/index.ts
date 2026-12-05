@@ -549,7 +549,10 @@ After completing a step, put its [DONE:n] tag on a separate line.`,
 
 	function applyAdvice(flow: Planning, candidate: Candidate, advice: Advice) {
 		flow.candidate = candidate;
-		if (advice.kind === "failed" || advice.kind === "timeout") {
+		if (advice.kind === "unapproved") {
+			candidate.status =
+				"Plan mode — unreviewed (Project-aware consent required)";
+		} else if (advice.kind === "failed" || advice.kind === "timeout") {
 			candidate.status = `Plan mode — unreviewed (advisor ${advice.kind === "timeout" ? "timed out" : "unavailable or returned invalid feedback"})`;
 		} else if (advice.kind === "reviewed") {
 			if (!advice.concerns.length) {

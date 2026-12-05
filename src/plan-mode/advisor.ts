@@ -18,10 +18,12 @@ Return only a JSON object with one key: {"concerns":["issue and suggested change
 type ModelChoice = { provider: string; model: string };
 // Changing the approved inputs or tool scope requires a new consent version.
 const consentVersion = 1;
+const policyTimeoutMs = 2_000;
 export type ProjectConsent = ModelChoice & { root: string; version: number };
 type AdvisorSettings = {
 	enabled: boolean;
 	model?: ModelChoice;
+	mode?: "project";
 	project?: ProjectConsent;
 };
 type ProjectInput = {
@@ -31,7 +33,7 @@ type ProjectInput = {
 };
 export type DraftInput = { goal?: string; refinement?: string; draft: string };
 export type Advice =
-	| { kind: "off" | "cancelled" | "failed" | "timeout" }
+	| { kind: "off" | "unapproved" | "cancelled" | "failed" | "timeout" }
 	| { kind: "reviewed"; model: ModelChoice; concerns: string[] };
 
 function validate(value: unknown): AdvisorSettings {
@@ -40,9 +42,12 @@ function validate(value: unknown): AdvisorSettings {
 	const m = v.model === undefined ? undefined : obj(v.model);
 	check(!v.enabled || m, "Select an advisor model");
 	const p = v.project === undefined ? undefined : obj(v.project);
+	check(v.mode === undefined || v.mode === "project", "Invalid advisor mode");
 	return {
 		enabled: v.enabled,
 		model: m && { provider: string(m.provider), model: string(m.model) },
+		// A grant, even one with an obsolete version, never implies global On.
+		...((v.mode === "project" || p) && { mode: "project" as const }),
 		...(p?.version === consentVersion && {
 			project: {
 				version: consentVersion,
@@ -68,7 +73,13 @@ async function approvedProject(ctx: ExtensionContext, cfg?: AdvisorSettings) {
 }
 
 export async function currentProject(ctx: ExtensionContext) {
-	return approvedProject(ctx, await loadAdvisor(getAgentDir()));
+	const timeout = AbortSignal.timeout(policyTimeoutMs);
+	const turn = ctx.signal;
+	const signal = turn ? AbortSignal.any([turn, timeout]) : timeout;
+	return within(
+		async () => approvedProject(ctx, await loadAdvisor(getAgentDir())),
+		signal,
+	);
 }
 
 function sameConsent(expected: ProjectConsent, actual?: ProjectConsent) {
@@ -107,7 +118,7 @@ export async function advisorSettings(ctx: ExtensionContext) {
 	}
 	const choice = await ui.select(
 		"Automatic Plan Advisor (sends drafts and user planning requests to the selected provider)",
-		old?.project
+		old?.enabled && old.mode === "project"
 			? ["Project-aware", "On", "Off"]
 			: old?.enabled
 				? ["On", "Project-aware", "Off"]
@@ -127,13 +138,18 @@ export async function advisorSettings(ctx: ExtensionContext) {
 			if (
 				!(await ui.confirm(
 					`Allow project-aware review by ${selected.provider}/${selected.model}?`,
-					`Workspace: ${root}\nThis sends the draft, explicitly supplied goal/refinement, workspace guidance and skill inventory, plus approved inspection results (including file excerpts, Git status, history and staged/unstaged diffs) to this provider. Uncommitted and ignored files may contain sensitive data. Custom and MCP tools are excluded. Continue only if you trust the provider with this workspace.`,
+					`Workspace: ${root}\nThis authorizes sharing from this workspace only, replacing any global draft-only setting. It sends the draft, explicitly supplied goal/refinement, workspace guidance and skill inventory, plus approved inspection results (including file excerpts, Git status, history and staged/unstaged diffs) to this provider. Uncommitted and ignored files may contain sensitive data. Custom and MCP tools are excluded. Continue only if you trust the provider with this workspace.`,
 				))
 			)
 				return;
 			project = { ...selected, root, version: consentVersion };
 		}
-		await saveAdvisor(dir, { enabled: true, model: selected, project });
+		await saveAdvisor(dir, {
+			enabled: true,
+			model: selected,
+			mode: project ? "project" : undefined,
+			project,
+		});
 	} else return;
 	ui.notify(`Plan Advisor: ${choice === "On" ? "draft-only" : choice}`, "info");
 }
@@ -232,7 +248,9 @@ export async function consultAdvisor(
 				sameConsent(project.consent, approved),
 				"Project Advisor consent changed",
 			);
-		} else check(!approved, "Project Advisor requires an inspection handoff");
+		} else if (cfg.mode === "project") {
+			return { kind: approved ? "failed" : "unapproved" };
+		}
 		const { provider, model: id } = cfg.model;
 		const model = ctx.modelRegistry.find(provider, id);
 		check(

@@ -380,9 +380,8 @@ const call = (name: string, args: Parameters<typeof fauxToolCall>[1] = {}) =>
 
 await test("Project-aware consent is explicit and tied to the model, workspace and scope version", async (t) => {
 	const f = await setup(t);
-	await f.enable();
 	await f.configureProject(false);
-	assert.equal((await loadAdvisor(f.home))?.project, undefined);
+	assert.equal(await loadAdvisor(f.home), undefined);
 	assert.match(f.consents.at(-1) ?? "", /staged\/unstaged diffs/);
 	await f.configureProject(true);
 	const cfg = await loadAdvisor(f.home);
@@ -400,18 +399,9 @@ await test("Project-aware consent is explicit and tied to the model, workspace a
 	].entries()) {
 		await saveAdvisor(f.home, changed);
 		f.primary.setResponses([reply(`${plan}\n3. Check scope ${i}.`)]);
-		f.advisor.setResponses([
-			(ctx) => {
-				assert.deepEqual(getCurrentTools(ctx.messages), []);
-				assert.doesNotMatch(
-					JSON.stringify(ctx.messages),
-					/WORKSPACE_PLAN_GUIDANCE/,
-				);
-				return verdict();
-			},
-		]);
 		await f.session.prompt("Check consent boundaries");
-		assert.equal(f.advisor.state.callCount, i + 1);
+		assert.equal(f.advisor.state.callCount, 0);
+		assert.match(f.events.at(-1) ?? "", /Project-aware consent required/);
 	}
 });
 
@@ -663,6 +653,31 @@ await test("unresolved planning policy blocks custom tool dispatch and surfaces 
 	assert.match(
 		f.notifications.at(-1) ?? "",
 		/Could not resolve Plan Mode tool policy/,
+	);
+});
+
+await test("startup policy deadline leaves tools blocked but lets the primary draft", async (t) => {
+	const f = await setup(t);
+	await f.configureProject(true);
+	await f.session.prompt("/plan");
+	const timer = new AbortController();
+	const realTimeout = AbortSignal.timeout;
+	t.mock.method(AbortSignal, "timeout", (ms: number) => {
+		if (ms !== 2_000) return realTimeout(ms);
+		timer.abort(new Error("policy deadline"));
+		return timer.signal;
+	});
+	f.primary.setResponses([
+		(ctx) => {
+			assert.deepEqual(getCurrentTools(ctx.messages), []);
+			return reply(plan);
+		},
+	]);
+	await f.session.prompt(goal);
+	assert.equal(f.advisor.state.callCount, 0);
+	assert.match(
+		f.events.at(-1) ?? "",
+		/unreviewed \(inspection policy unresolved\)/,
 	);
 });
 

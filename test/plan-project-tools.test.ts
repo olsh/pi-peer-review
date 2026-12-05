@@ -72,7 +72,11 @@ await test("project guidance reads verified live content, not Pi's cached text",
 	const alias = join(home, "alias");
 	await symlink(root, alias, "junction");
 	await symlink(home, join(root, "escape"), "junction");
+	await mkdir(join(root, "internal"));
+	await symlink(join(root, "internal"), join(root, "linked"), "junction");
+	await writeFile(join(root, "internal", "AGENTS.md"), "linked guidance");
 	await writeFile(path, "live guidance");
+	const reads: unknown[] = [];
 	await writeFile(outside, "outside content");
 	const guidance = await projectGuidance(
 		root,
@@ -81,6 +85,10 @@ await test("project guidance reads verified live content, not Pi's cached text",
 			contextFiles: [
 				{ path: join(alias, "AGENTS.md"), content: "old outside content" },
 				{ path: outside, content: "external" },
+				{
+					path: join(alias, "linked", "AGENTS.md"),
+					content: "internal symlink",
+				},
 				{
 					path: join(alias, "escape", "outside.md"),
 					content: "external symlink",
@@ -94,7 +102,7 @@ await test("project guidance reads verified live content, not Pi's cached text",
 			description: "Read fixture guidance",
 			parameters: Type.Object({}),
 			async execute(_id, args) {
-				assert.deepEqual(args, { path, limit: 120 });
+				reads.push(args);
 				return {
 					content: [{ type: "text", text: await readFile(path, "utf8") }],
 					details: undefined,
@@ -102,6 +110,7 @@ await test("project guidance reads verified live content, not Pi's cached text",
 			},
 		},
 	);
+	assert.deepEqual(reads, [{ path, limit: 120 }]);
 	assert.deepEqual(guidance, {
 		instructions: [{ path: "AGENTS.md", content: "live guidance" }],
 		skills: [],
@@ -149,6 +158,34 @@ await test("Git staged diff includes pointer-only changes without a nested submo
 		await inspectGit(root, "unstaged"),
 		/Submodule state excluded[\s\S]*no changes outside submodules/,
 	);
+});
+
+await test("Git worktree evidence qualifies clean filters and clips large displayed diffs", async (t) => {
+	const temp = await mkdtemp(join(tmpdir(), "plan-git-output-"));
+	t.after(() => rm(temp, { recursive: true, force: true, maxRetries: 3 }));
+	const root = await realpath(temp);
+	const git = (args: string[]) => localGit(root, args);
+	await git(["init", "-b", "test"]);
+	await git(["config", "user.name", "Fixture"]);
+	await git(["config", "user.email", "fixture@example.invalid"]);
+	await git(["config", "filter.fixture.clean", "sed s/worktree-raw/CLEAN/g"]);
+	await writeFile(
+		join(root, ".gitattributes"),
+		"filtered.txt filter=fixture\n",
+	);
+	await writeFile(join(root, "filtered.txt"), "CLEAN\n");
+	await git(["add", "."]);
+	await git(["commit", "-m", "baseline"]);
+	await writeFile(join(root, "filtered.txt"), "worktree-raw\n");
+	assert.equal(await git(["diff", "--", "filtered.txt"]), "");
+	const evidence = await inspectGit(root, "unstaged");
+	assert.match(evidence, /disables clean filters[\s\S]*\+worktree-raw/);
+	await writeFile(join(root, "large.txt"), "large diff line\n".repeat(90_000));
+	await git(["add", "large.txt"]);
+	assert.ok((await git(["diff", "--cached"])).length > 1_048_576);
+	const staged = await inspectGit(root, "staged");
+	assert.match(staged, /large\.txt[\s\S]*\[Git output clipped\]$/);
+	assert.ok(staged.length < 12_100);
 });
 
 await test("Git planning inspection reads live changes without running configured helpers or writing the index", async (t) => {

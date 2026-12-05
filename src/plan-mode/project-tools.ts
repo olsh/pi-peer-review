@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { constants, realpathSync } from "node:fs";
 import { access, realpath, stat } from "node:fs/promises";
 import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -148,6 +148,11 @@ export async function projectGuidance(
 		signal.throwIfAborted();
 		try {
 			const path = await resolveInspectionPath(root, cwd, file.path);
+			const requested = resolve(root, file.path);
+			const rel = relativePath(root, requested) ?? relativePath(cwd, requested);
+			// Do not silently substitute the name of a link target for the
+			// guidance filename that the operator's read policy may protect.
+			if (!rel || resolve(root, rel) !== path) continue;
 			signal.throwIfAborted();
 			// Use the same native dispatch and Pi permission hooks as model calls.
 			// Never send Pi's cached content from an earlier branch/link target.
@@ -236,6 +241,42 @@ export const gitParameters = Type.Object({
 	operation: Type.Union(operations.map((operation) => Type.Literal(operation))),
 });
 const run = promisify(execFile);
+const gitDisplayLimit = 12_000;
+const gitUnavailable =
+	"Git inspection unavailable (not a repository, missing objects, cancellation, or output limit)";
+
+function displayGit(
+	executable: string,
+	args: string[],
+	options: {
+		cwd: string;
+		env: NodeJS.ProcessEnv;
+		signal?: AbortSignal;
+		timeout: number;
+		windowsHide: boolean;
+	},
+) {
+	return new Promise<string>((resolve, reject) => {
+		const child = spawn(executable, args, {
+			...options,
+			stdio: ["ignore", "pipe", "ignore"],
+		});
+		let prefix = "";
+		let clipped = false;
+		child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+			// Drain stdout so Git can finish, but never retain the full diff.
+			const left = gitDisplayLimit - prefix.length;
+			if (chunk.length > left) clipped = true;
+			if (left > 0) prefix += chunk.slice(0, left);
+		});
+		child.once("error", () => reject(new Error(gitUnavailable)));
+		child.once("close", (code) => {
+			if (code === 0)
+				resolve(clipped ? `${prefix}\n[Git output clipped]` : prefix);
+			else reject(new Error(gitUnavailable));
+		});
+	});
+}
 
 export async function gitExecutable(
 	root: string,
@@ -286,36 +327,25 @@ export async function inspectGit(
 		GIT_NO_LAZY_FETCH: "1",
 	});
 	const executable = await gitExecutable(root);
+	const options = { cwd: root, env, signal, windowsHide: true, timeout: 8_000 };
+	const argv = (args: string[]) => [
+		"--no-pager",
+		"--no-replace-objects",
+		"-c",
+		"core.fsmonitor=false",
+		"-c",
+		"core.untrackedCache=false",
+		...args,
+	];
 	const git = async (args: string[], absent = false) => {
 		signal?.throwIfAborted();
 		try {
 			return (
-				await run(
-					executable,
-					[
-						"--no-pager",
-						"--no-replace-objects",
-						"-c",
-						"core.fsmonitor=false",
-						"-c",
-						"core.untrackedCache=false",
-						...args,
-					],
-					{
-						cwd: root,
-						env,
-						signal,
-						windowsHide: true,
-						timeout: 8_000,
-						maxBuffer: 1_048_576,
-					},
-				)
+				await run(executable, argv(args), { ...options, maxBuffer: 1_048_576 })
 			).stdout;
 		} catch (error) {
 			if (absent && (error as { code?: unknown }).code === 1) return "";
-			throw new Error(
-				"Git inspection unavailable (not a repository, missing objects, cancellation, or output limit)",
-			);
+			throw new Error(gitUnavailable);
 		}
 	};
 	check(operations.includes(operation), "Unknown Git inspection operation");
@@ -388,15 +418,16 @@ export async function inspectGit(
 							: ["--ignore-submodules=all"]),
 						"--",
 					];
-	const text = await git([...prefix, ...args]);
+	signal?.throwIfAborted();
+	const text = await displayGit(
+		executable,
+		argv([...prefix, ...args]),
+		options,
+	);
 	const excluded = operation === "unstaged" || operation === "status";
-	const report =
-		text.length > 12_000
-			? `${text.slice(0, 12_000)}\n[Git output clipped]`
-			: text || (excluded ? "(no changes outside submodules)" : "(no changes)");
 	return excluded
-		? `[Submodule state excluded; use staged inspection for staged pointer changes.]\n${report}`
-		: report;
+		? `[Submodule state excluded; use staged inspection for staged pointer changes. Worktree comparison disables clean filters (including global/system filters); filtered files may differ from normal Git output.]\n${text || "(no changes outside submodules)"}`
+		: text || "(no changes)";
 }
 
 export function showInspection(
