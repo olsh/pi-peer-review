@@ -44,7 +44,7 @@ type Run = {
 export default function extension(pi: ExtensionAPI) {
 	let run: Run | undefined,
 		resources: Resources | undefined,
-		latch = "";
+		failedThisTurn = false;
 	const transcript = new Transcript();
 	const view = transcriptView(transcript);
 	const record = (
@@ -69,12 +69,13 @@ export default function extension(pi: ExtensionAPI) {
 	async function close(ctx: ExtensionContext, r: Run, reason?: string) {
 		if (run !== r) return;
 		if (reason) {
-			latch = reason;
 			if (r.wf && r.wf.phase !== "failed") r.wf.fail(reason);
 			if (!r.wf)
 				record(r, "Result", `Failed · ${reason}\nPush: not authorized`);
 		}
-		if (r.wf?.phase === "failed") latch = r.wf.stopReason;
+		const failure =
+			reason ?? (r.wf?.phase === "failed" ? r.wf.stopReason : undefined);
+		if (failure) failedThisTurn = true;
 		r.wf?.dispose();
 		r.controller.abort();
 		try {
@@ -83,12 +84,12 @@ export default function extension(pi: ExtensionAPI) {
 			run = undefined;
 			if (r.wf && r.transcriptRun === transcript.runId) status(ctx, r.wf);
 			const result = r.wf?.summary();
-			const summary = latch
-				? `Peer review failed · ${latch}`
+			const summary = failure
+				? `Peer review failed · ${failure}`
 				: result
 					? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed · Push: ${result.push}\n${result.stopReason}`
 					: "Review ended";
-			ctx.ui.notify(summary, latch ? "warning" : "info");
+			ctx.ui.notify(summary, failure ? "warning" : "info");
 		}
 	}
 	async function cancel(ctx: ExtensionContext, reason: string) {
@@ -97,14 +98,19 @@ export default function extension(pi: ExtensionAPI) {
 		r.controller.abort(new Error(reason));
 		if (!r.busy) await close(ctx, r, reason);
 	}
-	async function start(ctx: ExtensionContext, intent?: Intent, base?: string) {
+	async function start(
+		ctx: ExtensionContext,
+		intent?: Intent,
+		base?: string,
+		operator = false,
+	) {
 		check(
 			!run,
 			"Review already active; do not start another or retry the push",
 		);
 		check(
-			!latch,
-			"Automatic review paused after failure; inspect /peer-review transcript, then use /peer-review retry",
+			operator || !failedThisTurn,
+			"Review failed this turn; do not retry automatically. Ask the operator to address the failure and try again.",
 		);
 		transcript.reset(true);
 		ctx.ui.setStatus(statusKey, undefined);
@@ -253,8 +259,10 @@ export default function extension(pi: ExtensionAPI) {
 	});
 	pi.on("message_start", (e, ctx) => {
 		// Queued user prompts can start a conversation turn within the same agent run.
-		if (!run && e.message.role === "user")
-			ctx.ui.setStatus(statusKey, undefined);
+		if (e.message.role === "user") {
+			failedThisTurn = false;
+			if (!run) ctx.ui.setStatus(statusKey, undefined);
+		}
 	});
 	pi.on("agent_before_settle", async (e, ctx) => {
 		const r = run;
@@ -291,7 +299,11 @@ export default function extension(pi: ExtensionAPI) {
 		await cancel(ctx, "Session ended");
 		resources = undefined;
 	});
-	const trigger = async (ctx: ExtensionContext, command: string) => {
+	const trigger = async (
+		ctx: ExtensionContext,
+		command: string,
+		operator = false,
+	) => {
 		const i = intercept(command);
 		const verbs = i
 			? []
@@ -317,7 +329,7 @@ export default function extension(pi: ExtensionAPI) {
 				throw new Error(
 					"Push blocked: use a standalone git push [remote [branch[:destination]]] from the repository, not a wrapper, compound command, or unsupported flag",
 				);
-			return await start(ctx, i);
+			return await start(ctx, i, undefined, operator);
 		} catch (e) {
 			return error(e);
 		}
@@ -344,7 +356,7 @@ export default function extension(pi: ExtensionAPI) {
 		}
 	});
 	pi.on("user_bash", async (e, ctx) => {
-		const reason = await trigger(ctx, e.command);
+		const reason = await trigger(ctx, e.command, true);
 		if (!reason) return;
 		if (run?.wf && ctx.isIdle())
 			pi.sendMessage(
@@ -364,7 +376,7 @@ export default function extension(pi: ExtensionAPI) {
 		name: "peer_review",
 		label: "Start peer review",
 		description:
-			"Begin independent review of clean committed HEAD against optional base. Manual mode never pushes.",
+			"Begin independent review of committed HEAD against optional base. Manual mode never pushes.",
 		exposure: "model-only",
 		parameters: Type.Object({ base: Type.Optional(Type.String()) }),
 		async execute(_id, { base }, _s, _u, ctx) {
@@ -420,7 +432,7 @@ export default function extension(pi: ExtensionAPI) {
 		name: "peer_review_validate",
 		label: "Validate review fixes",
 		description:
-			"Run appropriate tests via a primary shell on the clean committed fix state. Select a test command whose exit status reports success/failure. Do not include secrets.",
+			"Run appropriate tests via the primary shell at the fix commit. Local files may affect results; select tests that verify the committed fix without relying on uncommitted changes. Do not include secrets.",
 		parameters: Type.Object({
 			command: Type.String(),
 			shell: Type.Optional(
@@ -451,7 +463,7 @@ export default function extension(pi: ExtensionAPI) {
 					check(!outcome.isError, "Validation command failed; push is blocked");
 					check(
 						same(before, await w.host.snapshot(true)),
-						"Git state changed during tests",
+						"Committed Git scope changed during tests",
 					);
 				} catch (e) {
 					record(r, "Validation", `Failed · ${error(e)}`, "debug");
@@ -468,7 +480,6 @@ export default function extension(pi: ExtensionAPI) {
 			try {
 				check(!run, "Stop the active review first");
 				await settings(ctx);
-				latch = "";
 			} catch (e) {
 				ctx.ui.notify(error(e), "warning");
 			}
@@ -486,7 +497,7 @@ export default function extension(pi: ExtensionAPI) {
 	});
 	pi.registerCommand("peer-review", {
 		description:
-			"Review committed changes [base], inspect transcript or permissions, or retry after failure",
+			"Review committed changes [base] or inspect transcript or permissions",
 		async handler(args, ctx) {
 			try {
 				if (args.trim() === "transcript") {
@@ -503,17 +514,13 @@ export default function extension(pi: ExtensionAPI) {
 					}
 					return;
 				}
-				if (args.trim() === "retry") {
-					check(!run, "Review still active");
-					latch = "";
-					ctx.ui.notify(
-						"Failure latch reset. Retry the original push to start a new full review.",
-						"info",
-					);
-					return;
-				}
 				resources = ctx.getSystemPromptOptions();
-				const text = await start(ctx, undefined, args.trim() || undefined);
+				const text = await start(
+					ctx,
+					undefined,
+					args.trim() || undefined,
+					true,
+				);
 				pi.sendMessage(
 					{ customType: "peer-review", content: text, display: true },
 					{ triggerTurn: true },

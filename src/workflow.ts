@@ -200,7 +200,7 @@ export class Workflow {
 						base: this.scope.base,
 						tip: this.scope.tip,
 						patch,
-						task: "Investigate the complete committed diff and return only the Codex verdict JSON.",
+						task: "Investigate the complete committed diff and use history to inspect outgoing commits, including changes later reverted. Return only the Codex verdict JSON.",
 					}),
 				),
 				(v) => ({
@@ -290,7 +290,7 @@ export class Workflow {
 				message("FIX_REQUEST", this.round, {
 					items: todo,
 					debate: answer,
-					task: `Fix every confirmed defect, regardless of priority. Commit fixes as new commits (no amend/rebase); do not push. Run peer_review_validate with appropriate tests on the final committed tree. Then call peer_review_exchange with reply={version:1,type:"FIX_RESULT",round:${this.round},payload:{items:[{id,status:"fixed"|"failed",evidence:"..."}],head:"<full tested commit>",passed:true|false,validation:"results"}}.`,
+					task: `Fix every confirmed defect, regardless of priority. Commit only the fixes as new commits (no amend/rebase); leave unrelated local edits and staged changes alone. Do not push. Run peer_review_validate with tests that verify the committed fixes without relying on uncommitted changes. Then call peer_review_exchange with reply={version:1,type:"FIX_RESULT",round:${this.round},payload:{items:[{id,status:"fixed"|"failed",evidence:"..."}],head:"<full tested commit>",passed:true|false,validation:"results"}}.`,
 				}),
 			),
 		);

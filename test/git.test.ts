@@ -78,8 +78,20 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	await git(remote, ["update-ref", c.dest, a.tip, b.tip]);
 	await assert.rejects(replay(c, { upstream: false }, s));
 	assert.equal(await git(remote, ["rev-parse", c.dest]), a.tip);
-	await writeFile(join(work, "dirty"), "x");
-	await assert.rejects(scope(work, intent), /stash/);
+	await writeFile(join(work, "dirty"), "untracked-only\n");
+	await writeFile(join(work, "original"), "staged-only\n");
+	await g("add", "original");
+	await writeFile(join(work, "original"), "unstaged-only\n");
+	const status = await g("status", "--porcelain");
+	const dirty = await scope(work, intent);
+	assert.doesNotMatch(await diff(dirty), /(?:untracked|staged|unstaged)-only/);
+	assert.equal(await replay(dirty, intent, s), "pushed");
+	assert.equal(await git(remote, ["rev-parse", dirty.dest]), c.tip);
+	assert.equal(
+		await git(remote, ["show", `${dirty.dest}:original`]),
+		"original",
+	);
+	assert.equal(await g("status", "--porcelain"), status);
 });
 await test("scope statistics count commits and the net diff (including renamed and binary files)", async (t) => {
 	const work = await mkdtemp(join(tmpdir(), "pi review stats "));

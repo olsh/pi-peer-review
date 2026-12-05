@@ -369,7 +369,6 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		);
 
 		await session.prompt("/peer-review transcript");
-		await session.prompt("/peer-review retry");
 		await writeFile(
 			join(home, "peer-review.json"),
 			JSON.stringify({
@@ -463,6 +462,54 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			info,
 			/Listing committed files|Tool permissions|Git scope|Independent investigation|"overall_explanation"/,
 		);
+
+		// A dirty worktree is ignored; a failed attempt suppresses automatic retries
+		// only until the operator asks again. The remote advances only after review.
+		await writeFile(join(work, "value"), "STAGED_ONLY\n");
+		await g("add", "value");
+		await writeFile(join(work, "value"), "WORKTREE_ONLY\n");
+		await writeFile(join(work, "scratch"), "UNTRACKED_ONLY\n");
+		const status = await g("status", "--porcelain");
+		const push = call("bash", { command: "git push origin HEAD:reviewed" });
+		primary.setResponses([
+			push,
+			exchange({}),
+			push,
+			(ctx) => {
+				assert.match(JSON.stringify(ctx), /Review failed this turn/);
+				return reply("Stopped after review failure.");
+			},
+		]);
+		peer.setResponses([reply("invalid"), reply("still invalid")]);
+		await session.prompt("Push the committed changes");
+		assert.match(
+			notifications.at(-1) ?? "",
+			/Invalid structured reviewer response/,
+		);
+		assert.equal(
+			await git(remote, ["rev-parse", "refs/heads/reviewed"]),
+			final,
+		);
+
+		primary.setResponses([push, exchange({}), reply("Finished.")]);
+		let reviewedCommittedOnly = false;
+		peer.setResponses([
+			(ctx) => {
+				const text = JSON.stringify(ctx);
+				assert.match(text, /\+better/);
+				assert.doesNotMatch(text, /STAGED_ONLY|WORKTREE_ONLY|UNTRACKED_ONLY/);
+				reviewedCommittedOnly = true;
+				return verdict();
+			},
+		]);
+		await session.prompt("Try the push again");
+		assert.equal(reviewedCommittedOnly, true);
+		assert.equal(
+			await git(remote, ["show", "refs/heads/reviewed:value"]),
+			"better",
+		);
+		assert.equal(await g("status", "--porcelain"), status);
+		assert.equal(await g("show", ":value"), "STAGED_ONLY");
 	} finally {
 		await session.extensionRunner.emit({
 			type: "session_shutdown",

@@ -111,10 +111,6 @@ export async function scope(
 	const name = branch(source),
 		tip = await g(["rev-parse", "--verify", source]);
 	check(
-		!(await g(["status", "--porcelain", "--untracked-files=normal"])),
-		"Commit or stash changes before review",
-	);
-	check(
 		(await g(["rev-parse", "--is-shallow-repository"])) === "false",
 		"Shallow history is unsupported",
 	);
