@@ -61,7 +61,13 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	await g("config", "--add", "remote.origin.pushOption", "ci.skip");
 	await assert.rejects(replay(await scope(work, intent), intent, s), /options/);
 	await g("config", "--unset-all", "remote.origin.pushOption");
+	await g("config", "remote.origin.push", "refs/heads/main:refs/heads/release");
+	await assert.rejects(
+		scope(work, { remote: "origin", src: "main", upstream: false }),
+		/explicit destination/,
+	);
 	const a = await scope(work, intent);
+	await g("config", "--unset", "remote.origin.push");
 	assert.match(await diff(a), /original/);
 	assert.match(await diff(a), /second/);
 	assert.deepEqual(await scopeStats(a), {
@@ -130,13 +136,25 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	]);
 	await assert.rejects(
 		scope(shallow, undefined, s, "origin/diverged"),
-		/review base in this shallow checkout/,
+		/shallow checkout is missing review history/,
 	);
+	await assert.rejects(
+		scope(shallow, { ...intent, dst: "refs/heads/new-topic" }, s),
+		/shallow checkout is missing review history/,
+	);
+	assert.equal(await diff(await scope(shallow, undefined, s, "HEAD")), "");
 
-	// Both parents are common ancestors. Only this branch's merge is outgoing.
+	// Both parents are common ancestors and they disagree on the diff baseline.
 	const tree = await g("rev-parse", `${b.tip}^{tree}`);
 	const left = await g("commit-tree", tree, "-p", b.tip, "-m", "left");
-	const right = await g("commit-tree", tree, "-p", b.tip, "-m", "right");
+	const right = await g(
+		"commit-tree",
+		await g("rev-parse", `${a.tip}^{tree}`),
+		"-p",
+		b.tip,
+		"-m",
+		"right",
+	);
 	const ourMerge = await g(
 		"commit-tree",
 		tree,
@@ -160,13 +178,19 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	await g("update-ref", "refs/heads/crisscross", ourMerge);
 	await g("update-ref", "refs/remotes/other/crisscross", theirMerge);
 	await g("switch", "crisscross");
-	const crisscross = await scope(work, {
-		remote: "other",
-		src: "HEAD",
-		upstream: false,
-	});
-	assert.equal(await changesets(crisscross, 0), `${ourMerge} local merge`);
-	assert.equal((await scopeStats(crisscross)).commits, 1);
+	await assert.rejects(
+		scope(work, {
+			remote: "other",
+			src: "HEAD",
+			upstream: false,
+		}),
+		/Multiple common ancestors/,
+	);
+	// With a chosen diff base, history still excludes both shared parents.
+	const chosen = await scope(work, undefined, s, left);
+	const exactHistory = { ...chosen, old: theirMerge };
+	assert.equal(await changesets(exactHistory, 0), `${ourMerge} local merge`);
+	assert.equal((await scopeStats(exactHistory)).commits, 1);
 	await g("switch", "main");
 
 	await g("config", "push.default", "upstream");

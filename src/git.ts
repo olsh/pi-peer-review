@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdir, rmdir, realpath } from "node:fs/promises";
+import { mkdir, rmdir, realpath, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -156,16 +156,41 @@ async function reviewBase(
 	signal?: AbortSignal,
 ) {
 	const fork =
-		ref && (await localGit(root, ["merge-base", ref, tip], signal, true));
-	if (ref && !fork)
-		check(
-			(await localGit(
-				root,
-				["rev-parse", "--is-shallow-repository"],
-				signal,
-			)) === "false",
-			"Cannot find the review base in this shallow checkout. Deepen it or choose a known local base.",
+		ref &&
+		(await localGit(root, ["merge-base", "--all", ref, tip], signal, true));
+	check(
+		!fork.includes("\n"),
+		"Multiple common ancestors. Choose an explicit local base for /peer-review.",
+	);
+	const path = await localGit(
+		root,
+		["rev-parse", "--git-path", "shallow"],
+		signal,
+	);
+	const boundaries = await readFile(resolve(root, path), {
+		encoding: "utf8",
+		signal,
+	}).catch((e: NodeJS.ErrnoException) => {
+		if (e.code === "ENOENT") return "";
+		throw e;
+	});
+	if (boundaries.trim()) {
+		const message =
+			"The shallow checkout is missing review history. Deepen it or choose a local base with complete outgoing history.";
+		check(!ref || fork, message);
+		const outgoing = new Set(
+			(await localGit(root, ["rev-list", range(ref, tip), "--"], signal)).split(
+				/\r?\n/,
+			),
 		);
+		check(
+			!boundaries
+				.trim()
+				.split(/\r?\n/)
+				.some((oid) => outgoing.has(oid)),
+			message,
+		);
+	}
 	return fork || (await emptyTree(root, signal));
 }
 export async function scope(
@@ -240,8 +265,8 @@ export async function scope(
 	);
 	const endpoint = await pushEndpoint(root, remote, signal);
 	check(
-		i.src || !(await conf(`remote.${remote}.push`)),
-		"Specify one branch explicitly when the remote has configured push refspecs",
+		i.dst || !(await conf(`remote.${remote}.push`)),
+		"Specify an explicit destination when the remote has configured push refspecs",
 	);
 	const mirror = await conf(`remote.${remote}.mirror`);
 	check(
@@ -298,7 +323,7 @@ export const same = (a: Scope, b: Scope, allowTip = false) =>
 		(k) =>
 			(allowTip && k === "tip") || a[k as keyof Scope] === b[k as keyof Scope],
 	);
-const commitRange = (s: Scope) => (s.old ? `${s.old}..${s.tip}` : s.tip);
+const range = (base: string, tip: string) => (base ? `${base}..${tip}` : tip);
 
 export async function changesets(
 	s: Scope,
@@ -307,7 +332,14 @@ export async function changesets(
 ) {
 	return localGit(
 		s.root,
-		["log", "--format=%H %s", `--skip=${offset}`, "-100", commitRange(s), "--"],
+		[
+			"log",
+			"--format=%H %s",
+			`--skip=${offset}`,
+			"-100",
+			range(s.old, s.tip),
+			"--",
+		],
 		signal,
 	);
 }
@@ -356,7 +388,11 @@ export const diff = (s: Scope, signal?: AbortSignal) =>
 
 export async function scopeStats(s: Scope, signal?: AbortSignal) {
 	const [count, numstat] = await Promise.all([
-		localGit(s.root, ["rev-list", "--count", commitRange(s), "--"], signal),
+		localGit(
+			s.root,
+			["rev-list", "--count", range(s.old, s.tip), "--"],
+			signal,
+		),
 		committedDiff(s, ["--numstat"], signal),
 	]);
 	const rows = numstat ? numstat.split("\n") : [];
