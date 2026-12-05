@@ -463,29 +463,46 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			/Listing committed files|Tool permissions|Git scope|Independent investigation|"overall_explanation"/,
 		);
 
-		// A dirty worktree is ignored; a failed attempt suppresses automatic retries
-		// only until the operator asks again. The remote advances only after review.
+		// Dirty files don't block review, but staged changes must not be swept into
+		// a fix commit. A failed review suppresses automatic retries for this turn.
 		await writeFile(join(work, "value"), "STAGED_ONLY\n");
 		await g("add", "value");
 		await writeFile(join(work, "value"), "WORKTREE_ONLY\n");
 		await writeFile(join(work, "scratch"), "UNTRACKED_ONLY\n");
+		await writeFile(join(work, ".gitattributes"), "value -diff\n");
+		const outgoing = await g("rev-parse", "HEAD");
+		assert.match(
+			await g("diff", final, outgoing, "--", "value"),
+			/Binary files/,
+		);
 		const status = await g("status", "--porcelain");
 		const push = call("bash", { command: "git push origin HEAD:reviewed" });
 		primary.setResponses([
 			push,
 			exchange({}),
+			exchange(
+				message("AUTHOR_RESPONSE", 1, {
+					items: [{ id, decision: "accept", evidence }],
+				}),
+			),
 			push,
 			(ctx) => {
 				assert.match(JSON.stringify(ctx), /Review failed this turn/);
 				return reply("Stopped after review failure.");
 			},
 		]);
-		peer.setResponses([reply("invalid"), reply("still invalid")]);
+		peer.setResponses([
+			verdict(body),
+			reply(
+				JSON.stringify(
+					message("REVIEWER_RESPONSE", 1, {
+						items: [{ id, decision: "confirm", evidence }],
+					}),
+				),
+			),
+		]);
 		await session.prompt("Push the committed changes");
-		assert.match(
-			notifications.at(-1) ?? "",
-			/Invalid structured reviewer response/,
-		);
+		assert.match(notifications.at(-1) ?? "", /checkout is dirty/);
 		assert.equal(
 			await git(remote, ["rev-parse", "refs/heads/reviewed"]),
 			final,
@@ -498,6 +515,17 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 				const text = JSON.stringify(ctx);
 				assert.match(text, /\+better/);
 				assert.doesNotMatch(text, /STAGED_ONLY|WORKTREE_ONLY|UNTRACKED_ONLY/);
+				return call("history", { commit: outgoing });
+			},
+			(ctx) => {
+				const history = ctx.messages.filter(
+					(m) => m.role === "toolResult" && m.toolName === "history",
+				);
+				assert.match(JSON.stringify(history), /\+better/);
+				assert.doesNotMatch(
+					JSON.stringify(history),
+					/STAGED_ONLY|WORKTREE_ONLY|UNTRACKED_ONLY/,
+				);
 				reviewedCommittedOnly = true;
 				return verdict();
 			},

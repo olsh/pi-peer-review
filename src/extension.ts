@@ -148,9 +148,24 @@ export default function extension(pi: ExtensionAPI) {
 			}
 			const model = await modelFor(ctx, cfg);
 			signal.throwIfAborted();
-			const snapshot = async (allowFix: boolean) => {
+			const snapshot: Workflow["host"]["snapshot"] = async (mode) => {
 				const previous = r.wf?.scope ?? initial;
 				const now = await scope(ctx.cwd, intent, signal, base);
+				const allowFix = mode === "fix";
+				if (mode === "before-fix" || allowFix)
+					check(
+						!(await git(
+							now.root,
+							[
+								"status",
+								"--porcelain",
+								"--untracked-files=normal",
+								"--ignore-submodules=none",
+							],
+							signal,
+						)),
+						"Confirmed findings need fixes, but the checkout is dirty. Preserve local changes separately before retrying.",
+					);
 				check(
 					same(now, previous, allowFix),
 					"Review scope or Git state changed",
@@ -432,7 +447,7 @@ export default function extension(pi: ExtensionAPI) {
 		name: "peer_review_validate",
 		label: "Validate review fixes",
 		description:
-			"Run appropriate tests via the primary shell at the fix commit. Local files may affect results; select tests that verify the committed fix without relying on uncommitted changes. Do not include secrets.",
+			"Run appropriate tests via the primary shell on the clean committed fix state. Select a test command whose exit status reports success/failure. Do not include secrets.",
 		parameters: Type.Object({
 			command: Type.String(),
 			shell: Type.Optional(
@@ -448,7 +463,7 @@ export default function extension(pi: ExtensionAPI) {
 					w.phase === "remediate" && !intercept(command),
 					"Validation requires remediation and a non-push test command",
 				);
-				const before = await w.host.snapshot(true);
+				const before = await w.host.snapshot("fix");
 				check(before.tip !== w.scope?.tip, "Commit fixes before validation");
 				const name =
 					shell ??
@@ -462,7 +477,7 @@ export default function extension(pi: ExtensionAPI) {
 					);
 					check(!outcome.isError, "Validation command failed; push is blocked");
 					check(
-						same(before, await w.host.snapshot(true)),
+						same(before, await w.host.snapshot("fix")),
 						"Committed Git scope changed during tests",
 					);
 				} catch (e) {

@@ -251,6 +251,7 @@ const committedDiff = (s: Scope, options: string[], signal?: AbortSignal) =>
 	git(
 		s.root,
 		[
+			`--attr-source=${s.tip}`,
 			"diff",
 			"--no-ext-diff",
 			"--no-textconv",

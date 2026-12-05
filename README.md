@@ -4,7 +4,7 @@
 
 ## Install
 
-Requires Pi **1.8.0** APIs, Node 22.19+ (development/CI uses 24), Git on PATH, and an authenticated Pi provider. Supports native Windows, Linux and macOS. On Windows install Git for Windows; WSL isn't needed. The primary needs a callable Pi shell for validating fixes. A reviewer needs no shell.
+Requires Pi **1.8.0** APIs, Node 22.19+ (development/CI uses 24), Git 2.43+ on PATH (for committed attribute lookup), and an authenticated Pi provider. Supports native Windows, Linux and macOS. On Windows install Git for Windows; WSL isn't needed. The primary needs a callable Pi shell for validating fixes. A reviewer needs no shell.
 
 Give Git read access to the private `olsh/pi-peer-review` repository first (for example, `gh auth login` followed by `gh auth setup-git`, or your Git credential manager). Do not embed a token in a URL. Then use Pi's Git package installer:
 
@@ -54,7 +54,7 @@ The primary can call `peer_review` with an optional `base`. `peer_review_exchang
 2. Pi **blocks the shell call**. That is expected: the extension has captured the intent. Don't retry it. Review proceeds in the original primary conversation, not a replacement author session.
 3. A new reviewer sees the complete net diff, not merely the latest commit. It can inspect the committed files and outgoing commit history. It submits the original Codex verdict. The orchestrator validates it and assigns IDs like `R1F2`.
 4. The primary investigates **every** finding and accepts, challenges or requests evidence. The same reviewer confirms, withdraws or revises. A revision goes back to the author; it isn't silently accepted. Outstanding disagreement at the turn limit is a visible dispute.
-5. The primary remediates all confirmed issues, commits only the fixes, and runs appropriate tests through its normal Pi shell at the fix commit. Local files can affect shell tests, so choose tests that verify the committed fixes without relying on those files. A successful tool exit, unchanged committed scope and matching structured fix report are required. Test selection and evidence are the author's responsibility; exit zero is not proof of correctness.
+5. If review confirms defects, the checkout must be clean before the agent starts fixes, so unrelated staged changes cannot get swept into a fix commit. The primary commits only the fixes and tests them through its normal Pi shell on a clean checkout. A successful tool exit, unchanged committed scope, clean checkout, and matching structured fix report are required. Test selection and evidence are the author's responsibility; exit zero is not proof of correctness.
 6. **Only continuation** uses the severity threshold. Fixed P0/P1 defects still cause another fresh review at threshold P1 if rounds remain. Withdrawn P1s don't. Confirmed P2/P3s are fixed even when no further round is needed. Disputed findings block push, but do not prevent remediation of other confirmed findings. The final permitted round still debates and fixes; its fixes are explicitly reported as not independently re-reviewed.
 7. On success the extension calls Git directly with an immutable source commit, the one authorized destination, and a compare-and-swap condition. No reusable approval token or second model-issued push exists. A high-priority fix in the last allowed round is not permission to skip tests. On cancellation/error the original push stays blocked. Like any Git client, a disconnect once transmission has started can have an unknown outcome: check the remote before retrying.
 

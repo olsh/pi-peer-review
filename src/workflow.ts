@@ -31,7 +31,7 @@ export type WorkflowEvent =
 			summary: ReturnType<Workflow["summary"]>;
 	  };
 export interface Host {
-	snapshot(allowFix: boolean): Promise<Scope>;
+	snapshot(mode?: "before-fix" | "fix"): Promise<Scope>;
 	create(scope: Scope): Reviewer;
 	patch(scope: Scope, round: number): Promise<string>;
 	finish(scope: Scope): Promise<string>;
@@ -157,7 +157,7 @@ export class Workflow {
 				`Confirmed severity requires a fresh round ${this.round}. Call peer_review_exchange with reply={}.`,
 			);
 		}
-		this.scope = await this.host.snapshot(false);
+		this.scope = await this.host.snapshot();
 		this.host.signal.throwIfAborted();
 		this.push = await this.host.finish(this.scope);
 		this.phase = "complete";
@@ -186,7 +186,7 @@ export class Workflow {
 				type: "status",
 				text: `Round ${this.round} · Independent investigation`,
 			});
-			this.scope = await this.host.snapshot(false);
+			this.scope = await this.host.snapshot();
 			this.agent = this.host.create(this.scope);
 			const patch = await this.host.patch(this.scope, this.round);
 			check(
@@ -227,7 +227,7 @@ export class Workflow {
 			}
 			this.invalid = 0;
 			this.host.note({ type: "fixes", round: this.round, report });
-			const scope = await this.host.snapshot(true);
+			const scope = await this.host.snapshot("fix");
 			for (const row of report.items) {
 				const f = confirmed.find((f) => f.id === row.id);
 				if (f && row.status === "failed") f.fix = "failed";
@@ -252,7 +252,7 @@ export class Workflow {
 			return this.repair(e);
 		}
 		this.invalid = 0;
-		await this.host.snapshot(false);
+		await this.host.snapshot();
 		check(this.agent, "Lost reviewer context");
 		this.host.note({ type: "author", round: this.round, items: args });
 		this.turn++;
@@ -280,6 +280,7 @@ export class Workflow {
 		this.dispose();
 		const todo = this.current.filter((f) => f.state === "confirmed");
 		if (!todo.length) return this.done();
+		await this.host.snapshot("before-fix");
 		this.phase = "remediate";
 		this.host.note({
 			type: "status",
@@ -290,7 +291,7 @@ export class Workflow {
 				message("FIX_REQUEST", this.round, {
 					items: todo,
 					debate: answer,
-					task: `Fix every confirmed defect, regardless of priority. Commit only the fixes as new commits (no amend/rebase); leave unrelated local edits and staged changes alone. Do not push. Run peer_review_validate with tests that verify the committed fixes without relying on uncommitted changes. Then call peer_review_exchange with reply={version:1,type:"FIX_RESULT",round:${this.round},payload:{items:[{id,status:"fixed"|"failed",evidence:"..."}],head:"<full tested commit>",passed:true|false,validation:"results"}}.`,
+					task: `Fix every confirmed defect, regardless of priority. Commit only the fixes as new commits (no amend/rebase); leave unrelated local edits and staged changes alone. Do not push. Run peer_review_validate with appropriate tests on the clean committed fix state. Then call peer_review_exchange with reply={version:1,type:"FIX_RESULT",round:${this.round},payload:{items:[{id,status:"fixed"|"failed",evidence:"..."}],head:"<full tested commit>",passed:true|false,validation:"results"}}.`,
 				}),
 			),
 		);

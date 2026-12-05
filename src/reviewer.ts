@@ -206,6 +206,7 @@ export function reviewer(
 				await git(
 					scope.root,
 					[
+						`--attr-source=${commit}`,
 						"show",
 						"--no-ext-diff",
 						"--no-textconv",
