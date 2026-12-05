@@ -39,6 +39,7 @@ export class Transcript {
 	private listeners = new Set<() => void>();
 	private generation = 0;
 	private removed = 0;
+	private permissions = "";
 
 	get history(): readonly TranscriptEntry[] {
 		return this.entries;
@@ -77,7 +78,19 @@ export class Transcript {
 		this.raw = "";
 		this.truncated = false;
 		this.removed = 0;
+		this.permissions = "";
 		this.changed();
+	}
+	setPermissions(text: string) {
+		// One report from the current Pi tool catalog, outside the streamed history cap.
+		this.permissions = clean(text);
+		this.add(
+			"Tool permissions",
+			"Inspect the latest round’s complete tool permissions with /peer-review permissions.",
+		);
+	}
+	permissionSnapshot() {
+		return this.permissions || "No reviewer tool permissions recorded.";
 	}
 	add(label: string, text: string) {
 		this.entries.push({
@@ -147,19 +160,26 @@ export class Transcript {
 			case "reviewer": {
 				if (event.type === "reviewer") this.clearPreview();
 				const label = `${event.type === "author" ? "Author" : "Reviewer"} · Round ${event.round}`;
-				for (const item of event.items) {
-					const revision =
-						"revision" in item && item.revision
-							? `\nRevised finding:\n${findingText(item.revision)}`
-							: "";
+				const addDecision = (
+					item: (typeof event.items)[number],
+					revision?: Finding,
+				) => {
 					const decision =
 						item.decision === "needs_evidence"
 							? "needs evidence"
 							: item.decision;
+					const revised = revision
+						? `\nRevised finding:\n${findingText(revision)}`
+						: "";
 					this.add(
 						label,
-						`${item.id} · ${decision}\n${item.evidence}${revision}`,
+						`${item.id} · ${decision}\n${item.evidence}${revised}`,
 					);
+				};
+				if (event.type === "reviewer") {
+					for (const item of event.items) addDecision(item, item.revision);
+				} else {
+					for (const item of event.items) addDecision(item);
 				}
 				break;
 			}

@@ -163,9 +163,10 @@ export default function extension(pi: ExtensionAPI) {
 						s,
 						signal,
 						(text) => {
-							record(r, "Tool permissions", text);
+							if (r.transcriptRun !== transcript.runId) return;
+							transcript.setPermissions(text);
 							ctx.ui.notify(
-								"Reviewer tool permissions recorded in /peer-review transcript",
+								"Reviewer tool permissions available in /peer-review permissions",
 								"info",
 							);
 						},
@@ -430,11 +431,21 @@ export default function extension(pi: ExtensionAPI) {
 	});
 	pi.registerCommand("peer-review", {
 		description:
-			"Review committed changes [base], inspect transcript, or retry after failure",
+			"Review committed changes [base], inspect transcript or permissions, or retry after failure",
 		async handler(args, ctx) {
 			try {
 				if (args.trim() === "transcript") {
 					await view.toggle(ctx);
+					return;
+				}
+				if (args.trim() === "permissions") {
+					if (ctx.hasUI) {
+						view.close();
+						await ctx.ui.editor(
+							"Peer review tool permissions (latest round)",
+							transcript.permissionSnapshot(),
+						);
+					}
 					return;
 				}
 				if (args.trim() === "retry") {

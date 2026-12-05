@@ -185,6 +185,8 @@ await test("dispute remains visible; still fix undisputed findings and never pus
 			items: rows([0, 3], "decision", "accept").map((x, i) => ({
 				...x,
 				decision: i ? "accept" : "challenge",
+				// Extra author fields survive parsing but are not validated reviewer revisions.
+				revision: { file: { toString: null, valueOf: null } },
 			})),
 		}),
 	);
@@ -206,6 +208,7 @@ await test("dispute remains visible; still fix undisputed findings and never pus
 		r.transcript.snapshot(),
 		/Unresolved disputes: R1F1[\s\S]+Failed · Debate limit[\s\S]+Push: not authorized/,
 	);
+	assert.doesNotMatch(r.transcript.snapshot(), /Revised finding/);
 });
 await test("a failed fix stays visible in the transcript", async () => {
 	const r = rig([

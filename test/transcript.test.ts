@@ -56,13 +56,22 @@ await test("transcript replaces provisional text with validated evidence, saniti
 		/Listing committed files[\s\S]+files failed/,
 	);
 	stop();
+	transcript.setPermissions(
+		`Nested tools shared: ${"shared, ".repeat(2_000)}. Excluded: write, bash.`,
+	);
 	for (let i = 0; i < 250; i++) transcript.add("Review status", `Entry ${i}`);
 	transcript.activity({ type: "text", delta: "a".repeat(10_000) });
 	assert.equal(transcript.history.length, 200);
 	assert.ok(transcript.dropped > 0);
 	assert.match(transcript.preview?.text ?? "", /Text truncated/);
+	assert.doesNotMatch(transcript.snapshot(), /Tool permissions/);
+	assert.match(transcript.permissionSnapshot(), /Excluded: write, bash\.$/);
 	transcript.reset();
 	assert.equal(transcript.snapshot(), "No review");
+	assert.equal(
+		transcript.permissionSnapshot(),
+		"No reviewer tool permissions recorded.",
+	);
 });
 
 for (const Tui of [TuiMainScreen, TuiAltScreen]) {
@@ -102,8 +111,11 @@ for (const Tui of [TuiMainScreen, TuiAltScreen]) {
 		let output = "";
 		let input: ((data: string) => void) | undefined;
 		let underlyingInput: string | undefined;
+		let height = 22;
 		const terminal: Terminal = {
-			rows: 22,
+			get rows() {
+				return height;
+			},
 			columns: 66,
 			kittyProtocolActive: false,
 			start(onInput) {
@@ -210,6 +222,9 @@ for (const Tui of [TuiMainScreen, TuiAltScreen]) {
 			key("\x1b[F");
 			assert.match(screen(), /Following[\s\S]+new live reply/);
 			await finished;
+			height = 8;
+			assert.match(screen(), /Following[\s\S]+new live reply/);
+			height = 22;
 			assert.ok(component?.render(8).every((line) => visibleWidth(line) <= 8));
 			key("\x1br");
 			assert.doesNotMatch(screen(), /Peer review transcript/);
@@ -218,6 +233,17 @@ for (const Tui of [TuiMainScreen, TuiAltScreen]) {
 			view.show(ctx);
 			await Promise.resolve();
 			assert.match(screen(), /new live reply/);
+			transcript.reset();
+			for (let i = 0; i < 200; i++) transcript.add("Author", `History ${i}`);
+			key("\x1b[H");
+			screen();
+			for (let i = 0; i < 4; i++) key("\x1b[B");
+			screen();
+			assert.match(component?.render(59)[2] ?? "", /History 1/);
+			transcript.add("Author", "History 200");
+			assert.equal(transcript.dropped, 1);
+			screen();
+			assert.match(component?.render(59)[2] ?? "", /History 1/);
 			key("\x1b");
 			assert.doesNotMatch(screen(), /Peer review transcript/);
 			assert.equal(underlyingInput, "x");

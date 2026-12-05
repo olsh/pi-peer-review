@@ -44,9 +44,10 @@ export function transcriptView(transcript: Transcript) {
 						let cache = new WeakMap<TranscriptEntry, string[]>();
 						let run = transcript.runId;
 						let top = 0,
-							last = 0,
 							rows = 1,
-							follow = true;
+							follow = true,
+							scroll = 0;
+						let anchor: { entry: TranscriptEntry; offset: number } | undefined;
 						return {
 							capturesViewportInput: true,
 							invalidate() {
@@ -65,9 +66,12 @@ export function transcriptView(transcript: Transcript) {
 									return;
 								}
 								if (matchesKey(data, "end")) {
-									top = last;
+									anchor = undefined;
+									scroll = 0;
 									follow = true;
 								} else if (matchesKey(data, "home")) {
+									anchor = undefined;
+									scroll = 0;
 									top = 0;
 									follow = false;
 								} else {
@@ -85,8 +89,8 @@ export function transcriptView(transcript: Transcript) {
 														? rows
 														: 0;
 									if (!delta) return;
-									top = Math.max(0, Math.min(last, top + delta));
-									follow = delta > 0 && top === last;
+									scroll += delta;
+									follow = false;
 								}
 								tui.requestRender();
 							},
@@ -94,6 +98,8 @@ export function transcriptView(transcript: Transcript) {
 								try {
 									if (run !== transcript.runId) {
 										run = transcript.runId;
+										anchor = undefined;
+										scroll = 0;
 										top = 0;
 										follow = true;
 									}
@@ -111,55 +117,83 @@ export function transcriptView(transcript: Transcript) {
 										if (!lines) {
 											lines = [
 												...wrap(entry.label).map(accent),
-												...wrap(entry.text),
-												"",
+												...wrap(entry.text.trimEnd()),
 											];
 											cache.set(entry, lines);
 										}
 										return lines;
 									};
 									const preview = transcript.preview;
-									const header = accent(
-										`Peer review transcript · ${follow ? "Following" : "Paused"}${preview ? " · Unvalidated reply" : ""}`,
-									);
+									const header = () =>
+										accent(
+											`Peer review transcript · ${follow ? "Following" : "Paused"}${preview ? " · Unvalidated reply" : ""}`,
+										);
 									const footer = dim(
 										"↑↓ PgUp/PgDn · End: live · Esc/Alt+R: close",
 									);
 									const screen = tui.terminal.rows;
 									if (screen < 6)
-										return [truncateToWidth(header, availableWidth, "")];
+										return [truncateToWidth(header(), availableWidth, "")];
 									rows = Math.max(
 										1,
 										Math.min(22, Math.floor(screen * 0.68) - 4),
 									);
-									const blocks = transcript.history.map(entryLines);
-									if (preview) blocks.push(entryLines(preview));
+									const blocks: { entry?: TranscriptEntry; lines: string[] }[] =
+										transcript.history.map((entry) => ({
+											entry,
+											lines: entryLines(entry),
+										}));
+									if (preview) blocks.push({ lines: entryLines(preview) });
 									if (transcript.dropped)
-										blocks.unshift(
-											wrap(`${transcript.dropped} older entries omitted.`).map(
-												dim,
-											),
+										blocks.unshift({
+											lines: wrap(
+												`${transcript.dropped} older entries omitted.`,
+											).map(dim),
+										});
+									if (!blocks.length)
+										blocks.push({ lines: [dim("No review")] });
+									let total = 0;
+									const layout = blocks.map(({ entry, lines }, index) => {
+										const start = total;
+										const separator = index < blocks.length - 1;
+										total += lines.length + Number(separator);
+										return { entry, lines, start, end: total, separator };
+									});
+									const last = Math.max(0, total - rows);
+									if (anchor && !follow) {
+										const block = layout.find(
+											({ entry }) => entry === anchor?.entry,
 										);
-									if (blocks.length === 0) blocks.push([dim("No review")]);
-									last = Math.max(
-										0,
-										blocks.reduce((sum, lines) => sum + lines.length, 0) - rows,
-									);
-									top = follow ? last : Math.min(last, top);
+										top = block
+											? block.start +
+												Math.min(anchor.offset, block.end - block.start - 1)
+											: 0;
+									}
+									top = follow
+										? last
+										: Math.max(0, Math.min(last, top + scroll));
+									if (scroll > 0 && top === last) follow = true;
+									scroll = 0;
+									anchor = undefined;
 									const visible: string[] = [];
-									let skip = top;
-									for (const lines of blocks) {
-										if (skip >= lines.length) {
-											skip -= lines.length;
-											continue;
-										}
+									for (const {
+										entry,
+										lines,
+										start,
+										end,
+										separator,
+									} of layout) {
+										if (end <= top) continue;
+										const skip = Math.max(0, top - start);
+										if (!follow && entry && top >= start)
+											anchor = { entry, offset: skip };
 										visible.push(
 											...lines.slice(skip, skip + rows - visible.length),
 										);
-										skip = 0;
+										if (separator && visible.length < rows) visible.push("");
 										if (visible.length === rows) break;
 									}
-									const body = [header, ...visible, footer].map((line) => {
+									const body = [header(), ...visible, footer].map((line) => {
 										const text = truncateToWidth(line, inner, "");
 										return framed
 											? `${dim("│")} ${text}${" ".repeat(inner - visibleWidth(text))} ${dim("│")}`

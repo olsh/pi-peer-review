@@ -210,7 +210,11 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 	let sawPartial = false;
 	let cancelOnPreview = false;
 	let stopRequest: Promise<unknown> | undefined;
-	const ui: Pick<ExtensionUIContext, "custom" | "notify" | "setStatus"> = {
+	let permissions = "";
+	const ui: Pick<
+		ExtensionUIContext,
+		"custom" | "editor" | "notify" | "setStatus"
+	> = {
 		async custom(factory, options) {
 			openings++;
 			assert.equal(options?.overlay, true);
@@ -254,6 +258,10 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 					})
 					.catch(reject);
 			});
+		},
+		async editor(_title, prefill) {
+			permissions = prefill ?? "";
+			return undefined;
 		},
 		notify() {},
 		setStatus() {},
@@ -332,6 +340,11 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		peer.setResponses([verdict(false)]);
 		await session.prompt("Review using settings without the new UI option");
 		assert.equal(openings, 3, "existing settings do not auto-open the overlay");
+		await session.prompt("/peer-review permissions");
+		assert.match(
+			permissions,
+			/Nested tools shared: mcp__docs__lookup[\s\S]+Excluded:[\s\S]+mcp__docs__update/,
+		);
 		await session.prompt("/peer-review transcript");
 		assert.match(renderPanel(), /Completed[\s\S]+manual; no push requested/);
 	} finally {
