@@ -137,76 +137,116 @@ export function approvalCatalog(pi: ExtensionAPI) {
 			initial = undefined;
 		}
 	}
-	function candidate(
-		tool: ToolInfo,
-		ctx: ExtensionContext,
-	): ToolCandidate | undefined {
-		const { name, description, sourceInfo } = tool;
-		if (
-			disabledTools.has(name) ||
-			reserved.has(name) ||
-			tool.exposure === "hidden" ||
-			tool.annotations?.destructiveHint === true
-		)
-			return;
-		let identity: unknown;
-		let destination: string;
-		try {
-			if (name === batchTool) {
-				if (!fromPlanMode(tool)) return;
-				identity = "bounded planning runner v1";
-				destination =
-					"Calls only the tools you separately approve for planning.";
-			} else if (tool.reachesTools) {
-				return; // Only our runner's non-dispatch capabilities are known.
-			} else if (
-				name.startsWith("mcp__") ||
-				sourceInfo.path === "builtin:mcp"
-			) {
-				const alias = tool.namespace?.aliases?.[0];
-				if (
-					sourceInfo.path !== "builtin:mcp" ||
-					!initial ||
-					!alias ||
-					tool.namespace?.name !== `mcp__${normalize(alias)}` ||
-					!name.startsWith(`${tool.namespace.name}__`)
-				)
-					return;
-				const entry = serverEntry(configuredServers(ctx), alias);
-				if (digest(entry) !== digest(serverEntry(initial, alias))) return;
-				const registrations = pi
-					.getMcpServers()
-					.filter(({ name }) => normalize(name) === normalize(alias));
-				const registered =
-					registrations.length === 1 && registrations[0].name === alias
-						? registrations[0]
-						: undefined;
-				if (entry.some(Boolean) && registrations.length) return;
-				identity = entry.some(Boolean) ? entry : registered;
-				if (!identity) return;
-				destination = `Call arguments go to the connected MCP server “${alias}”.`;
-			} else {
-				if (!isAbsolute(sourceInfo.path)) return;
-				const path = realpathSync(sourceInfo.path);
-				identity = digest([path, smallFile(path)]);
-				if (sources.get(sourceInfo.path) !== identity) return;
-				destination = `Extension: ${path}. Its implementation controls where arguments go and what the call does.`;
+	function snapshot(ctx: ExtensionContext) {
+		const sourceProofs = new Map<string, string | undefined>();
+		const serverProofs = new Map<string, string | undefined>();
+		let config: Servers | null | undefined;
+		let registrations: ReturnType<ExtensionAPI["getMcpServers"]> | undefined;
+		function sourceProof(path: string) {
+			if (!sourceProofs.has(path)) {
+				try {
+					const proof = digest([realpathSync(path), smallFile(path)]);
+					sourceProofs.set(
+						path,
+						sources.get(path) === proof ? proof : undefined,
+					);
+				} catch {
+					sourceProofs.set(path, undefined);
+				}
 			}
-			const fingerprint = digest([
-				name,
-				description,
-				sourceInfo,
-				tool.parameters,
-				tool.promptGuidelines,
-				tool.namespace,
-				tool.annotations,
-				tool.exposure,
-				identity,
-			]);
-			return { name, description, fingerprint, destination };
-		} catch {
-			return;
+			return sourceProofs.get(path);
 		}
+		function serverProof(alias: string) {
+			if (!serverProofs.has(alias)) {
+				if (config === undefined) {
+					try {
+						config = configuredServers(ctx);
+					} catch {
+						config = null;
+					}
+				}
+				let proof: string | undefined;
+				if (initial && config) {
+					try {
+						const entry = serverEntry(config, alias);
+						registrations ??= pi.getMcpServers();
+						const matches = registrations.filter(
+							({ name }) => normalize(name) === normalize(alias),
+						);
+						if (digest(entry) === digest(serverEntry(initial, alias))) {
+							if (entry.some(Boolean) && !matches.length) proof = digest(entry);
+							else if (
+								!entry.some(Boolean) &&
+								matches.length === 1 &&
+								matches[0].name === alias
+							)
+								proof = digest(matches[0]);
+						}
+					} catch {
+						/* Ambiguous server identity. */
+					}
+				}
+				serverProofs.set(alias, proof);
+			}
+			return serverProofs.get(alias);
+		}
+		return function candidate(tool: ToolInfo): ToolCandidate | undefined {
+			const { name, description, sourceInfo } = tool;
+			if (
+				disabledTools.has(name) ||
+				reserved.has(name) ||
+				tool.exposure === "hidden" ||
+				tool.annotations?.destructiveHint === true
+			)
+				return;
+			let identity: unknown;
+			let destination: string;
+			try {
+				if (name === batchTool) {
+					if (!fromPlanMode(tool)) return;
+					identity = "bounded planning runner v1";
+					destination =
+						"Calls only the tools you separately approve for planning.";
+				} else if (tool.reachesTools) {
+					return; // Only our runner's non-dispatch capabilities are known.
+				} else if (
+					name.startsWith("mcp__") ||
+					sourceInfo.path === "builtin:mcp"
+				) {
+					const alias = tool.namespace?.aliases?.[0];
+					if (
+						sourceInfo.path !== "builtin:mcp" ||
+						!initial ||
+						!alias ||
+						tool.namespace?.name !== `mcp__${normalize(alias)}` ||
+						!name.startsWith(`${tool.namespace.name}__`)
+					)
+						return;
+					identity = serverProof(alias);
+					if (!identity) return;
+					destination = `Call arguments go to the connected MCP server “${alias}”.`;
+				} else {
+					if (!isAbsolute(sourceInfo.path)) return;
+					identity = sourceProof(sourceInfo.path);
+					if (!identity) return;
+					destination = `Extension: ${sourceInfo.path}. Its implementation controls where arguments go and what the call does.`;
+				}
+				const fingerprint = digest([
+					name,
+					description,
+					sourceInfo,
+					tool.parameters,
+					tool.promptGuidelines,
+					tool.namespace,
+					tool.annotations,
+					tool.exposure,
+					identity,
+				]);
+				return { name, description, fingerprint, destination };
+			} catch {
+				return;
+			}
+		};
 	}
-	return { start, candidate };
+	return { start, snapshot };
 }

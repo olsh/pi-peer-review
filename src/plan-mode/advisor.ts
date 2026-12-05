@@ -154,32 +154,46 @@ async function chooseTools(
 				] as const;
 			}),
 		);
-		const offline = new Map(
-			[...approved.keys()]
-				.filter((name) => !online.has(name))
-				.map((name) => [`${name} — unavailable (select to revoke)`, name]),
+		const revoke = new Map(
+			[...approved.values()].flatMap<readonly [string, string]>(
+				({ name, fingerprint }) => {
+					if (!online.has(name))
+						return [
+							[`${name} — unavailable (select to revoke)`, name] as const,
+						];
+					return tools.some(
+						(tool) => tool.name === name && tool.fingerprint !== fingerprint,
+					)
+						? [[`Revoke ${name} — changed`, name] as const]
+						: [];
+				},
+			),
 		);
 		const selected = await ctx.ui.select(
 			"Project-aware planning tools (connected tools only)",
-			["Save", ...choices.keys(), ...offline.keys(), "Cancel"],
+			["Save", ...choices.keys(), ...revoke.keys(), "Cancel"],
 		);
 		if (selected === "Save") return [...approved.values()];
 		if (!selected || selected === "Cancel") return;
-		const unavailable = offline.get(selected);
-		if (unavailable) {
-			approved.delete(unavailable);
+		const revoked = revoke.get(selected);
+		if (revoked) {
+			approved.delete(revoked);
 			continue;
 		}
 		const tool = choices.get(selected);
 		if (!tool) return;
 		if (approved.get(tool.name)?.fingerprint === tool.fingerprint) {
 			approved.delete(tool.name);
+		} else if (!approved.has(tool.name) && approved.size >= 100) {
+			ctx.ui.notify(
+				"Planning tool limit reached; revoke a grant before adding another.",
+				"warning",
+			);
 		} else if (
-			approved.size < 100 &&
-			(await ctx.ui.confirm(
+			await ctx.ui.confirm(
 				`Approve ${tool.name} for planning?`,
 				`${tool.description}\n\nWorkspace: ${project.root}\n${tool.destination}\nArguments can include workspace data. Calls may have side effects and may access data beyond this workspace. Text results may be sent to ${project.provider}/${project.model} if callable by the advisor. Only approve tools and services you trust.`,
-			))
+			)
 		) {
 			approved.set(tool.name, {
 				name: tool.name,
@@ -197,6 +211,7 @@ export async function advisorSettings(
 	const { ui } = ctx;
 	const dir = getAgentDir();
 	let old: AdvisorSettings | undefined;
+	let replacingInvalid = false;
 	try {
 		old = await loadAdvisor(dir);
 	} catch {
@@ -207,6 +222,7 @@ export async function advisorSettings(
 			))
 		)
 			return;
+		replacingInvalid = true;
 	}
 	const choice = await ui.select(
 		"Automatic Plan Advisor (sends drafts and user planning requests to the selected provider)",
@@ -252,13 +268,21 @@ export async function advisorSettings(
 				))
 			)
 				return;
-			const previous = await approvedProject(ctx, old);
+			const current = await loadAdvisor(dir).catch((error: unknown) => {
+				if (!replacingInvalid) throw error;
+				return undefined;
+			});
+			const previous = await approvedProject(ctx, current);
 			project = { ...selected, root, version: consentVersion };
-			if (
-				sameConsent(project, previous && { ...previous, tools: undefined }) &&
-				previous?.tools
-			)
-				project.tools = previous.tools;
+			// Reconfirming the same scope does not need to copy or rewrite any grants.
+			if (sameConsent(project, previous && { ...previous, tools: undefined })) {
+				ui.notify("Plan Advisor: Project-aware", "info");
+				return;
+			}
+			check(
+				JSON.stringify(old) === JSON.stringify(current),
+				"Plan Advisor settings changed; reopen the settings",
+			);
 		}
 		await saveAdvisor(dir, {
 			enabled: true,

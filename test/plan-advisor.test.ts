@@ -134,10 +134,15 @@ async function setup(t: TestContext, withPlan = true, toolFixtures = false) {
 			`export default function (pi) {
 			const register = (description) => pi.registerTool({
 				name: "custom_evidence", label: "Custom evidence", description,
-				parameters: {type:"object", properties:{}, additionalProperties:false},
+				parameters: {type:"object", properties:{query:{type:"string",description:"x".repeat(6500)}}, additionalProperties:false},
 				async execute() { return { content:[{type:"text", text:"CUSTOM_EVIDENCE"}] }; },
 			});
 			register("Read custom fixture evidence");
+			for (let i = 0; i < 17; i++) pi.registerTool({
+				name: "catalog_" + i.toString().padStart(2, "0"), label: "Catalog fixture", description: "Read catalog evidence",
+				parameters: {type:"object", properties:{}},
+				async execute() { return { content:[{type:"text", text:"CATALOG_EVIDENCE"}] }; },
+			});
 			pi.registerCommand("replace-planning-evidence", { handler: async () => register("Changed custom fixture definition") });
 			pi.registerTool({
 				name: "planning_questionnaire", label: "Fixture questionnaire", description: "Ask a planning question",
@@ -151,6 +156,7 @@ async function setup(t: TestContext, withPlan = true, toolFixtures = false) {
 		retry: { enabled: false },
 	});
 	let toolRuns = 0;
+	const batchReach: unknown[] = [];
 	const deniedReads = new Set(["protected.txt"]);
 	let context: ExtensionContext | undefined;
 	const loader = new DefaultResourceLoader({
@@ -175,6 +181,13 @@ async function setup(t: TestContext, withPlan = true, toolFixtures = false) {
 					context = ctx;
 				});
 				pi.on("tool_call", (event) => {
+					if (event.toolName === batchTool)
+						batchReach.push(
+							pi
+								.getAllTools()
+								.find(({ name }) => name === batchTool)
+								?.reachesTools?.(event.input),
+						);
 					if (
 						event.toolName === "read" &&
 						[...deniedReads].some((name) =>
@@ -208,6 +221,7 @@ async function setup(t: TestContext, withPlan = true, toolFixtures = false) {
 	let nextMenu = stay;
 	let settingsChoice = "On";
 	let confirmProject = false;
+	let atConfirmation: (() => Promise<unknown>) | undefined;
 	let manage: string[] = [];
 	const consents: string[] = [];
 	const notifications: string[] = [];
@@ -253,6 +267,7 @@ async function setup(t: TestContext, withPlan = true, toolFixtures = false) {
 		},
 		async confirm(title, message) {
 			consents.push(`${title}\n${message}`);
+			await atConfirmation?.();
 			return confirmProject;
 		},
 		async editor() {
@@ -354,10 +369,19 @@ async function setup(t: TestContext, withPlan = true, toolFixtures = false) {
 		commands,
 		consents,
 		notifications,
-		async configureProject(approve: boolean) {
+		batchReach,
+		async configureProject(
+			approve: boolean,
+			beforeConfirm?: () => Promise<unknown>,
+		) {
 			settingsChoice = "Project-aware";
 			confirmProject = approve;
-			await session.prompt("/plan-advisor-settings");
+			atConfirmation = beforeConfirm;
+			try {
+				await session.prompt("/plan-advisor-settings");
+			} finally {
+				atConfirmation = undefined;
+			}
 		},
 		enable: () => saveAdvisor(home, { enabled: true, model }),
 		toolRuns: () => toolRuns,
@@ -623,6 +647,119 @@ await test("approved custom tools, model-only UI and deferred MCP retain their p
 			arguments: { query },
 		})),
 	);
+});
+
+await test("reconfirming Project-aware does not restore a tool revoked in another session", async (t) => {
+	const f = await setup(t, true, true);
+	await f.configureProject(true);
+	await f.manageTools("custom_evidence");
+	const cfg = await loadAdvisor(f.home);
+	assert.ok(cfg?.project);
+	const revisedConfig = { ...cfg, project: { ...cfg.project, tools: [] } };
+	await f.configureProject(true, () => saveAdvisor(f.home, revisedConfig));
+	assert.deepEqual(await loadAdvisor(f.home), revisedConfig);
+});
+
+await test("changed tool grants can be replaced or revoked even when the list is full", async (t) => {
+	const f = await setup(t, true, true);
+	await f.configureProject(true);
+	const cfg = await loadAdvisor(f.home);
+	assert.ok(cfg?.project);
+	const tool = { name: "custom_evidence", fingerprint: "0".repeat(64) };
+	const full = {
+		...cfg,
+		project: {
+			...cfg.project,
+			tools: [
+				tool,
+				...Array.from({ length: 99 }, (_, i) => ({
+					...tool,
+					name: `offline_${i}`,
+				})),
+			],
+		},
+	};
+	await saveAdvisor(f.home, full);
+	await f.manageTools(tool.name);
+	const updated = (await loadAdvisor(f.home))?.project?.tools;
+	assert.equal(updated?.length, 100);
+	assert.notEqual(
+		updated?.find(({ name }) => name === tool.name)?.fingerprint,
+		tool.fingerprint,
+	);
+	await saveAdvisor(f.home, full);
+	await f.manageTools(`Revoke ${tool.name}`);
+	const revoked = (await loadAdvisor(f.home))?.project?.tools;
+	assert.equal(revoked?.length, 99);
+	assert.equal(
+		revoked?.some(({ name }) => name === tool.name),
+		false,
+	);
+});
+
+await test("batch discovery pages names and large schemas, and reports approved native reachability", async (t) => {
+	const f = await setup(t, true, true);
+	await f.awaitMcp();
+	await f.configureProject(true);
+	const extra = Array.from(
+		{ length: 17 },
+		(_, i) => `catalog_${i.toString().padStart(2, "0")}`,
+	);
+	await f.manageTools(...extra, "custom_evidence", lookupTool, batchTool);
+	await f.session.prompt("/plan");
+	function lastText(ctx: TranscriptContext) {
+		const last = ctx.messages.at(-1);
+		assert.equal(last?.role, "toolResult");
+		const first = last.content[0];
+		assert.equal(first?.type, "text");
+		return first.text;
+	}
+	let schema = "";
+	f.primary.setResponses([
+		call(batchTool),
+		(ctx) => {
+			const page = JSON.parse(lastText(ctx)) as {
+				names: string[];
+				nextCursor: number;
+			};
+			assert.equal(page.names.length, 16);
+			assert.ok(!page.names.includes(lookupTool));
+			return call(batchTool, { cursor: page.nextCursor });
+		},
+		(ctx) => {
+			assert.ok(lastText(ctx).includes(lookupTool));
+			return call(batchTool, { describe: "custom_evidence" });
+		},
+		...Array.from({ length: 3 }, () => (ctx: TranscriptContext) => {
+			const page = JSON.parse(lastText(ctx)) as {
+				schemaText: string;
+				nextSchemaOffset: number | null;
+			};
+			schema += page.schemaText;
+			if (page.nextSchemaOffset !== null)
+				return call(batchTool, {
+					describe: "custom_evidence",
+					schemaOffset: page.nextSchemaOffset,
+				});
+			assert.match(schema, /x{6500}/);
+			return call(batchTool, {
+				calls: [
+					nested("read", { path: "AGENTS.md" }),
+					nested("bash", { command: "echo blocked" }),
+				],
+			});
+		}),
+		(ctx) => {
+			assert.match(lastText(ctx), /WORKSPACE_PLAN_GUIDANCE/);
+			return reply(plan);
+		},
+		call(handoffTool),
+		reply("Keeping the draft."),
+	]);
+	f.advisor.setResponses([verdict()]);
+	await f.session.prompt(goal);
+	assert.deepEqual(f.batchReach.at(-1), ["read"]);
+	assert.match(f.events.at(-1) ?? "", /no material gaps/);
 });
 
 await test("the advisor's inspection budget includes the calls made by each batch", async (t) => {

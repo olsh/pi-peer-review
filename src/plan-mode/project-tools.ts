@@ -187,13 +187,12 @@ export async function projectGuidance(
 export function inspectionTools(
 	ctx: ExtensionToolContext,
 	shared: ReadonlySet<string>,
-	allowed: (name: string) => boolean,
 	verify: () => Promise<void>,
 ) {
 	let calls = 0;
 	let remaining = 32_000;
 	return ctx.tools
-		.filter((tool) => shared.has(tool.name) && allowed(tool.name))
+		.filter((tool) => shared.has(tool.name))
 		.map(
 			(tool): AgentTool => ({
 				name: tool.name,
@@ -207,10 +206,6 @@ export function inspectionTools(
 					);
 					signal?.throwIfAborted();
 					await verify();
-					check(
-						allowed(tool.name),
-						"Tool is no longer available for project inspection",
-					);
 					const outcome = await ctx.executeTool(tool.name, args, { signal });
 					signal?.throwIfAborted();
 					await verify();
