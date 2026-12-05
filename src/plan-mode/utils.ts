@@ -118,13 +118,21 @@ export function extractPlan(
 	return { text: lines.slice(heading, i).join("\n").trim(), steps };
 }
 
-export function markCompletedSteps(text: string, items: TodoItem[]): number {
+export function completedSteps(text: string): Set<number> {
 	const lines = text.split(/\r?\n/);
 	const done = new Set<number>();
 	for (const i of proseLines(lines)) {
-		const match = /^ {0,3}\[DONE:[ \t]*(\d+)\][ \t]*$/i.exec(lines[i]);
-		if (match) done.add(Number(match[1]));
+		const match =
+			/^ {0,3}(?:<!--[ \t]*\[DONE:[ \t]*(\d+)\][ \t]*-->|\[DONE:[ \t]*(\d+)\])[ \t]*$/i.exec(
+				lines[i],
+			);
+		if (match) done.add(Number(match[1] ?? match[2]));
 	}
+	return done;
+}
+
+export function markCompletedSteps(text: string, items: TodoItem[]): number {
+	const done = completedSteps(text);
 	let marked = 0;
 	for (const item of items) {
 		if (!item.completed && done.has(item.step)) {

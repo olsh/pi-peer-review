@@ -4,9 +4,9 @@ This optional extension is adapted from Pi 1.8.0’s [`packages/coding-agent/exa
 
 ## Usage
 
-1. Run `/plan` (or press Ctrl+Alt+P, or start Pi with `--plan`). You can supply separate advisor context with `/plan <goal>`. Ask Pi for a plan: it should put a numbered list under a visible `Plan:` header, with optional `Goal:` and `Constraints:` lines before the steps.
+1. Run `/plan` (or press Ctrl+Alt+P, or start Pi with `--plan`). You can supply separate advisor context with `/plan <goal>`. Ask Pi for a numbered list under a visible `Plan:` header, with optional `Goal:` and `Constraints:` lines before the steps. Start each step with a short bold action title (`1. **Verify the migration.** ...`). The checklist shows those titles; steps without titles wrap instead of being cut off. `/todos` shows the full steps while the plan is active.
 2. Optionally turn on automatic feedback and choose a model with `/plan-advisor-settings`. **On** sends the draft with no tools. **Project-aware** asks you to approve sending workspace data to the selected provider/model. The Execute menu waits for the advisor and any one-pass revision.
-3. Choose Execute, Stay, or Refine. During execution, each completed step needs an explicit visible `[DONE:n]` on its own line. `/todos` shows progress. Mode and progress follow the active session branch.
+3. Choose Execute, Stay, or Refine. During execution, Pi reports each completed step and includes a standalone `<!-- [DONE:n] -->` in the assistant text. The comment is hidden in the terminal transcript. The checklist updates as markers arrive; only completed replies save progress. Legacy standalone `[DONE:n]` tags still count. When all steps are done, the completed checklist appears immediately in the transcript, without another model call or a message queued for your next prompt. Mode and progress follow the active session branch.
 
 Plan Mode omits Bash, PowerShell, edit and write from model requests and blocks model calls to them. It never overrides your active tool selection. In draft-only Plan Mode, other active extension tools can still be present during exploration.
 

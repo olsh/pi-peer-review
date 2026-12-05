@@ -21,6 +21,7 @@ import {
 	DefaultResourceLoader,
 	type ExtensionContext,
 	type ExtensionUIContext,
+	getMarkdownTheme,
 	ModelRuntime,
 	SessionManager,
 	SettingsManager,
@@ -32,6 +33,7 @@ import {
 	fauxThinking,
 	fauxToolCall,
 } from "@earendil-works/pi-ai/providers/faux";
+import { Markdown } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { localGit } from "../src/git.ts";
 import {
@@ -248,6 +250,7 @@ async function setup(
 	const sessionManager = SessionManager.inMemory(cwd);
 	const events: string[] = [];
 	const status = new Map<string, string | undefined>();
+	let todos: string[] | undefined;
 	const commands: string[] = [];
 	let nextMenu = stay;
 	let settingsChoice = "On";
@@ -310,9 +313,13 @@ async function setup(
 		setStatus(key, text) {
 			status.set(key, text);
 		},
-		setWidget() {},
+		setWidget(key, content) {
+			if (key === "plan-todos")
+				todos = Array.isArray(content) ? content : undefined;
+		},
 		theme: {
 			fg: (_style: string, text: string) => text,
+			bold: (text: string) => `<b>${text}</b>`,
 			strikethrough: (text: string) => text,
 		} as ExtensionUIContext["theme"],
 	};
@@ -357,6 +364,9 @@ async function setup(
 			return context;
 		},
 		status,
+		get todos() {
+			return todos;
+		},
 		primary,
 		advisor,
 		deniedReads,
@@ -1794,7 +1804,7 @@ await test("only explicit visible completion markers advance progress, including
 			return reply([
 				fauxThinking("[DONE:3]\n[DONE:7]"),
 				fauxText(
-					"    [DONE:3]\n\n\t[DONE:7]\n\n```text\n[DONE:3]\n```\n\n- ~~~text\n  [DONE:7]\n  ~~~\n\nNot all steps completed; tests failed.",
+					"    [DONE:3]\n\n\t[DONE:7]\n\n```text\n[DONE:3]\n```\n\n- ~~~text\n  <!-- [DONE:7] -->\n  ~~~\n\nNot all steps completed; tests failed.",
 				),
 			]);
 		},
@@ -1808,6 +1818,162 @@ await test("only explicit visible completion markers advance progress, including
 	assert.match(f.status.get("plan-mode") ?? "", /1\/2/);
 	await f.session.prompt("Now run tests");
 	assert.equal(f.status.get("plan-mode"), undefined);
+});
+
+await test("execution previews progress before tools and shows one UI-only completion card at settlement", async (t) => {
+	const f = await setup(t);
+	await f.session.prompt("/plan");
+	f.executeNext();
+	const longStep =
+		"Switch every caller over only after verifying compatibility with the previous schema.";
+	const titledPlan = `Plan:\n1. **Introduce a new schema.** Include migration and rollback notes in the design.\n2. ${longStep}`;
+	let streamed = false;
+	let beforeTool = false;
+	let cards = 0;
+	const unsubscribe = f.session.subscribe((event) => {
+		if (
+			event.type === "message_update" &&
+			event.assistantMessageEvent.type === "text_delta" &&
+			f.todos?.[0] === "☑ 1. <b>Introduce a new schema.</b>"
+		)
+			streamed = true;
+		if (
+			event.type === "tool_execution_start" &&
+			event.toolName === "test_data"
+		) {
+			assert.deepEqual(f.todos, [
+				"☑ 1. <b>Introduce a new schema.</b>",
+				`☐ 2. ${longStep}`,
+			]);
+			beforeTool = true;
+		}
+		if (
+			event.type === "entry_appended" &&
+			event.entry.type === "custom" &&
+			event.entry.customType === "plan-complete"
+		)
+			cards++;
+	});
+	t.after(unsubscribe);
+	f.primary.setResponses([
+		reply(titledPlan),
+		(ctx) => {
+			const messages = JSON.stringify(ctx.messages);
+			assert.match(messages, /<!-- \[DONE:1\] -->/);
+			assert.match(
+				messages,
+				/Include migration and rollback notes in the design/,
+			);
+			return reply(
+				[
+					fauxText(
+						"Introduced the schema.\n\n<!-- [DONE:1] -->\n\nNow checking callers.",
+					),
+					fauxToolCall("test_data", {}),
+				],
+				{ stopReason: "toolUse" },
+			);
+		},
+		reply("Switched callers and verified the result.\n\n<!-- [DONE:2] -->"),
+	]);
+	await f.session.prompt(goal);
+	assert.ok(streamed);
+	assert.ok(beforeTool);
+	assert.equal(cards, 1);
+	assert.equal(f.primary.state.callCount, 3);
+	assert.equal(f.todos, undefined);
+	const card = f.session.sessionManager.getBranch().at(-1);
+	assert.ok(card?.type === "custom" && card.customType === "plan-complete");
+	const render = f.session.extensionRunner.getEntryRenderer("plan-complete");
+	assert.ok(render);
+	const lines = render(
+		card,
+		{ expanded: false, keyHint: () => "", keyText: () => "" },
+		f.context.ui.theme,
+	)
+		?.render(80)
+		.join("\n");
+	assert.match(lines ?? "", /Plan Complete! ✓/);
+	assert.match(lines ?? "", /☑ 1\. <b>Introduce a new schema\.<\/b>/);
+	assert.match(lines ?? "", /☑ 2\. Switch every caller over/);
+	assert.doesNotMatch(lines ?? "", /Include migration and rollback notes/);
+	const requests: string[] = [];
+	const followUp = (ctx: TranscriptContext) => {
+		requests.push(JSON.stringify(ctx.messages));
+		return reply("Ready.");
+	};
+	f.primary.setResponses([followUp, followUp]);
+	await f.session.prompt("Next question");
+	assert.equal(cards, 1);
+	await f.resume();
+	await f.session.prompt("Another question");
+	assert.equal(requests.length, 2);
+	for (const request of requests)
+		assert.doesNotMatch(
+			request,
+			/Plan Complete!|EXECUTING PLAN|Execute the plan that the user selected/,
+		);
+	assert.equal(
+		f.session.sessionManager
+			.getBranch()
+			.filter(
+				(entry) =>
+					entry.type === "custom" && entry.customType === "plan-complete",
+			).length,
+		1,
+	);
+});
+
+await test("Pi renders the assistant's progress prose without the comment marker", () => {
+	const text = new Markdown(
+		"Verified integration tests.\n\n<!-- [DONE:7] -->",
+		0,
+		0,
+		getMarkdownTheme(),
+	);
+	const rendered = text.render(80).join("\n");
+	assert.match(rendered, /Verified integration tests\./);
+	assert.doesNotMatch(rendered, /DONE:7/);
+});
+
+await test("failed responses roll back previewed progress rather than completing the plan", async (t) => {
+	const f = await setup(t);
+	await f.session.prompt("/plan");
+	f.executeNext();
+	let preview = false;
+	t.after(
+		f.session.subscribe((event) => {
+			if (
+				event.type === "message_update" &&
+				f.todos?.every((line) => line.startsWith("☑"))
+			)
+				preview = true;
+		}),
+	);
+	f.primary.setResponses([
+		reply(plan),
+		reply("<!-- [DONE:1] -->\n<!-- [DONE:2] -->\n", {
+			stopReason: "error",
+			errorMessage: "Stream failed",
+		}),
+	]);
+	await f.session.prompt(goal);
+	assert.ok(preview);
+	assert.match(f.status.get("plan-mode") ?? "", /0\/2/);
+	assert.deepEqual(f.todos, [
+		"☐ 1. Introduce a new schema.",
+		"☐ 2. Switch callers over.",
+	]);
+	assert.ok(
+		!f.session.sessionManager
+			.getBranch()
+			.some(
+				(entry) =>
+					entry.type === "custom" && entry.customType === "plan-complete",
+			),
+	);
+	await f.resume();
+	assert.match(f.status.get("plan-mode") ?? "", /0\/2/);
 });
 
 await test("provider errors and malformed feedback leave an explicit unreviewed choice", async (t) => {
