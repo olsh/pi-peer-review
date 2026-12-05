@@ -120,7 +120,6 @@ interface PlanModeState {
 	todos?: TodoItem[];
 	executing?: boolean;
 	goal?: string;
-	lastPlan?: string;
 }
 
 const isAssistantMessage = (m: AgentMessage): m is AssistantMessage =>
@@ -150,7 +149,6 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	let progressStream: CompletionScanner | undefined;
 	let planning: Planning | undefined;
 	let goal: string | undefined;
-	let lastPlan: string | undefined;
 	let pendingRefinement: string | undefined;
 	let resources: Resources | undefined;
 	let generation = 0;
@@ -230,7 +228,6 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		planning?.cancel.abort();
 		planning = undefined;
 		goal = undefined;
-		lastPlan = undefined;
 		pendingRefinement = undefined;
 		resources = undefined;
 	}
@@ -756,7 +753,6 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			executing: executionMode,
 			todos: todoItems.map((item) => ({ ...item })),
 			goal,
-			lastPlan,
 		};
 		pi.appendEntry("plan-mode", state);
 	}
@@ -1102,11 +1098,6 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			print: ctx.mode === "print",
 		};
 	});
-	// Only dispatcher chatter can reach a live public message, never a draft.
-	pi.registerMarkdownTransformer(
-		(text, { isStreaming }) => (planning && isStreaming ? "" : text),
-		{ messageTypes: ["assistant", "assistant-thinking"] },
-	);
 	pi.on("message_update", ({ assistantMessageEvent: stream }, ctx) => {
 		if (!executionMode || !progressStream) return;
 		const delta =
@@ -1236,7 +1227,6 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		const { plan, before, status } = result;
 		const published = generation;
 		todoItems = plan.steps;
-		lastPlan = plan.text;
 		persistState();
 		if (!flow.print)
 			pi.sendMessage(planMessage(plan.text, before), { triggerTurn: false });
@@ -1288,10 +1278,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			forcePlan && !state?.enabled
 				? []
 				: (state?.todos?.map((item) => ({ ...item })) ?? []);
-		if (planModeEnabled && state?.enabled) {
-			goal = state.goal;
-			lastPlan = state.lastPlan;
-		}
+		if (planModeEnabled && state?.enabled) goal = state.goal;
 		if (executionMode) {
 			for (const item of entries.slice(index + 1)) {
 				if (
