@@ -4,7 +4,7 @@ This optional extension is adapted from Pi 1.8.0’s [`packages/coding-agent/exa
 
 ## Usage
 
-1. Run `/plan` (or press Ctrl+Alt+P, or start Pi with `--plan`). Ask Pi for a plan. It should put a numbered list directly under a visible `Plan:` header.
+1. Run `/plan` (or press Ctrl+Alt+P, or start Pi with `--plan`). You can supply separate advisor context with `/plan <goal>`. Ask Pi for a plan: it should put a numbered list under a visible `Plan:` header, with optional `Goal:` and `Constraints:` lines before the steps.
 2. Optionally turn on automatic feedback and choose a model with `/plan-advisor-settings`. When enabled, the Execute menu waits for the advisor and any one-pass revision. The advisor itself has no tools.
 3. Choose Execute, Stay, or Refine. During execution, each completed step needs an explicit visible `[DONE:n]` on its own line. `/todos` shows progress. Mode and progress follow the active session branch.
 

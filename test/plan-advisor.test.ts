@@ -78,6 +78,14 @@ async function setup(t: TestContext, withPlan = true) {
 	const modelRuntime = await ModelRuntime.create({ refreshOnCreate: false });
 	modelRuntime.registerNativeProvider(primary.provider);
 	modelRuntime.registerNativeProvider(advisor.provider);
+	const inputTransform = join(dir, "input-transform.ts");
+	await writeFile(
+		inputTransform,
+		`export default function (pi) {
+		pi.on("input", ({ text }) => text === "Transform this prompt"
+			? { action: "transform", text: "Transform this prompt PRIVATE_TRANSFORMED_CONTEXT" } : undefined);
+	}`,
+	);
 	const settingsManager = SettingsManager.inMemory({
 		retry: { enabled: false },
 	});
@@ -87,7 +95,9 @@ async function setup(t: TestContext, withPlan = true) {
 		agentDir: home,
 		settingsManager,
 		noExtensions: true,
-		additionalExtensionPaths: withPlan ? [root, bundledPlan] : [root],
+		additionalExtensionPaths: withPlan
+			? [root, inputTransform, bundledPlan]
+			: [root],
 		extensionFactories: [
 			(pi) => {
 				pi.registerTool({
@@ -113,16 +123,25 @@ async function setup(t: TestContext, withPlan = true) {
 	const commands: string[] = [];
 	let nextMenu = stay;
 	let settingsChoice = "On";
+	let refinement: string | undefined;
 	let menuCount = 0;
 	const ui: Pick<
 		ExtensionUIContext,
-		"select" | "input" | "notify" | "setStatus" | "setWidget" | "theme"
+		| "select"
+		| "input"
+		| "editor"
+		| "notify"
+		| "setStatus"
+		| "setWidget"
+		| "theme"
 	> = {
 		async select(title, choices) {
 			if (choices.includes(execute)) {
 				events.push(title);
 				menuCount++;
-				return nextMenu;
+				const menu = nextMenu;
+				if (menu === "Refine the plan") nextMenu = stay;
+				return menu;
 			}
 			commands.push(title);
 			if (title.startsWith("Automatic Plan Advisor")) return settingsChoice;
@@ -134,6 +153,9 @@ async function setup(t: TestContext, withPlan = true) {
 		async input() {
 			return "plan-advisor";
 		},
+		async editor() {
+			return refinement;
+		},
 		notify() {},
 		setStatus(key, text) {
 			status.set(key, text);
@@ -144,7 +166,7 @@ async function setup(t: TestContext, withPlan = true) {
 			strikethrough: (text: string) => text,
 		} as ExtensionUIContext["theme"],
 	};
-	async function open(activeTools?: string[]) {
+	async function open(activeTools?: string[], forcePlan = false) {
 		const { session } = await createAgentSession({
 			cwd,
 			agentDir: home,
@@ -156,6 +178,7 @@ async function setup(t: TestContext, withPlan = true) {
 		});
 		dispose = () => session.dispose();
 		if (activeTools) session.setActiveToolsByName(activeTools);
+		if (forcePlan) session.extensionRunner.setFlagValue("plan", true);
 		await session.bindExtensions({
 			uiContext: ui as ExtensionUIContext,
 			mode: "rpc",
@@ -167,10 +190,10 @@ async function setup(t: TestContext, withPlan = true) {
 		get session() {
 			return session;
 		},
-		async resume(activeTools?: string[]) {
+		async resume(activeTools?: string[], forcePlan = false) {
 			dispose?.();
 			await loader.reload();
-			session = await open(activeTools);
+			session = await open(activeTools, forcePlan);
 		},
 		status,
 		primary,
@@ -184,8 +207,9 @@ async function setup(t: TestContext, withPlan = true) {
 		executeNext: () => {
 			nextMenu = execute;
 		},
-		stayNext: () => {
-			nextMenu = stay;
+		refineNext(text: string) {
+			refinement = text;
+			nextMenu = "Refine the plan";
 		},
 		turnAdvisorOff: () => {
 			settingsChoice = "Off";
@@ -239,7 +263,7 @@ await test("automatic advisor sees only the draft and scoped user request, then 
 	await f.enable();
 	f.primary.setResponses([reply("Old primary answer")]);
 	await f.session.prompt("OLD_USER_HISTORY");
-	await f.session.prompt("/plan");
+	await f.session.prompt(`/plan ${goal}`);
 	f.advisor.setResponses([
 		(context, options) => {
 			f.events.push("advisor");
@@ -259,7 +283,9 @@ await test("automatic advisor sees only the draft and scoped user request, then 
 		reply(fauxToolCall("test_data", {}), { stopReason: "toolUse" }),
 		reply([
 			fauxThinking("HIDDEN_DRAFT\nPlan:\n1. Do not show this."),
-			fauxText(plan),
+			fauxText(
+				`PRIVATE_DIAGNOSTIC_BEFORE\n\n${plan}\n\nOpen questions:\n1. PRIVATE_NOTE_AFTER`,
+			),
 		]),
 		(ctx) => {
 			f.events.push("revision");
@@ -303,20 +329,13 @@ await test("staying in Plan Mode neither re-reviews identical drafts nor execute
 		(context) => {
 			const user = context.messages.at(-1);
 			assert.equal(user?.role, "user");
-			assert.equal(
-				user.content,
-				JSON.stringify({
-					goal,
-					refinement: "Make rollback explicit",
-					draft: revised,
-				}),
-			);
+			assert.equal(user.content, JSON.stringify({ draft: revised }));
 			return verdict();
 		},
 	]);
 	f.primary.setResponses([
 		reply(plan),
-		reply(plan),
+		reply(`${plan}\n\nOpen questions:\n1. A change outside the plan.`),
 		reply([
 			fauxThinking(plan),
 			fauxText("What constraints should I consider?"),
@@ -335,7 +354,7 @@ await test("staying in Plan Mode neither re-reviews identical drafts nor execute
 	assert.ok(f.events.every((event) => event.includes("no material gaps")));
 });
 
-await test("expanded skills and templates stay in the primary conversation", async (t) => {
+await test("expanded skills, templates and transformed inputs stay in the primary conversation", async (t) => {
 	const f = await setup(t);
 	await f.enable();
 	await f.session.prompt("/plan");
@@ -350,10 +369,16 @@ await test("expanded skills and templates stay in the primary conversation", asy
 			assert.ok(JSON.stringify(ctx.messages).includes("PRIVATE_TEMPLATE_BODY"));
 			return reply(`${revised}\n3. Check availability.`);
 		},
+		(ctx) => {
+			assert.ok(
+				JSON.stringify(ctx.messages).includes("PRIVATE_TRANSFORMED_CONTEXT"),
+			);
+			return reply(`${revised}\n3. Recheck rollout.`);
+		},
 	]);
 	f.advisor.setResponses([
 		verdict(),
-		...[1, 2].map(() => (context: TranscriptContext) => {
+		...[1, 2, 3].map(() => (context: TranscriptContext) => {
 			const user = context.messages.at(-1);
 			assert.equal(user?.role, "user");
 			assert.ok(typeof user.content === "string");
@@ -364,9 +389,39 @@ await test("expanded skills and templates stay in the primary conversation", asy
 	await f.session.prompt(goal);
 	await f.session.prompt("/skill:private-plan refine");
 	await f.session.prompt("/private refine");
+	await f.session.prompt("Transform this prompt");
 	assert.deepEqual(seen, [
-		JSON.stringify({ goal, draft: revised }),
-		JSON.stringify({ goal, draft: `${revised}\n3. Check availability.` }),
+		JSON.stringify({ draft: revised }),
+		JSON.stringify({ draft: `${revised}\n3. Check availability.` }),
+		JSON.stringify({ draft: `${revised}\n3. Recheck rollout.` }),
+	]);
+});
+
+await test("the Refine dialog provides only a refinement, never a replacement goal", async (t) => {
+	const f = await setup(t);
+	await f.enable();
+	await f.session.prompt("/plan");
+	const seen: unknown[] = [];
+	f.advisor.setResponses(
+		[1, 2, 3].map(() => (context: TranscriptContext) => {
+			const user = context.messages.at(-1);
+			if (user?.role === "user") seen.push(user.content);
+			return verdict();
+		}),
+	);
+	f.primary.setResponses([
+		reply(plan),
+		reply(revised),
+		reply(`${revised}\n3. Confirm the deadline.`),
+	]);
+	f.refineNext("Only on staging");
+	await f.session.prompt("/skill:private-plan draft");
+	await f.session.waitForIdle();
+	await f.session.prompt("Confirm the deadline");
+	assert.deepEqual(seen, [
+		JSON.stringify({ draft: plan }),
+		JSON.stringify({ refinement: "Only on staging", draft: revised }),
+		JSON.stringify({ draft: `${revised}\n3. Confirm the deadline.` }),
 	]);
 });
 
@@ -419,11 +474,15 @@ await test("Plan Mode neither advertises shells nor enables inactive tools, incl
 await test("tree navigation and session restart use the active branch's mode and original advisor goal", async (t) => {
 	const f = await setup(t);
 	await f.enable();
-	await f.session.prompt("/plan");
+	await f.session.prompt(`/plan ${goal}`);
 	f.primary.setResponses([reply(plan)]);
 	f.advisor.setResponses([verdict()]);
 	await f.session.prompt(goal);
-	const branch = f.session.sessionManager.getLeafId();
+	const branch = f.session.sessionManager
+		.getBranch()
+		.findLast(
+			(entry) => entry.type === "message" && entry.message.role === "assistant",
+		)?.id;
 	assert.ok(branch);
 	await f.session.prompt("/plan");
 	assert.equal(f.status.get("plan-mode"), undefined);
@@ -441,9 +500,38 @@ await test("tree navigation and session restart use the active branch's mode and
 	]);
 	f.primary.setResponses([reply(revised)]);
 	await f.session.prompt("Add rollback");
-	assert.deepEqual(sent, [
-		JSON.stringify({ goal, refinement: "Add rollback", draft: revised }),
+	assert.deepEqual(sent, [JSON.stringify({ goal, draft: revised })]);
+});
+
+await test("--plan on resume overrides a saved execution state", async (t) => {
+	const f = await setup(t);
+	await f.session.prompt("/plan");
+	f.executeNext();
+	f.primary.setResponses([
+		reply(plan),
+		reply("Implementation is still pending."),
 	]);
+	await f.session.prompt(goal);
+	assert.match(f.status.get("plan-mode") ?? "", /0\/2/);
+	await f.resume(undefined, true);
+	assert.match(f.status.get("plan-mode") ?? "", /plan/);
+	let checked = false;
+	f.primary.setResponses([
+		(ctx) => {
+			const names = getCurrentTools(ctx.messages).map(({ name }) => name);
+			assert.ok(
+				!names.some((name) => ["bash", "edit", "write"].includes(name)),
+			);
+			assert.doesNotMatch(
+				JSON.stringify(ctx.messages),
+				/Execute the plan that the user selected|EXECUTING PLAN/,
+			);
+			checked = true;
+			return reply("I am still planning.");
+		},
+	]);
+	await f.session.prompt("Assess the alternatives without changes");
+	assert.ok(checked);
 });
 
 await test("normal user messages quoting the Plan Mode marker are still delivered", async (t) => {
@@ -476,6 +564,25 @@ await test("plan parsing preserves short steps, exact action text and identifier
 		undefined,
 	);
 	assert.equal(extractPlan("Plan:\n1. Build")?.steps[0].text, "Build");
+	const wrapped =
+		"Plan:\nGoal: Cut over\nConstraints: Zero downtime\n1. Switch traffic\nonly after the replica is healthy.\n2. Verify the rollout";
+	assert.deepEqual(extractPlan(wrapped), {
+		text: wrapped,
+		steps: [
+			{
+				step: 1,
+				text: "Switch traffic only after the replica is healthy.",
+				completed: false,
+			},
+			{ step: 2, text: "Verify the rollout", completed: false },
+		],
+	});
+	assert.equal(
+		extractPlan(
+			"Plan:\n1. Switch traffic\n\nA paragraph of uncertain scope.\n\n2. Verify the rollout",
+		),
+		undefined,
+	);
 });
 
 await test("only explicit visible completion markers advance progress, including after resume", async (t) => {
@@ -495,7 +602,9 @@ await test("only explicit visible completion markers advance progress, including
 			assert.doesNotMatch(message, /Skip tests/);
 			return reply([
 				fauxThinking("[DONE:3]\n[DONE:7]"),
-				fauxText("Not all steps completed; tests failed."),
+				fauxText(
+					"    [DONE:3]\n\n\t[DONE:7]\n\n```text\n[DONE:3]\n```\n\nNot all steps completed; tests failed.",
+				),
 			]);
 		},
 	]);

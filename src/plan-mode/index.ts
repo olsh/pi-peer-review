@@ -55,8 +55,7 @@ function visibleText(message: AssistantMessage): string {
 	return message.content
 		.filter((block) => block.type === "text")
 		.map((block) => block.text)
-		.join("\n")
-		.trim();
+		.join("\n");
 }
 
 export default function planModeExtension(pi: ExtensionAPI): void {
@@ -64,13 +63,13 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	let executionMode = false;
 	let todoItems: TodoItem[] = [];
 	let planning: Planning | undefined;
-	const pendingUserText = new Set<string>();
+	let pendingRefinement: string | undefined;
 	let recentAdvice:
 		| { key: string; advice: Extract<Advice, { kind: "reviewed" }> }
 		| undefined;
 	function clearPlanning() {
 		planning = undefined;
-		pendingUserText.clear();
+		pendingRefinement = undefined;
 		recentAdvice = undefined;
 	}
 
@@ -123,11 +122,12 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		pi.appendEntry("plan-mode", state);
 	}
 
-	function togglePlanMode(ctx: ExtensionContext): void {
+	function togglePlanMode(ctx: ExtensionContext, goal?: string): void {
 		planModeEnabled = !planModeEnabled;
 		clearPlanning();
 		executionMode = false;
 		todoItems = [];
+		if (planModeEnabled && goal) planning = { goal };
 
 		ctx.ui.notify(
 			planModeEnabled
@@ -139,8 +139,9 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("plan", {
-		description: "Toggle plan mode (read-only exploration)",
-		handler: async (_args, ctx) => togglePlanMode(ctx),
+		description:
+			"Toggle plan mode (read-only exploration; optionally specify an advisor goal)",
+		handler: async (args, ctx) => togglePlanMode(ctx, args.trim()),
 	});
 
 	pi.registerCommand("plan-advisor-settings", {
@@ -229,7 +230,10 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			messages: event.messages.filter((msg, index) => {
 				const type = customType(msg);
 				if (type === "plan-advisor-feedback") return index === latestFeedback;
-				return planModeEnabled || type !== "plan-mode-context";
+				if (type === "plan-mode-context") return planModeEnabled;
+				if (type === "plan-execution-context" || type === "plan-mode-execute")
+					return !planModeEnabled;
+				return true;
 			}),
 		};
 	});
@@ -253,9 +257,11 @@ Restrictions:
 
 Ask clarifying questions when important requirements are missing. If available, use the questionnaire tool.
 
-Create a detailed numbered plan under a "Plan:" header:
+Create a detailed numbered plan under a "Plan:" header. Summarize the task and its constraints in that block so it can be read on its own. Do not copy raw diagnostic output or private context into the plan.
 
 Plan:
+Goal: Brief statement of the user's objective
+Constraints: Brief summary of relevant constraints, if any
 1. First step description
 2. Second step description
 ...
@@ -285,12 +291,8 @@ After completing a step, put its [DONE:n] tag on a separate line.`,
 		}
 	});
 
-	// Pi's input hook runs before skills/templates expand. Only forward human text
-	// that matches the delivered message; uncorrelated/expanded text is omitted.
-	pi.on("input", ({ text, source }) => {
-		if (planModeEnabled && source !== "extension" && text.trim())
-			pendingUserText.add(text.trim());
-	});
+	// Pi's general input hooks can already have transformed text by the time it
+	// reaches us. Only separately forward text from our own Refine dialog.
 	pi.on("message_start", ({ message }) => {
 		if (!planModeEnabled || message.role !== "user") return;
 		const text = (
@@ -301,9 +303,10 @@ After completing a step, put its [DONE:n] tag on a separate line.`,
 						.map((block) => block.text)
 						.join("\n")
 		).trim();
-		const captured = pendingUserText.delete(text) ? text : undefined;
-		const goal = planning?.goal ?? captured;
-		planning = { goal, refinement: captured !== goal ? captured : undefined };
+		const refinement =
+			pendingRefinement === text ? pendingRefinement : undefined;
+		pendingRefinement = undefined;
+		planning = { goal: planning?.goal, refinement };
 	});
 
 	pi.on("turn_end", async (event, ctx) => {
@@ -344,7 +347,7 @@ After completing a step, put its [DONE:n] tag on a separate line.`,
 		const input: DraftInput = {
 			goal: flow.goal,
 			refinement: flow.refinement,
-			draft: text,
+			draft: candidate.text,
 		};
 		const key = JSON.stringify(input);
 		const signal = ctx.signal;
@@ -415,7 +418,7 @@ After completing a step, put its [DONE:n] tag on a separate line.`,
 	});
 
 	pi.on("agent_settled", async (event, ctx) => {
-		pendingUserText.clear();
+		pendingRefinement = undefined;
 		const flow = planning;
 		const candidate = flow?.candidate ?? flow?.revision;
 		if (flow) {
@@ -480,13 +483,13 @@ After completing a step, put its [DONE:n] tag on a separate line.`;
 			const refinement = await ctx.ui.editor("Refine the plan:", "");
 			if (refinement?.trim() && planning === flow && planModeEnabled) {
 				pi.sendMessage(planTodoListMessage, { deliverAs: "followUp" });
-				pendingUserText.add(refinement.trim()); // the editor is directly operator-controlled
+				pendingRefinement = refinement.trim();
 				pi.sendUserMessage(refinement.trim(), { deliverAs: "followUp" });
 			}
 		}
 	});
 
-	function restoreState(ctx: ExtensionContext) {
+	function restoreState(ctx: ExtensionContext, forcePlan = false) {
 		clearPlanning();
 		const entries = ctx.sessionManager.getBranch();
 		const index = entries.findLastIndex(
@@ -497,9 +500,12 @@ After completing a step, put its [DONE:n] tag on a separate line.`;
 			entry?.type === "custom"
 				? (entry.data as PlanModeState | undefined)
 				: undefined;
-		planModeEnabled = state?.enabled ?? pi.getFlag("plan") === true;
-		executionMode = state?.executing ?? false;
-		todoItems = state?.todos?.map((item) => ({ ...item })) ?? [];
+		planModeEnabled = forcePlan || state?.enabled === true;
+		executionMode = !planModeEnabled && state?.executing === true;
+		todoItems =
+			forcePlan && !state?.enabled
+				? []
+				: (state?.todos?.map((item) => ({ ...item })) ?? []);
 		if (planModeEnabled && state?.goal) planning = { goal: state.goal };
 		if (executionMode) {
 			// A tree target may be an assistant reply just before its progress checkpoint.
@@ -518,7 +524,9 @@ After completing a step, put its [DONE:n] tag on a separate line.`;
 		}
 		updateStatus(ctx);
 	}
-	pi.on("session_start", (_event, ctx) => restoreState(ctx));
+	pi.on("session_start", (_event, ctx) =>
+		restoreState(ctx, pi.getFlag("plan") === true),
+	);
 	pi.on("session_tree", (_event, ctx) => restoreState(ctx));
 	pi.on("session_shutdown", clearPlanning);
 }
