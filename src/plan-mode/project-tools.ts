@@ -17,6 +17,7 @@ export const gitTool = "plan_git";
 export const handoffTool = "plan_advisor_inspect";
 export const batchTool = "plan_batch";
 const fileTools = new Set(["read", "grep", "find", "ls"]);
+export const supportedInspection = [...fileTools, gitTool, batchTool];
 const ownSource = realpathSync(
 	fileURLToPath(new URL("./index.ts", import.meta.url)),
 );

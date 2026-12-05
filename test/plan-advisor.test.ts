@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { getCurrentTools, type TranscriptContext } from "@earendil-works/pi-ai";
 import {
 	fauxAssistantMessage as reply,
@@ -52,13 +53,17 @@ const stay = "Stay in plan mode";
 const refine = "Refine the plan";
 const useTool = (name: string, args = {}) =>
 	reply(fauxToolCall(name, args), { stopReason: "toolUse" });
-const dispatch = () => useTool(handoffTool);
 const approve = (...concerns: string[]) => reply(JSON.stringify({ concerns }));
 const names = (ctx: TranscriptContext) =>
 	getCurrentTools(ctx.messages).map(({ name }) => name);
 
 type Provider = ReturnType<typeof fauxProvider>;
-async function setup(t: TestContext, withPlan = true, advisorWindow?: number) {
+async function setup(
+	t: TestContext,
+	withPlan = true,
+	advisorWindow?: number,
+	withReview = false,
+) {
 	const dir = await mkdtemp(join(tmpdir(), "pi-private-plan-"));
 	const cwd = join(dir, "workspace");
 	const home = join(dir, "agent");
@@ -100,12 +105,25 @@ async function setup(t: TestContext, withPlan = true, advisorWindow?: number) {
 	const status = new Map<string, string | undefined>();
 	let widget: string[] | undefined;
 	const publicEvents: string[] = [];
+	const redact = join(dir, "late-context-filter.ts");
+	await writeFile(
+		redact,
+		`export default function(pi) {
+		pi.on("context_with_system", ({messages}) => ({ messages: messages.map((message) => {
+			if (message.role !== "user") return message;
+			const replace = (text) => text.replaceAll("REDACTION_SENTINEL", "REDACTION_APPLIED");
+			return { ...message, content: typeof message.content === "string" ? replace(message.content) : message.content.map((part) => part.type === "text" ? { ...part, text: replace(part.text) } : part) };
+		}) }));
+	}`,
+	);
 	const loader = new DefaultResourceLoader({
 		cwd,
 		agentDir: home,
 		noExtensions: true,
 		settingsManager: settings,
-		additionalExtensionPaths: withPlan ? [entry] : [root],
+		additionalExtensionPaths: withPlan
+			? [...(withReview ? [root] : []), entry, redact]
+			: [root],
 		extensionFactories: [
 			(pi) => {
 				pi.on("tool_call", (event) => {
@@ -284,7 +302,7 @@ async function setup(t: TestContext, withPlan = true, advisorWindow?: number) {
 			refinementText = text;
 		},
 		async plan(...responses: Parameters<Provider["setResponses"]>[0]) {
-			primary.setResponses([dispatch(), ...responses]);
+			primary.setResponses(responses);
 			await session.prompt("Plan the migration PRIVATE_USER_REQUEST");
 			await session.waitForIdle();
 		},
@@ -442,30 +460,30 @@ await test("streams no draft or critique, publishes one diff, and executes only 
 	);
 });
 
-await test("the public dispatcher receives neither the conversation nor workspace information", async (t) => {
+await test("the local dispatcher sends only late-filtered context to the primary provider", async (t) => {
 	const f = await setup(t);
 	await f.session.prompt("/plan PRIVATE_GOAL");
 	f.primary.setResponses([
 		(ctx) => {
-			assert.deepEqual(names(ctx), [handoffTool]);
+			assert.doesNotMatch(JSON.stringify(ctx.messages), /REDACTION_SENTINEL/);
+			assert.match(JSON.stringify(ctx.messages), /REDACTION_APPLIED/);
 			assert.doesNotMatch(
-				JSON.stringify(ctx.messages),
-				/PRIVATE_GOAL|PRIVATE_REQUEST|WORKSPACE_GUIDANCE/,
+				JSON.stringify(ctx.messages.filter(({ role }) => role === "system")),
+				/PRIVATE_GOAL/,
 			);
-			return reply(
-				[fauxText("GENERIC_DISPATCH_CHATTER"), fauxToolCall(handoffTool, {})],
-				{ stopReason: "toolUse" },
+			assert.match(
+				JSON.stringify(ctx.messages.filter(({ role }) => role === "user")),
+				/PRIVATE_GOAL/,
 			);
+			assert.ok(!names(ctx).includes(handoffTool));
+			return reply(draft);
 		},
-		reply(draft),
 	]);
-	await f.session.prompt("PRIVATE_REQUEST");
+	await f.session.prompt("PRIVATE_REQUEST REDACTION_SENTINEL");
 	assert.deepEqual(f.presentedPlans, [draft]);
+	assert.equal(f.primary.state.callCount, 1);
 	assert.equal(f.advisor.state.callCount, 0);
-	assert.doesNotMatch(
-		JSON.stringify(f.session.sessionManager.getBranch()),
-		/GENERIC_DISPATCH_CHATTER/,
-	);
+	assert.equal(f.session.model?.provider, "plan-author");
 });
 
 await test("clarifying questions are published without review or an execution prompt", async (t) => {
@@ -515,7 +533,7 @@ await test("refining uses only the preceding clean plan and the refinement; no s
 		},
 	]);
 	f.choose(refine, "Add a canary");
-	await f.plan(reply(draft), reply(revised), dispatch(), (ctx) => {
+	await f.plan(reply(draft), reply(revised), (ctx) => {
 		const text = JSON.stringify(ctx.messages);
 		assert.match(text, /Roll out gradually|Add a canary/);
 		assert.doesNotMatch(text, /Switch all callers|SECRET_CRITIQUE/);
@@ -607,7 +625,7 @@ await test("native inspection is automatic with or without review, and batch sub
 	});
 	assert.match(
 		f.status.get("plan-inspection") ?? "",
-		/read inactive or unavailable/,
+		/Inspection limited: read, grep, find, ls inactive or unavailable/,
 	);
 });
 
@@ -695,6 +713,16 @@ await test("advisor settings are checked after guidance and before subsequent re
 	]);
 	await f.plan(reply(draft));
 	assert.equal(f.advisor.state.callCount, 1);
+	assert.equal(f.calls.filter(({ name }) => name === "read").length, 2);
+	assert.equal(f.menus, 0);
+	await f.enable();
+	f.advisor.setResponses([
+		async () => {
+			await disable();
+			return approve(concern);
+		},
+	]);
+	await f.plan(reply(draft));
 	assert.equal(f.menus, 0);
 });
 
@@ -833,6 +861,10 @@ await test("only the primary gets native images and private evidence survives in
 		},
 		(ctx) => {
 			assert.match(JSON.stringify(ctx.messages), /PRIMARY_EVIDENCE_FIXTURE/);
+			assert.match(
+				JSON.stringify(ctx.messages),
+				/Private drafting evidence \(read.+evidence\.txt/,
+			);
 			assert.deepEqual(names(ctx), []);
 			return reply(revised);
 		},
@@ -900,17 +932,150 @@ await test("an inactive dispatch tool never sends the request to the public mode
 	const f = await setup(t);
 	await f.session.prompt("/plan");
 	await f.resume(["read"]);
-	f.primary.setResponses([
-		(ctx) => {
-			assert.deepEqual(names(ctx), []);
-			assert.doesNotMatch(JSON.stringify(ctx.messages), /PRIVATE_USER_REQUEST/);
-			return reply("No available planning tool.");
-		},
-	]);
 	await f.session.prompt("PRIVATE_USER_REQUEST");
+	assert.equal(f.primary.state.callCount, 0);
 	assert.equal(f.menus, 0);
 	assert.match(f.notifications.at(-1) ?? "", /could not start/);
 });
+
+await test("replay removes bridge calls without orphaning siblings in a legacy mixed batch", async (t) => {
+	const f = await setup(t);
+	f.primary.setResponses([reply("Initial response")]);
+	await f.session.prompt("Initial request");
+	const assistant = f.session.state.messages.findLast(
+		(message) => message.role === "assistant",
+	);
+	assert.ok(assistant);
+	f.session.sessionManager.appendMessage({
+		...assistant,
+		stopReason: "toolUse",
+		content: [
+			{
+				type: "toolCall",
+				name: handoffTool,
+				id: "legacy-bridge",
+				arguments: {},
+			},
+			{
+				type: "toolCall",
+				name: "read",
+				id: "legacy-read",
+				arguments: { path: "file.txt" },
+			},
+		],
+	});
+	for (const [toolCallId, toolName] of [
+		["legacy-bridge", handoffTool],
+		["legacy-read", "read"],
+	])
+		f.session.sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId,
+			toolName,
+			content: [{ type: "text", text: "Fixture tool result" }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+	await f.resume();
+	let sent: TranscriptContext | undefined;
+	f.primary.setResponses([
+		(ctx) => {
+			sent = ctx;
+			return reply("Acknowledged");
+		},
+	]);
+	await f.session.prompt("Follow up");
+	assert.ok(sent);
+	assert.doesNotMatch(JSON.stringify(sent.messages), /legacy-bridge/);
+	assert.ok(
+		sent.messages.some(
+			(message) =>
+				message.role === "assistant" &&
+				message.content.some(
+					(part) => part.type === "toolCall" && part.id === "legacy-read",
+				),
+		),
+	);
+	assert.ok(
+		sent.messages.some(
+			(message) =>
+				message.role === "toolResult" && message.toolCallId === "legacy-read",
+		),
+	);
+});
+
+await test("resuming an interrupted local dispatch restores the recorded primary selection", async (t) => {
+	const f = await setup(t);
+	f.primary.setResponses([reply("Start a persisted conversation")]);
+	await f.session.prompt("Initial request");
+	f.session.sessionManager.appendCustomEntry("plan-primary-selection", {
+		provider: f.advisor.getModel().provider,
+		modelId: f.advisor.getModel().id,
+		thinking: "off",
+	});
+	f.session.sessionManager.appendModelChange(
+		"pi-private-plan",
+		"local-dispatch",
+	);
+	await f.resume();
+	assert.equal(f.session.model?.provider, f.advisor.getModel().provider);
+	assert.equal(
+		f.session.extensionRunner
+			.createContext()
+			.modelRegistry.find("pi-private-plan", "local-dispatch"),
+		undefined,
+	);
+});
+
+await test("manual and intercepted push reviews stop at the shared Plan Mode guard", async (t) => {
+	const f = await setup(t, true, undefined, true);
+	await f.session.prompt("/plan");
+	await f.session.prompt("/peer-review");
+	assert.match(f.notifications.at(-1) ?? "", /Exit Plan Mode/);
+	const blocked = await f.session.extensionRunner.emitUserBash({
+		type: "user_bash",
+		cwd: f.cwd,
+		command: "git push",
+		excludeFromContext: false,
+	});
+	assert.equal(blocked?.result?.exitCode, 1);
+	assert.match(blocked.result.output, /Exit Plan Mode/);
+	assert.equal(f.primary.state.callCount, 0);
+});
+
+await test(
+	"real Pi print returns only the final plan with plain diff markers",
+	{ timeout: 15_000 },
+	async (t) => {
+		const temp = await mkdtemp(join(tmpdir(), "plan-print-"));
+		t.after(() => rm(temp, { recursive: true, force: true, maxRetries: 5 }));
+		const home = join(temp, "agent");
+		await mkdir(home);
+		await writeFile(
+			join(home, "plan-advisor.json"),
+			JSON.stringify({
+				version: 2,
+				enabled: true,
+				model: { provider: "rpc-advisor", model: "test" },
+			}),
+		);
+		const { stdout } = await promisify(execFile)(
+			process.execPath,
+			[
+				"--experimental-strip-types",
+				fileURLToPath(new URL("../fixtures/plan-rpc.mjs", import.meta.url)),
+				temp,
+				home,
+				"print",
+			],
+			{ timeout: 12_000, windowsHide: true },
+		);
+		assert.equal(
+			stdout.trim().replace(/\r\n/g, "\n"),
+			"Plan:\n− 1. Remove this line.\n+ 1. Keep this line instead.",
+		);
+	},
+);
 
 await test("plan diffs have a plain-text fallback and distinguish insertions, deletions and unchanged text", () => {
 	assert.equal(planMessage(revised, draft).content, diff);

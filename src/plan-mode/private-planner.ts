@@ -3,6 +3,7 @@ import type {
 	AssistantMessage,
 	ImageContent,
 	Message,
+	SimpleStreamOptions,
 	TextContent,
 } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -41,7 +42,12 @@ export async function privateReply(
 	tools: AgentTool[],
 	signal: AbortSignal,
 	record: RecordUsage,
-	options: { advisor?: boolean; verify?: () => void | Promise<void> } = {},
+	options: {
+		advisor?: boolean;
+		verify?: () => void | Promise<void>;
+		thinkingLevel?: ExtensionContext["thinkingLevel"];
+		onPayload?: SimpleStreamOptions["onPayload"];
+	} = {},
 ) {
 	const { advisor, verify } = options;
 	let requests = 0;
@@ -53,7 +59,9 @@ export async function privateReply(
 			model,
 			tools,
 			systemPrompt,
-			thinkingLevel: advisor ? undefined : ctx.thinkingLevel,
+			thinkingLevel: advisor
+				? undefined
+				: (options.thinkingLevel ?? ctx.thinkingLevel),
 		},
 		toolExecution: "sequential",
 		streamFn: async (m, c, o) => {
@@ -75,6 +83,7 @@ export async function privateReply(
 			}
 			return ctx.modelRegistry.streamSimple(m, c, {
 				...o,
+				onPayload: options.onPayload,
 				signal,
 				cacheRetention: "none",
 				maxTokens,
@@ -113,14 +122,31 @@ export async function privateReply(
 				"Planning reply contains control characters",
 			);
 		}
+		const privateMessages = agent.state.messages.slice(history.length + 1);
+		const sources = new Map(
+			privateMessages.flatMap((message) =>
+				message.role === "assistant"
+					? message.content.flatMap((part) =>
+							part.type === "toolCall"
+								? [
+										[
+											part.id,
+											JSON.stringify(part.arguments).slice(0, 800),
+										] as const,
+									]
+								: [],
+						)
+					: [],
+			),
+		);
 		const evidence = advisor
 			? []
-			: agent.state.messages.slice(history.length + 1).flatMap((message) => {
+			: privateMessages.flatMap((message) => {
 					if (message.role !== "toolResult" || message.isError) return [];
 					return [
 						{
 							type: "text" as const,
-							text: `Private drafting evidence (${message.toolName}):`,
+							text: `Private drafting evidence (${message.toolName} ${sources.get(message.toolCallId) ?? ""}):`,
 						},
 						...message.content,
 					];

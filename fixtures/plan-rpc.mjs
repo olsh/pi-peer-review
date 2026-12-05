@@ -5,19 +5,19 @@ import {
 	fauxProvider,
 	fauxText,
 	fauxThinking,
-	fauxToolCall,
 } from "@earendil-works/pi-ai/providers/faux";
 import {
 	createAgentSession,
 	DefaultResourceLoader,
 	initTheme,
 	ModelRuntime,
+	runPrintMode,
 	runRpcMode,
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 
-const [cwd, agentDir] = process.argv.slice(2);
+const [cwd, agentDir, mode] = process.argv.slice(2);
 process.env.PI_CODING_AGENT_DIR = agentDir;
 const primary = fauxProvider({
 	provider: "rpc-author",
@@ -28,9 +28,6 @@ const advisor = fauxProvider({
 	models: [{ id: "test" }],
 });
 primary.setResponses([
-	fauxAssistantMessage(fauxToolCall("plan_advisor_inspect", {}), {
-		stopReason: "toolUse",
-	}),
 	fauxAssistantMessage([
 		fauxThinking("PRIVATE_RPC_THINKING"),
 		fauxText("PRIVATE_RPC_DRAFT_PREAMBLE\n\nPlan:\n1. Remove this line."),
@@ -67,11 +64,17 @@ const { session } = await createAgentSession({
 });
 initTheme("dark", false);
 session.extensionRunner.setFlagValue("plan", true);
-await runRpcMode({
+const host = {
 	session,
 	setRebindSession() {},
 	takeUnreportedDiagnostics: () => [],
 	async dispose() {
 		session.dispose();
 	},
-});
+};
+if (mode === "print")
+	process.exitCode = await runPrintMode(host, {
+		mode: "text",
+		initialMessage: "Plan my migration",
+	});
+else await runRpcMode(host);

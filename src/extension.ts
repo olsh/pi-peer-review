@@ -113,6 +113,19 @@ export default function extension(pi: ExtensionAPI) {
 			operator || !failedThisTurn,
 			"Review failed or the push could not proceed this turn. Do not retry automatically; the operator can run !git push or send a fresh request.",
 		);
+		const planState = ctx.sessionManager
+			.getBranch()
+			.findLast(
+				(entry) => entry.type === "custom" && entry.customType === "plan-mode",
+			);
+		check(
+			!(
+				pi.getCommands().some(({ name }) => name === "plan") &&
+				planState?.type === "custom" &&
+				(planState.data as { enabled?: boolean } | undefined)?.enabled === true
+			),
+			"Exit Plan Mode before starting peer review.",
+		);
 		transcript.reset(true);
 		ctx.ui.setStatus(statusKey, undefined);
 		const r: Run = {
@@ -547,24 +560,6 @@ export default function extension(pi: ExtensionAPI) {
 							transcript.permissionSnapshot(),
 						);
 					}
-					return;
-				}
-				const planState = ctx.sessionManager
-					.getBranch()
-					.findLast(
-						(entry) =>
-							entry.type === "custom" && entry.customType === "plan-mode",
-					);
-				if (
-					pi.getCommands().some(({ name }) => name === "plan") &&
-					planState?.type === "custom" &&
-					(planState.data as { enabled?: boolean } | undefined)?.enabled ===
-						true
-				) {
-					ctx.ui.notify(
-						"Exit Plan Mode before starting peer review.",
-						"warning",
-					);
 					return;
 				}
 				resources = ctx.getSystemPromptOptions();

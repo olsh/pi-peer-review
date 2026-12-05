@@ -140,7 +140,7 @@ export async function consultAdvisor(
 	ctx: ExtensionContext,
 	choice: ModelChoice,
 	input: DraftInput,
-	inspection: (signal: AbortSignal) => AgentTool[],
+	inspection: (signal: AbortSignal, verify: () => Promise<void>) => AgentTool[],
 	guidance: (signal: AbortSignal, tools: AgentTool[]) => Promise<unknown>,
 	turn: AbortSignal,
 	record: RecordUsage,
@@ -159,7 +159,26 @@ export async function consultAdvisor(
 			status,
 			`Plan Advisor reviewing · ${choice.provider}/${choice.model}`,
 		);
-		const tools = inspection(signal);
+		const verify = async () => {
+			const current = await within(() => loadAdvisor(), signal);
+			signal.throwIfAborted();
+			check(
+				current?.enabled &&
+					current.model?.provider === choice.provider &&
+					current.model.model === choice.model,
+				"Plan Advisor settings changed",
+			);
+			verifyEvidence();
+		};
+		const tools = inspection(signal, verify).map((tool) => ({
+			...tool,
+			async execute(...args: Parameters<AgentTool["execute"]>) {
+				await verify();
+				const result = await tool.execute(...args);
+				await verify();
+				return result;
+			},
+		}));
 		const project = await within(() => guidance(signal, tools), signal);
 		const prompt = JSON.stringify({ ...input, project });
 		if (Buffer.byteLength(prompt) > 75_000) throw new PlanningInputLimit();
@@ -172,20 +191,9 @@ export async function consultAdvisor(
 			tools,
 			signal,
 			record,
-			{
-				advisor: true,
-				verify: async () => {
-					const current = await loadAdvisor();
-					check(
-						current?.enabled &&
-							current.model?.provider === choice.provider &&
-							current.model.model === choice.model,
-						"Plan Advisor settings changed",
-					);
-					verifyEvidence();
-				},
-			},
+			{ advisor: true, verify },
 		);
+		await verify();
 		const { concerns } = obj(JSON.parse(text));
 		check(
 			Array.isArray(concerns) && concerns.length <= 3,
