@@ -14,7 +14,7 @@ import {
 	string,
 	type Priority,
 } from "./protocol.ts";
-export interface Config {
+export type Config = {
 	reviewer: {
 		provider: string;
 		model: string;
@@ -26,8 +26,12 @@ export interface Config {
 		continueThreshold: Priority;
 	};
 	triggers: { beforePush: boolean };
-}
+} & (
+	| { version: 2; readOnlyTools?: never }
+	| { version?: never; readOnlyTools: string[] }
+);
 export const defaults = {
+	version: 2 as const,
 	review: { maxRounds: 3, maxDebateTurns: 3, continueThreshold: "P1" as const },
 	triggers: { beforePush: true },
 };
@@ -42,7 +46,25 @@ export function validate(value: unknown): Config {
 		"Invalid thinking level",
 	);
 	check(typeof t.beforePush === "boolean", "Invalid trigger");
+	check(v.version === undefined || v.version === 2, "Unknown settings version");
+	const toolPolicy = (() => {
+		if (v.version === 2) {
+			check(v.readOnlyTools === undefined, "Unexpected legacy tool allowlist");
+			return { version: 2 as const };
+		}
+		// Unversioned files used an empty allowlist when the field was omitted.
+		const tools = v.readOnlyTools ?? [];
+		check(
+			Array.isArray(tools) &&
+				tools.every(
+					(t): t is string => typeof t === "string" && /^[\w.-]+$/.test(t),
+				),
+			"Expected exact read-only tool names",
+		);
+		return { readOnlyTools: tools };
+	})();
 	return {
+		...toolPolicy,
 		reviewer: {
 			provider: string(m.provider),
 			model: string(m.model),

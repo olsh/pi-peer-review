@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -13,7 +13,7 @@ import {
 	stripTerminalSequences,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import { defaults, save } from "../src/config.ts";
+import { defaults, load } from "../src/config.ts";
 import { pickReviewerModel } from "../src/model-picker.ts";
 import { settings } from "../src/ui.ts";
 
@@ -163,7 +163,7 @@ await test("RPC uses standard dialogs and returns the exact selected model", asy
 	);
 });
 
-await test("cancelling preserves settings, and saving no longer prompts for tool names", async (t) => {
+await test("legacy permission caps remain until confirmed; settings no longer prompt for tool names", async (t) => {
 	const home = await mkdtemp(join(tmpdir(), "model-picker-"));
 	t.after(() => rm(home, { recursive: true, force: true }));
 	const oldHome = process.env.PI_CODING_AGENT_DIR;
@@ -172,18 +172,27 @@ await test("cancelling preserves settings, and saving no longer prompts for tool
 		if (oldHome === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = oldHome;
 	});
-	await save(home, {
-		...defaults,
-		reviewer: { ...saved, thinkingLevel: "off" },
-	});
 	const file = join(home, "peer-review.json");
-	const original = await readFile(file, "utf8");
+	const original = JSON.stringify({
+		review: defaults.review,
+		triggers: defaults.triggers,
+		reviewer: { ...saved, thinkingLevel: "off" },
+		readOnlyTools: [],
+	});
+	await writeFile(file, original);
 	let cancel = true;
+	let approve = false;
+	let confirmations = 0;
 	const ctx = {
 		hasUI: true,
 		mode: "rpc",
 		modelRegistry: registry,
 		ui: {
+			confirm: async (title: string) => {
+				assert.equal(title, "Enable automatic read-only tool sharing?");
+				confirmations++;
+				return approve;
+			},
 			input: async (title: string) => {
 				assert.match(title, /Filter by provider/);
 				return "";
@@ -199,7 +208,17 @@ await test("cancelling preserves settings, and saving no longer prompts for tool
 	} as unknown as ExtensionContext;
 	await assert.rejects(settings(ctx), /Settings unchanged/);
 	assert.equal(await readFile(file, "utf8"), original);
+	assert.equal(confirmations, 0);
 	cancel = false;
+	await assert.rejects(settings(ctx), /Settings unchanged/);
+	assert.equal(await readFile(file, "utf8"), original);
+	assert.equal(confirmations, 1);
+	approve = true;
 	await settings(ctx);
-	assert.match(await readFile(file, "utf8"), /"beforePush": false/);
+	const current = await load(home);
+	assert.equal(current?.version, 2);
+	assert.equal(current?.readOnlyTools, undefined);
+	assert.equal(current?.triggers.beforePush, false);
+	await settings(ctx);
+	assert.equal(confirmations, 2);
 });

@@ -17,7 +17,7 @@ export async function settings(ctx: ExtensionContext) {
 		check(
 			await ui.confirm(
 				"Invalid peer-review.json",
-				"Replace the invalid settings?",
+				"Replace the invalid settings? New settings automatically share eligible read-only tools.",
 			),
 			"Settings unchanged",
 		);
@@ -65,7 +65,16 @@ export async function settings(ctx: ExtensionContext) {
 			["enabled", "disabled"],
 			old?.triggers.beforePush === false ? "disabled" : "enabled",
 		)) === "enabled";
+	if (old && old.version !== defaults.version)
+		check(
+			await ui.confirm(
+				"Enable automatic read-only tool sharing?",
+				"Replace the old allowlist. The reviewer can access all eligible read-only tools; tool results may be sent to the reviewer model provider.",
+			),
+			"Settings unchanged",
+		);
 	const cfg = validate({
+		version: defaults.version,
 		reviewer: { provider, model: id, thinkingLevel },
 		review: { maxRounds, maxDebateTurns, continueThreshold },
 		triggers: { beforePush },

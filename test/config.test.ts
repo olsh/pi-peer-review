@@ -20,11 +20,23 @@ await test("config is atomic and validated; no model or thinking fallback", asyn
 	assert.equal(await load(dir), undefined);
 	await save(dir, cfg);
 	assert.deepEqual(await load(dir), cfg);
+	const legacy = {
+		reviewer: cfg.reviewer,
+		review: cfg.review,
+		triggers: cfg.triggers,
+	};
+	const file = join(dir, "peer-review.json");
+	await writeFile(file, JSON.stringify(legacy));
+	assert.deepEqual(await load(dir), { ...legacy, readOnlyTools: [] });
 	await writeFile(
-		join(dir, "peer-review.json"),
-		JSON.stringify({ ...cfg, readOnlyTools: ["old_allowlist_entry"] }),
+		file,
+		JSON.stringify({ ...legacy, readOnlyTools: ["old_allowlist_entry"] }),
 	);
-	assert.deepEqual(await load(dir), cfg);
+	assert.deepEqual(await load(dir), {
+		...legacy,
+		readOnlyTools: ["old_allowlist_entry"],
+	});
+	assert.throws(() => validate({ ...cfg, readOnlyTools: [] }));
 	await writeFile(join(dir, "peer-review.json"), "null");
 	await assert.rejects(load(dir));
 	let auth = true;
@@ -123,6 +135,18 @@ await test("inherits only callable read-only tools and rechecks permissions at e
 		annotated.slice(0, 2),
 	);
 	assert.deepEqual(excluded, names.slice(2));
+	const capped = (allow: string[]) =>
+		inherited(
+			ctx,
+			() => catalog,
+			() => ctx,
+			allow,
+		);
+	assert.deepEqual(capped([]).excluded, names);
+	assert.deepEqual(
+		capped(["schema_lookup", "bash", "unannotated"]).tools.map((t) => t.name),
+		["schema_lookup"],
+	);
 	await tools[0].execute("id", {});
 	catalog[0].annotations = { readOnlyHint: false };
 	await assert.rejects(tools[0].execute("id", {}), /no longer eligible/);

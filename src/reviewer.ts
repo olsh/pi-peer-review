@@ -40,12 +40,16 @@ export function inherited(
 	ctx: ExtensionToolContext,
 	catalog: ToolCatalog,
 	getCtx: () => ExtensionToolContext,
+	legacyAllowlist?: readonly string[],
 ) {
 	const tools: AgentTool[] = [],
 		excluded: string[] = [];
 	const known = new Map(catalog().map((tool) => [tool.name, tool]));
 	for (const tool of ctx.tools) {
-		if (!canShare(known.get(tool.name))) {
+		if (
+			(legacyAllowlist !== undefined && !legacyAllowlist.includes(tool.name)) ||
+			!canShare(known.get(tool.name))
+		) {
 			excluded.push(tool.name);
 			continue;
 		}
@@ -84,12 +88,17 @@ export function reviewer(
 	catalog: ToolCatalog,
 ) {
 	let live: ExtensionToolContext | undefined;
-	const { tools, excluded } = inherited(ctx, catalog, () => {
-		check(live, "No active review exchange");
-		return live;
-	});
+	const { tools, excluded } = inherited(
+		ctx,
+		catalog,
+		() => {
+			check(live, "No active review exchange");
+			return live;
+		},
+		cfg.readOnlyTools,
+	);
 	notice(
-		`Nested tools shared: ${tools.map((t) => t.name).join(", ") || "none"}. Excluded: ${excluded.join(", ") || "none"}.`,
+		`Nested tools shared: ${tools.map((t) => t.name).join(", ") || "none"}. Excluded: ${excluded.join(", ") || "none"}.${cfg.readOnlyTools === undefined ? "" : " Legacy allowlist in effect; use /peer-review-settings to enable automatic sharing."}`,
 	);
 	const skillPaths = (resources.skills ?? []).map(
 		({ name, description, filePath, baseDir }) => ({
