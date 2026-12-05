@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { getCurrentTools, type TranscriptContext } from "@earendil-works/pi-ai";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +22,7 @@ import {
 } from "@earendil-works/pi-ai/providers/faux";
 import { Type } from "typebox";
 import { loadAdvisor, saveAdvisor } from "../src/plan-mode/advisor.ts";
+import { extractPlan } from "../src/plan-mode/utils.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const bundledPlan = fileURLToPath(
@@ -41,6 +43,17 @@ async function setup(t: TestContext, withPlan = true) {
 	const cwd = join(dir, "workspace");
 	const home = join(dir, "agent");
 	await Promise.all([mkdir(cwd), mkdir(home)]);
+	const skillDir = join(home, "skills", "private-plan");
+	await mkdir(skillDir, { recursive: true });
+	await writeFile(
+		join(skillDir, "SKILL.md"),
+		"---\nname: private-plan\ndescription: Private planning fixture\n---\nPRIVATE_SKILL_BODY",
+	);
+	await mkdir(join(home, "prompts"));
+	await writeFile(
+		join(home, "prompts", "private.md"),
+		"PRIVATE_TEMPLATE_BODY $@",
+	);
 	const oldHome = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = home;
 	let dispose: (() => void) | undefined;
@@ -94,17 +107,9 @@ async function setup(t: TestContext, withPlan = true) {
 		],
 	});
 	await loader.reload();
-	const { session } = await createAgentSession({
-		cwd,
-		agentDir: home,
-		model: primary.getModel(),
-		modelRuntime,
-		resourceLoader: loader,
-		settingsManager,
-		sessionManager: SessionManager.inMemory(cwd),
-	});
-	dispose = () => session.dispose();
+	const sessionManager = SessionManager.inMemory(cwd);
 	const events: string[] = [];
+	const status = new Map<string, string | undefined>();
 	const commands: string[] = [];
 	let nextMenu = stay;
 	let settingsChoice = "On";
@@ -130,19 +135,44 @@ async function setup(t: TestContext, withPlan = true) {
 			return "plan-advisor";
 		},
 		notify() {},
-		setStatus() {},
+		setStatus(key, text) {
+			status.set(key, text);
+		},
 		setWidget() {},
 		theme: {
 			fg: (_style: string, text: string) => text,
 			strikethrough: (text: string) => text,
 		} as ExtensionUIContext["theme"],
 	};
-	await session.bindExtensions({
-		uiContext: ui as ExtensionUIContext,
-		mode: "rpc",
-	});
+	async function open(activeTools?: string[]) {
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir: home,
+			model: primary.getModel(),
+			modelRuntime,
+			resourceLoader: loader,
+			settingsManager,
+			sessionManager,
+		});
+		dispose = () => session.dispose();
+		if (activeTools) session.setActiveToolsByName(activeTools);
+		await session.bindExtensions({
+			uiContext: ui as ExtensionUIContext,
+			mode: "rpc",
+		});
+		return session;
+	}
+	let session = await open();
 	return {
-		session,
+		get session() {
+			return session;
+		},
+		async resume(activeTools?: string[]) {
+			dispose?.();
+			await loader.reload();
+			session = await open(activeTools);
+		},
+		status,
 		primary,
 		advisor,
 		home,
@@ -153,6 +183,9 @@ async function setup(t: TestContext, withPlan = true) {
 		menuCount: () => menuCount,
 		executeNext: () => {
 			nextMenu = execute;
+		},
+		stayNext: () => {
+			nextMenu = stay;
 		},
 		turnAdvisorOff: () => {
 			settingsChoice = "Off";
@@ -232,6 +265,7 @@ await test("automatic advisor sees only the draft and scoped user request, then 
 			f.events.push("revision");
 			assert.ok(JSON.stringify(ctx).includes(concern));
 			assert.equal(f.menuCount(), 0);
+			assert.deepEqual(getCurrentTools(ctx.messages), []);
 			return reply(revised);
 		},
 		(ctx) => {
@@ -244,7 +278,7 @@ await test("automatic advisor sees only the draft and scoped user request, then 
 				!JSON.stringify(ctx).includes(concern),
 				"drafting instructions do not leak into execution",
 			);
-			return reply("All steps completed.");
+			return reply("[DONE:1]\n[DONE:2]");
 		},
 	]);
 	f.executeNext();
@@ -299,6 +333,181 @@ await test("staying in Plan Mode neither re-reviews identical drafts nor execute
 	assert.equal(f.advisor.state.callCount, 2);
 	assert.equal(f.menuCount(), 3);
 	assert.ok(f.events.every((event) => event.includes("no material gaps")));
+});
+
+await test("expanded skills and templates stay in the primary conversation", async (t) => {
+	const f = await setup(t);
+	await f.enable();
+	await f.session.prompt("/plan");
+	const seen: string[] = [];
+	f.primary.setResponses([
+		reply(plan),
+		(ctx) => {
+			assert.ok(JSON.stringify(ctx.messages).includes("PRIVATE_SKILL_BODY"));
+			return reply(revised);
+		},
+		(ctx) => {
+			assert.ok(JSON.stringify(ctx.messages).includes("PRIVATE_TEMPLATE_BODY"));
+			return reply(`${revised}\n3. Check availability.`);
+		},
+	]);
+	f.advisor.setResponses([
+		verdict(),
+		...[1, 2].map(() => (context: TranscriptContext) => {
+			const user = context.messages.at(-1);
+			assert.equal(user?.role, "user");
+			assert.ok(typeof user.content === "string");
+			seen.push(user.content);
+			return verdict();
+		}),
+	]);
+	await f.session.prompt(goal);
+	await f.session.prompt("/skill:private-plan refine");
+	await f.session.prompt("/private refine");
+	assert.deepEqual(seen, [
+		JSON.stringify({ goal, draft: revised }),
+		JSON.stringify({ goal, draft: `${revised}\n3. Check availability.` }),
+	]);
+});
+
+await test("Plan Mode neither advertises shells nor enables inactive tools, including on resume", async (t) => {
+	const f = await setup(t);
+	const names: string[][] = [];
+	f.primary.setResponses([
+		(ctx) => {
+			names.push(getCurrentTools(ctx.messages).map(({ name }) => name));
+			return reply(
+				fauxToolCall("bash", { command: "echo SHELL_SHOULD_NOT_RUN" }),
+				{ stopReason: "toolUse" },
+			);
+		},
+		(ctx) => {
+			assert.match(
+				JSON.stringify(ctx.messages.at(-1)),
+				/bash is unavailable while planning/,
+			);
+			return reply(plan);
+		},
+	]);
+	f.session.setActiveToolsByName(["read", "bash", "edit", "write"]);
+	await f.session.prompt("/plan");
+	await f.session.prompt(goal);
+	assert.deepEqual(names, [["read"]]);
+	assert.equal(f.menuCount(), 1);
+	f.session.sessionManager.appendCustomEntry("plan-mode", {
+		enabled: true,
+		goal,
+		toolsBeforePlanMode: ["read", "bash", "edit", "write", "test_data"],
+	});
+	await f.resume(["read"]);
+	f.executeNext();
+	f.primary.setResponses([
+		(ctx) => {
+			names.push(getCurrentTools(ctx.messages).map(({ name }) => name));
+			return reply(revised);
+		},
+		(ctx) => {
+			names.push(getCurrentTools(ctx.messages).map(({ name }) => name));
+			return reply("[DONE:1]\n[DONE:2]");
+		},
+	]);
+	await f.session.prompt("Verify the scoped plan");
+	assert.deepEqual(names, [["read"], ["read"], ["read"]]);
+	assert.equal(f.menuCount(), 2);
+});
+
+await test("tree navigation and session restart use the active branch's mode and original advisor goal", async (t) => {
+	const f = await setup(t);
+	await f.enable();
+	await f.session.prompt("/plan");
+	f.primary.setResponses([reply(plan)]);
+	f.advisor.setResponses([verdict()]);
+	await f.session.prompt(goal);
+	const branch = f.session.sessionManager.getLeafId();
+	assert.ok(branch);
+	await f.session.prompt("/plan");
+	assert.equal(f.status.get("plan-mode"), undefined);
+	assert.equal((await f.session.navigateTree(branch)).cancelled, false);
+	assert.match(f.status.get("plan-mode") ?? "", /plan/);
+	await f.resume();
+	assert.match(f.status.get("plan-mode") ?? "", /plan/);
+	const sent: unknown[] = [];
+	f.advisor.setResponses([
+		(ctx) => {
+			const user = ctx.messages.at(-1);
+			if (user?.role === "user") sent.push(user.content);
+			return verdict();
+		},
+	]);
+	f.primary.setResponses([reply(revised)]);
+	await f.session.prompt("Add rollback");
+	assert.deepEqual(sent, [
+		JSON.stringify({ goal, refinement: "Add rollback", draft: revised }),
+	]);
+});
+
+await test("normal user messages quoting the Plan Mode marker are still delivered", async (t) => {
+	const f = await setup(t);
+	const question = "Why did Pi print [PLAN MODE ACTIVE]?";
+	let actual: unknown;
+	f.primary.setResponses([
+		(ctx) => {
+			const user = ctx.messages.at(-1);
+			if (user?.role === "user") actual = user.content;
+			return reply("It indicates a planning session.");
+		},
+	]);
+	await f.session.prompt(question);
+	assert.ok(JSON.stringify(actual).includes(question));
+});
+
+await test("plan parsing preserves short steps, exact action text and identifiers; stops at the next section", () => {
+	const content =
+		"Plan:\n3. Build\n   1. Nested note\n\n7. Run the integration tests\n\nOpen questions:\n1. Should we run a pilot?\n";
+	assert.deepEqual(extractPlan(content), {
+		text: "Plan:\n3. Build\n   1. Nested note\n\n7. Run the integration tests",
+		steps: [
+			{ step: 3, text: "Build", completed: false },
+			{ step: 7, text: "Run the integration tests", completed: false },
+		],
+	});
+	assert.equal(
+		extractPlan("```text\nPlan:\n1. Not a proposal.\n```"),
+		undefined,
+	);
+	assert.equal(extractPlan("Plan:\n1. Build")?.steps[0].text, "Build");
+});
+
+await test("only explicit visible completion markers advance progress, including after resume", async (t) => {
+	const f = await setup(t);
+	await f.session.prompt("/plan");
+	f.executeNext();
+	f.primary.setResponses([
+		reply(
+			"Plan:\n3. Build\n7. Run the integration tests\n\nRejected alternatives:\n1. Skip tests",
+		),
+		(ctx) => {
+			const message = JSON.stringify(ctx.messages.at(-1));
+			assert.match(
+				message,
+				/Remaining steps:\\n3\. Build\\n7\. Run the integration tests/,
+			);
+			assert.doesNotMatch(message, /Skip tests/);
+			return reply([
+				fauxThinking("[DONE:3]\n[DONE:7]"),
+				fauxText("Not all steps completed; tests failed."),
+			]);
+		},
+	]);
+	await f.session.prompt(goal);
+	assert.match(f.status.get("plan-mode") ?? "", /0\/2/);
+	await f.resume();
+	assert.match(f.status.get("plan-mode") ?? "", /0\/2/);
+	f.primary.setResponses([reply("[DONE:3]"), reply("[DONE:7]")]);
+	await f.session.prompt("Try the build first");
+	assert.match(f.status.get("plan-mode") ?? "", /1\/2/);
+	await f.session.prompt("Now run tests");
+	assert.equal(f.status.get("plan-mode"), undefined);
 });
 
 await test("provider errors and malformed feedback leave an explicit unreviewed choice", async (t) => {

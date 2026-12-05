@@ -6,7 +6,7 @@
  *
  * Features:
  * - /plan command or Ctrl+Alt+P to toggle
- * - Bash restricted to allowlisted read-only commands
+ * - No built-in shells while planning
  * - Extracts numbered plan steps from "Plan:" sections
  * - [DONE:n] markers to complete steps during execution
  * - Progress tracking widget during execution
@@ -25,28 +25,15 @@ import {
 	type Advice,
 	type DraftInput,
 } from "./advisor.ts";
-import {
-	allStepsComplete,
-	extractTodoItems,
-	isSafeCommand,
-	markCompletedSteps,
-	type TodoItem,
-} from "./utils.ts";
+import { extractPlan, markCompletedSteps, type TodoItem } from "./utils.ts";
 
-// Tools
-const PLAN_MODE_TOOLS = ["read", "bash", "grep", "find", "ls", "questionnaire"];
-const NORMAL_MODE_TOOLS = ["read", "bash", "edit", "write"];
-const PLAN_MODE_DISABLED_TOOLS = new Set<string>(["edit", "write"]);
-const PLAN_MANAGED_TOOLS = new Set<string>([
-	...PLAN_MODE_TOOLS,
-	...NORMAL_MODE_TOOLS,
-]);
+const disabledTools = new Set(["bash", "powershell", "edit", "write"]);
 
 interface PlanModeState {
 	enabled: boolean;
 	todos?: TodoItem[];
 	executing?: boolean;
-	toolsBeforePlanMode?: string[];
+	goal?: string;
 }
 
 // Type guard for assistant messages
@@ -56,7 +43,7 @@ function isAssistantMessage(m: AgentMessage): m is AssistantMessage {
 
 type Candidate = { text: string; steps: TodoItem[]; status: string };
 type Planning = {
-	goal: string;
+	goal?: string;
 	refinement?: string;
 	candidate?: Candidate;
 	revision?: Candidate;
@@ -72,28 +59,18 @@ function visibleText(message: AssistantMessage): string {
 		.trim();
 }
 
-// Preserve the upstream progress tracking behavior during execution only.
-function progressText(message: AssistantMessage): string {
-	return message.content
-		.map((block) => {
-			if (block.type === "text") return block.text;
-			if (block.type === "thinking") return block.thinking;
-			return "";
-		})
-		.join("\n");
-}
-
 export default function planModeExtension(pi: ExtensionAPI): void {
 	let planModeEnabled = false;
 	let executionMode = false;
 	let todoItems: TodoItem[] = [];
-	let toolsBeforePlanMode: string[] | undefined;
 	let planning: Planning | undefined;
+	const pendingUserText = new Set<string>();
 	let recentAdvice:
 		| { key: string; advice: Extract<Advice, { kind: "reviewed" }> }
 		| undefined;
 	function clearPlanning() {
 		planning = undefined;
+		pendingUserText.clear();
 		recentAdvice = undefined;
 	}
 
@@ -136,45 +113,14 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		}
 	}
 
-	function uniqueToolNames(toolNames: string[]): string[] {
-		return [...new Set(toolNames)];
-	}
-
-	function getPlanModeTools(activeToolNames: string[]): string[] {
-		return uniqueToolNames([
-			...activeToolNames.filter((name) => !PLAN_MODE_DISABLED_TOOLS.has(name)),
-			...PLAN_MODE_TOOLS,
-		]);
-	}
-
-	function getNormalModeTools(activeToolNames: string[]): string[] {
-		return uniqueToolNames([
-			...NORMAL_MODE_TOOLS,
-			...activeToolNames.filter((name) => !PLAN_MANAGED_TOOLS.has(name)),
-		]);
-	}
-
-	function enablePlanModeTools(): void {
-		if (toolsBeforePlanMode === undefined) {
-			toolsBeforePlanMode = pi.getActiveTools();
-		}
-		pi.setActiveTools(getPlanModeTools(toolsBeforePlanMode));
-	}
-
-	function restoreNormalModeTools(): void {
-		pi.setActiveTools(
-			toolsBeforePlanMode ?? getNormalModeTools(pi.getActiveTools()),
-		);
-		toolsBeforePlanMode = undefined;
-	}
-
 	function persistState(): void {
-		pi.appendEntry("plan-mode", {
+		const state: PlanModeState = {
 			enabled: planModeEnabled,
-			todos: todoItems,
+			todos: todoItems.map((item) => ({ ...item })),
 			executing: executionMode,
-			toolsBeforePlanMode,
-		});
+			goal: planning?.goal,
+		};
+		pi.appendEntry("plan-mode", state);
 	}
 
 	function togglePlanMode(ctx: ExtensionContext): void {
@@ -183,13 +129,11 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		executionMode = false;
 		todoItems = [];
 
-		if (planModeEnabled) {
-			enablePlanModeTools();
-			ctx.ui.notify("Plan mode enabled. Built-in write tools disabled.");
-		} else {
-			restoreNormalModeTools();
-			ctx.ui.notify("Plan mode disabled. Full access restored.");
-		}
+		ctx.ui.notify(
+			planModeEnabled
+				? "Plan mode enabled. Built-in shells, edit and write are blocked."
+				: "Plan mode disabled. Using your current Pi tool selection.",
+		);
 		updateStatus(ctx);
 		persistState();
 	}
@@ -225,7 +169,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			}
 			const list = todoItems
 				.map(
-					(item, i) => `${i + 1}. ${item.completed ? "✓" : "○"} ${item.text}`,
+					(item) => `${item.step}. ${item.completed ? "✓" : "○"} ${item.text}`,
 				)
 				.join("\n");
 			ctx.ui.notify(`Plan Progress:\n${list}`, "info");
@@ -237,8 +181,25 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		handler: async (ctx) => togglePlanMode(ctx),
 	});
 
-	// Block destructive bash commands in plan mode
-	pi.on("tool_call", async (event) => {
+	// Filter request declarations, never mutate or persist Pi's active tool loadout.
+	pi.on("context_with_system", (event) => {
+		if (!planModeEnabled) return;
+		return {
+			messages: event.messages.map((message) =>
+				message.role === "system" && message.toolsAdded
+					? {
+							...message,
+							toolsAdded: message.toolsAdded.filter(
+								({ name }) => !planning?.revision && !disabledTools.has(name),
+							),
+						}
+					: message,
+			),
+		};
+	});
+
+	// Also reject calls to unadvertised built-in tools and nested calls through Pi.
+	pi.on("tool_call", (event) => {
 		if (!planModeEnabled) return;
 		if (planning?.revision)
 			return {
@@ -247,23 +208,11 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				reason:
 					"Advisor follow-up is for drafting only. Respond with the final Plan: text without calling tools.",
 			};
-		if (
-			PLAN_MODE_DISABLED_TOOLS.has(event.toolName) ||
-			event.toolName === "powershell"
-		)
+		if (disabledTools.has(event.toolName))
 			return {
 				block: true,
-				reason: `Plan mode: ${event.toolName} is unavailable while planning.`,
+				reason: `Plan mode: ${event.toolName} is unavailable while planning. Use an active inspection tool instead.`,
 			};
-		if (event.toolName !== "bash") return;
-
-		const command = event.input.command as string;
-		if (!isSafeCommand(command)) {
-			return {
-				block: true,
-				reason: `Plan mode: command blocked (not allowlisted). Use /plan to disable plan mode first.\nCommand: ${command}`,
-			};
-		}
 	});
 
 	// The critique is displayed in history but directs only the one drafting follow-up.
@@ -280,20 +229,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			messages: event.messages.filter((msg, index) => {
 				const type = customType(msg);
 				if (type === "plan-advisor-feedback") return index === latestFeedback;
-				if (planModeEnabled) return true;
-				if (type === "plan-mode-context") return false;
-				if (msg.role !== "user") return true;
-
-				const content = msg.content;
-				if (typeof content === "string") {
-					return !content.includes("[PLAN MODE ACTIVE]");
-				}
-				if (Array.isArray(content)) {
-					return !content.some(
-						(c) => c.type === "text" && c.text.includes("[PLAN MODE ACTIVE]"),
-					);
-				}
-				return true;
+				return planModeEnabled || type !== "plan-mode-context";
 			}),
 		};
 	});
@@ -312,9 +248,8 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 You are in plan mode - a read-only exploration mode for safe code analysis.
 
 Restrictions:
-- Built-in edit and write tools are disabled
-- Other currently active tools remain available
-- Bash is restricted to an allowlist of read-only commands
+- Built-in shells, edit and write are unavailable.
+- Other currently active tools remain available. Use dedicated inspection tools for exploration.
 
 Ask clarifying questions when important requirements are missing. If available, use the questionnaire tool.
 
@@ -337,19 +272,25 @@ Do NOT attempt to make changes - just describe what you would do.`,
 			return {
 				message: {
 					customType: "plan-execution-context",
-					content: `[EXECUTING PLAN - Full tool access enabled]
+					content: `[EXECUTING PLAN - Normal Pi tool selection]
 
 Remaining steps:
 ${todoList}
 
 Execute each step in order.
-After completing a step, include a [DONE:n] tag in your response.`,
+After completing a step, put its [DONE:n] tag on a separate line.`,
 					display: false,
 				},
 			};
 		}
 	});
 
+	// Pi's input hook runs before skills/templates expand. Only forward human text
+	// that matches the delivered message; uncorrelated/expanded text is omitted.
+	pi.on("input", ({ text, source }) => {
+		if (planModeEnabled && source !== "extension" && text.trim())
+			pendingUserText.add(text.trim());
+	});
 	pi.on("message_start", ({ message }) => {
 		if (!planModeEnabled || message.role !== "user") return;
 		const text = (
@@ -360,16 +301,21 @@ After completing a step, include a [DONE:n] tag in your response.`,
 						.map((block) => block.text)
 						.join("\n")
 		).trim();
-		const goal = planning?.goal || text;
-		planning = { goal, refinement: text && text !== goal ? text : undefined };
+		const captured = pendingUserText.delete(text) ? text : undefined;
+		const goal = planning?.goal ?? captured;
+		planning = { goal, refinement: captured !== goal ? captured : undefined };
 	});
 
 	pi.on("turn_end", async (event, ctx) => {
 		if (!isAssistantMessage(event.message)) return;
 		if (executionMode && todoItems.length > 0) {
-			markCompletedSteps(progressText(event.message), todoItems);
-			updateStatus(ctx);
-			persistState();
+			if (
+				["stop", "toolUse"].includes(event.message.stopReason) &&
+				markCompletedSteps(visibleText(event.message), todoItems)
+			) {
+				updateStatus(ctx);
+				persistState();
+			}
 			return;
 		}
 		const flow = planning;
@@ -385,9 +331,9 @@ After completing a step, include a [DONE:n] tag in your response.`,
 		)
 			return;
 		const text = visibleText(event.message);
-		const steps = extractTodoItems(text);
-		if (steps.length === 0) return;
-		const candidate = { text, steps, status: menuTitle };
+		const plan = extractPlan(text);
+		if (!plan) return;
+		const candidate = { ...plan, status: menuTitle };
 		if (flow.revision) {
 			candidate.status =
 				"Plan mode — revised after advisor feedback (not re-reviewed)";
@@ -444,53 +390,46 @@ After completing a step, include a [DONE:n] tag in your response.`,
 		}
 	});
 
-	// Preserve upstream execution tracking. Planning UI waits for full settlement.
-	pi.on("agent_end", async (event, ctx) => {
-		// Check if execution is complete
-		if (executionMode && todoItems.length > 0) {
-			// Fallback: the model wrapped up without [DONE:n] tags ("All steps complete").
-			const lastAssistant = [...event.messages]
-				.reverse()
-				.find(isAssistantMessage);
-			if (lastAssistant && allStepsComplete(progressText(lastAssistant))) {
-				for (const t of todoItems) t.completed = true;
-			}
-			if (todoItems.every((t) => t.completed)) {
-				const completedList = todoItems.map((t) => `~~${t.text}~~`).join("\n");
-				pi.sendMessage(
-					{
-						customType: "plan-complete",
-						content: `**Plan Complete!** ✓\n\n${completedList}`,
-						display: true,
-					},
-					// nextTurn: delivered with the next user prompt instead of triggering an
-					// extra (expensive, reasoning-max) LLM turn to acknowledge the card.
-					{ deliverAs: "nextTurn" },
-				);
-				executionMode = false;
-				todoItems = [];
-				updateStatus(ctx);
-				persistState(); // Save cleared state so resume doesn't restore old execution mode
-			}
-			return;
+	pi.on("agent_end", (_event, ctx) => {
+		if (
+			executionMode &&
+			todoItems.length > 0 &&
+			todoItems.every((t) => t.completed)
+		) {
+			const completedList = todoItems.map((t) => `~~${t.text}~~`).join("\n");
+			pi.sendMessage(
+				{
+					customType: "plan-complete",
+					content: `**Plan Complete!** ✓\n\n${completedList}`,
+					display: true,
+				},
+				// nextTurn: delivered with the next user prompt instead of triggering an
+				// extra (expensive, reasoning-max) LLM turn to acknowledge the card.
+				{ deliverAs: "nextTurn" },
+			);
+			executionMode = false;
+			todoItems = [];
+			updateStatus(ctx);
+			persistState();
 		}
 	});
 
 	pi.on("agent_settled", async (event, ctx) => {
+		pendingUserText.clear();
 		const flow = planning;
 		const candidate = flow?.candidate ?? flow?.revision;
 		if (flow) {
 			flow.candidate = undefined;
 			flow.revision = undefined;
 		}
-		if (event.aborted || !planModeEnabled || !ctx.hasUI || !candidate) return;
-
-		todoItems = candidate.steps;
+		if (event.aborted || !planModeEnabled || !flow) return;
+		if (candidate) todoItems = candidate.steps;
 		persistState();
+		if (!ctx.hasUI || !candidate) return;
 
 		// Show plan steps and prompt for next action
 		const todoListText = todoItems
-			.map((t, i) => `${i + 1}. ☐ ${t.text}`)
+			.map((t) => `${t.step}. ☐ ${t.text}`)
 			.join("\n");
 		const planTodoListMessage = {
 			customType: "plan-todo-list",
@@ -512,7 +451,6 @@ After completing a step, include a [DONE:n] tag in your response.`,
 			planModeEnabled = false;
 			clearPlanning();
 			executionMode = true;
-			restoreNormalModeTools();
 			updateStatus(ctx);
 			persistState();
 
@@ -528,7 +466,7 @@ Remaining steps:
 ${remainingList}
 
 Start with: ${firstTodoItem.text}
-After completing a step, include a [DONE:n] tag in your response.`;
+After completing a step, put its [DONE:n] tag on a separate line.`;
 			pi.sendMessage(planTodoListMessage, { deliverAs: "followUp" });
 			pi.sendMessage(
 				{
@@ -542,68 +480,45 @@ After completing a step, include a [DONE:n] tag in your response.`;
 			const refinement = await ctx.ui.editor("Refine the plan:", "");
 			if (refinement?.trim() && planning === flow && planModeEnabled) {
 				pi.sendMessage(planTodoListMessage, { deliverAs: "followUp" });
+				pendingUserText.add(refinement.trim()); // the editor is directly operator-controlled
 				pi.sendUserMessage(refinement.trim(), { deliverAs: "followUp" });
 			}
 		}
 	});
 
-	// Restore state on session start/resume
-	pi.on("session_tree", clearPlanning);
-	pi.on("session_shutdown", clearPlanning);
-	pi.on("session_start", async (_event, ctx) => {
+	function restoreState(ctx: ExtensionContext) {
 		clearPlanning();
-		planModeEnabled = pi.getFlag("plan") === true;
-		executionMode = false;
-		todoItems = [];
-		toolsBeforePlanMode = undefined;
-
-		const entries = ctx.sessionManager.getEntries();
-
-		// Restore persisted state
-		const planModeEntry = entries
-			.filter(
-				(e: { type: string; customType?: string }) =>
-					e.type === "custom" && e.customType === "plan-mode",
-			)
-			.pop() as { data?: PlanModeState } | undefined;
-
-		if (planModeEntry?.data) {
-			planModeEnabled = planModeEntry.data.enabled ?? planModeEnabled;
-			todoItems = planModeEntry.data.todos ?? todoItems;
-			executionMode = planModeEntry.data.executing ?? executionMode;
-			toolsBeforePlanMode =
-				planModeEntry.data.toolsBeforePlanMode ?? toolsBeforePlanMode;
-		}
-
-		// On resume: re-scan messages to rebuild completion state
-		// Only scan messages AFTER the last "plan-mode-execute" to avoid picking up [DONE:n] from previous plans
-		const isResume = planModeEntry !== undefined;
-		if (isResume && executionMode && todoItems.length > 0) {
-			// Find the index of the last plan-mode-execute entry (marks when current execution started)
-			let executeIndex = -1;
-			for (let i = entries.length - 1; i >= 0; i--) {
-				const entry = entries[i] as { type: string; customType?: string };
-				if (entry.customType === "plan-mode-execute") {
-					executeIndex = i;
-					break;
-				}
+		const entries = ctx.sessionManager.getBranch();
+		const index = entries.findLastIndex(
+			(entry) => entry.type === "custom" && entry.customType === "plan-mode",
+		);
+		const entry = entries[index];
+		const state =
+			entry?.type === "custom"
+				? (entry.data as PlanModeState | undefined)
+				: undefined;
+		planModeEnabled = state?.enabled ?? pi.getFlag("plan") === true;
+		executionMode = state?.executing ?? false;
+		todoItems = state?.todos?.map((item) => ({ ...item })) ?? [];
+		if (planModeEnabled && state?.goal) planning = { goal: state.goal };
+		if (executionMode) {
+			// A tree target may be an assistant reply just before its progress checkpoint.
+			for (const item of entries.slice(index + 1)) {
+				if (
+					item.type === "message" &&
+					isAssistantMessage(item.message) &&
+					["stop", "toolUse"].includes(item.message.stopReason)
+				)
+					markCompletedSteps(visibleText(item.message), todoItems);
 			}
-
-			// Only scan messages after the execute marker
-			const messages: AssistantMessage[] = [];
-			for (let i = executeIndex + 1; i < entries.length; i++) {
-				const entry = entries[i];
-				if (entry.type === "message" && isAssistantMessage(entry.message)) {
-					messages.push(entry.message);
-				}
+			if (todoItems.every((item) => item.completed)) {
+				executionMode = false;
+				todoItems = [];
 			}
-			const allText = messages.map(progressText).join("\n");
-			markCompletedSteps(allText, todoItems);
-		}
-
-		if (planModeEnabled) {
-			enablePlanModeTools();
 		}
 		updateStatus(ctx);
-	});
+	}
+	pi.on("session_start", (_event, ctx) => restoreState(ctx));
+	pi.on("session_tree", (_event, ctx) => restoreState(ctx));
+	pi.on("session_shutdown", clearPlanning);
 }

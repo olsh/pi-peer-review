@@ -15,7 +15,7 @@ Return only a JSON object with one key: {"concerns":["issue and suggested change
 
 type ModelChoice = { provider: string; model: string };
 type AdvisorSettings = { enabled: boolean; model?: ModelChoice };
-export type DraftInput = { goal: string; refinement?: string; draft: string };
+export type DraftInput = { goal?: string; refinement?: string; draft: string };
 export type Advice =
 	| { kind: "off" | "cancelled" | "failed" | "timeout" }
 	| { kind: "reviewed"; model: ModelChoice; concerns: string[] };
