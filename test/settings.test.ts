@@ -373,7 +373,7 @@ await test("invalid settings need confirmation and are untouched if setup is can
 });
 
 await test(
-	"TUI shows current settings, returns focus to the edited row and fits narrow terminals",
+	"TUI preserves selection after editing and fits resized terminals",
 	{ timeout: 5_000 },
 	async (t) => {
 		const f = await fixture(t, initial);
@@ -383,15 +383,14 @@ await test(
 			new Promise<Component>((resolve) => {
 				showPage = resolve;
 			});
+		const terminal = { rows: 9 };
 		const ui: Pick<ExtensionContext["ui"], "custom" | "select" | "notify"> = {
 			async custom(factory, options) {
 				assert.deepEqual(options?.blocked, { kind: "question", message: page });
 				return new Promise((resolve, reject) => {
 					Promise.resolve(
 						factory(
-							{ terminal: { rows: 24 }, requestRender() {} } as Parameters<
-								typeof factory
-							>[0],
+							{ terminal, requestRender() {} } as Parameters<typeof factory>[0],
 							{ fg: (_color: string, value: string) => value } as Parameters<
 								typeof factory
 							>[1],
@@ -418,10 +417,16 @@ await test(
 			first.render(80).join("\n"),
 			/→ Reviewer model +test-reviewer\/quality/,
 		);
-		assert.match(first.render(80).join("\n"), /Transcript log level +info/);
+		assert.doesNotMatch(first.render(80).join("\n"), /Transcript log level/);
 		first.handleInput?.("\x1b[A");
 		assert.match(first.render(80).join("\n"), /→ Save/);
+		terminal.rows = 24;
+		assert.match(first.render(80).join("\n"), /Transcript log level +info/);
+		assert.match(first.render(80).join("\n"), /→ Save/);
 		first.handleInput?.("\x1b[A");
+		assert.match(first.render(80).join("\n"), /→ Transcript log level +info/);
+		terminal.rows = 9;
+		assert.doesNotMatch(first.render(80).join("\n"), /Reviewer model/);
 		assert.match(first.render(80).join("\n"), /→ Transcript log level +info/);
 		const returning = nextPage();
 		first.handleInput?.("\r");

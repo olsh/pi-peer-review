@@ -41,28 +41,44 @@ async function selectRow(
 		(tui, theme, kb, done) => {
 			const accent = (line: string) => theme.fg("accent", line);
 			const dim = (line: string) => theme.fg("dim", line);
-			const list = new SelectList(
-				rows.map(({ label, value }, index) => ({
-					label,
-					value: String(index),
-					description: value,
-				})),
-				Math.max(1, Math.min(rows.length, tui.terminal.rows - 8)),
-				{
+			const items = rows.map(({ label, value }, index) => ({
+				label,
+				value: String(index),
+				description: value,
+			}));
+			const listHeight = () =>
+				Math.max(1, Math.min(rows.length, tui.terminal.rows - 8));
+			const createList = (height: number, index: number) => {
+				const list = new SelectList(items, height, {
 					selectedPrefix: accent,
 					selectedText: accent,
 					description: dim,
 					scrollInfo: dim,
 					noMatch: dim,
-				},
-			);
-			list.setSelectedIndex(selected);
-			list.onSelect = (item) => done(Number(item.value));
-			list.onCancel = () => done(undefined);
+				});
+				list.setSelectedIndex(index);
+				list.onSelect = (item) => done(Number(item.value));
+				list.onCancel = () => done(undefined);
+				return list;
+			};
+			let height = listHeight();
+			let list = createList(height, selected);
+			const resizedList = () => {
+				const nextHeight = listHeight();
+				if (nextHeight !== height) {
+					list = createList(
+						nextHeight,
+						Number(list.getSelectedItem()?.value ?? selected),
+					);
+					height = nextHeight;
+				}
+				return list;
+			};
 			return {
 				capturesViewportInput: list.capturesViewportInput,
 				invalidate: () => list.invalidate(),
 				render(width: number) {
+					const list = resizedList();
 					const value = list.getSelectedItem()?.description;
 					const wrap = (line: string) =>
 						wrapTextWithAnsi(line, Math.max(1, width));
@@ -79,7 +95,7 @@ async function selectRow(
 					].map((line) => truncateToWidth(line, width, ""));
 				},
 				handleInput(data: string) {
-					list.handleInput(data);
+					resizedList().handleInput(data);
 					tui.requestRender();
 				},
 			};
