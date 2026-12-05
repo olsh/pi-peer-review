@@ -233,6 +233,7 @@ await test("legacy permission caps remain until confirmed; settings no longer pr
 			select: async (title: string, choices: string[]) => {
 				if (title === "Reviewer model" && cancel) return undefined;
 				if (title === "Automatic pre-push review") return "disabled";
+				if (title === "Auto-show live transcript (terminal)") return "enabled";
 				return choices[0];
 			},
 			notify: (message: string) =>
@@ -252,6 +253,7 @@ await test("legacy permission caps remain until confirmed; settings no longer pr
 	assert.equal(current?.version, 2);
 	assert.equal(current?.readOnlyTools, undefined);
 	assert.equal(current?.triggers.beforePush, false);
+	assert.equal(current?.ui?.autoShowTranscript, true);
 	await settings(ctx);
 	assert.equal(confirmations, 2);
 });

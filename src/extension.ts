@@ -21,6 +21,8 @@ import { check } from "./protocol.ts";
 import { result, reviewer, type Resources } from "./reviewer.ts";
 import { Workflow } from "./workflow.ts";
 import { settings } from "./ui.ts";
+import { Transcript } from "./transcript.ts";
+import { transcriptShortcut, transcriptView } from "./transcript-view.ts";
 const error = (e: unknown) =>
 	e instanceof Error ? e.message : "Peer review failed";
 type Run = {
@@ -31,12 +33,17 @@ type Run = {
 	live?: ExtensionToolContext;
 	agent?: ReturnType<typeof reviewer>;
 	reminders: number;
+	transcriptRun: number;
 };
 export default function extension(pi: ExtensionAPI) {
 	let run: Run | undefined,
 		resources: Resources | undefined,
-		latch = "",
-		transcript: string[] = [];
+		latch = "";
+	const transcript = new Transcript();
+	const view = transcriptView(transcript);
+	const record = (r: Run, label: string, text: string) => {
+		if (r.transcriptRun === transcript.runId) transcript.add(label, text);
+	};
 	const status = (ctx: ExtensionContext, w?: Workflow) =>
 		ctx.ui.setStatus(
 			"peer-review",
@@ -49,6 +56,8 @@ export default function extension(pi: ExtensionAPI) {
 		if (reason) {
 			latch = reason;
 			if (r.wf && r.wf.phase !== "failed") r.wf.fail(reason);
+			if (!r.wf)
+				record(r, "Review status", `Failed · ${reason}\nPush: not authorized`);
 		}
 		if (r.wf?.phase === "failed") latch = r.wf.stopReason;
 		r.wf?.dispose();
@@ -79,35 +88,40 @@ export default function extension(pi: ExtensionAPI) {
 			!latch,
 			"Automatic review paused after failure; inspect /peer-review transcript, then use /peer-review retry",
 		);
+		transcript.reset();
 		const r: Run = {
 			controller: new AbortController(),
 			busy: true,
 			reminders: 0,
+			transcriptRun: transcript.runId,
 		};
 		run = r;
-		transcript = [];
+		record(
+			r,
+			"Review status",
+			intent ? "Preparing pre-push review…" : "Preparing manual review…",
+		);
 		const signal = r.controller.signal;
 		try {
 			const cfg = await load(getAgentDir());
 			check(cfg, "Select a reviewer in /peer-review-settings first");
+			signal.throwIfAborted();
+			if (cfg.ui?.autoShowTranscript) view.show(ctx);
 			r.release = await lock(ctx.cwd);
 			const initial = await scope(ctx.cwd, intent, signal, base);
 			if (intent && !intent.upstream && initial.old === initial.tip) {
+				const unchanged =
+					"Destination already at local commit; nothing to review or push";
+				record(r, "Review status", unchanged);
 				await close(ctx, r);
-				return "Destination already at local commit; nothing to review or push";
+				return unchanged;
 			}
 			const model = await modelFor(ctx, cfg);
 			signal.throwIfAborted();
-			const note = (s: string) => {
-				transcript.push(s);
-				if (s.startsWith("Nested tools shared:"))
-					ctx.ui.notify(
-						"Reviewer tool permissions recorded in /peer-review transcript",
-						"info",
-					);
-			};
-			note(
-				`Scope ${initial.root}: ${initial.base}..${initial.tip} ${initial.source} → ${intent ? `${initial.remote}/${initial.dest}` : "manual review only"}`,
+			record(
+				r,
+				"Scope",
+				`${initial.root}\n${initial.base}..${initial.tip}\n${initial.source} → ${intent ? `${initial.remote}/${initial.dest}` : "manual review only"}`,
 			);
 			const snapshot = async (allowFix: boolean) => {
 				const previous = r.wf?.scope ?? initial;
@@ -148,8 +162,18 @@ export default function extension(pi: ExtensionAPI) {
 						cfg,
 						s,
 						signal,
-						note,
+						(text) => {
+							record(r, "Tool permissions", text);
+							ctx.ui.notify(
+								"Reviewer tool permissions recorded in /peer-review transcript",
+								"info",
+							);
+						},
 						() => pi.getAllTools(),
+						(event) => {
+							if (r.transcriptRun === transcript.runId)
+								transcript.activity(event);
+						},
 					);
 					r.agent.bind(r.live);
 					return r.agent;
@@ -159,7 +183,9 @@ export default function extension(pi: ExtensionAPI) {
 					intent
 						? replay(s, intent, signal)
 						: Promise.resolve("manual; no push requested"),
-				note,
+				note: (event) => {
+					if (r.transcriptRun === transcript.runId) transcript.workflow(event);
+				},
 			});
 			status(ctx, r.wf);
 			r.busy = false;
@@ -204,6 +230,8 @@ export default function extension(pi: ExtensionAPI) {
 			await cancel(ctx, "Primary session stopped before review completed");
 	});
 	pi.on("session_shutdown", async (_e, ctx) => {
+		view.close();
+		transcript.reset();
 		await cancel(ctx, "Session ended");
 		resources = undefined;
 	});
@@ -357,17 +385,24 @@ export default function extension(pi: ExtensionAPI) {
 				const name =
 					shell ??
 					(ctx.tools.some((t) => t.name === "bash") ? "bash" : "powershell");
-				const outcome = await ctx.executeTool(
-					name,
-					{ command },
-					{ signal: r.controller.signal },
-				);
-				check(!outcome.isError, "Validation command failed; push is blocked");
-				check(
-					same(before, await w.host.snapshot(true)),
-					"Git state changed during tests",
-				);
+				record(r, "Validation", `Running tests on ${before.tip}…`);
+				try {
+					const outcome = await ctx.executeTool(
+						name,
+						{ command },
+						{ signal: r.controller.signal },
+					);
+					check(!outcome.isError, "Validation command failed; push is blocked");
+					check(
+						same(before, await w.host.snapshot(true)),
+						"Git state changed during tests",
+					);
+				} catch (e) {
+					record(r, "Validation", `Failed · ${error(e)}`);
+					throw e;
+				}
 				w.validated = { tip: before.tip, command };
+				record(r, "Validation", `Tests passed on ${before.tip}.`);
 				return `Validation succeeded on ${before.tip}. Submit FIX_RESULT.`;
 			}),
 	});
@@ -389,16 +424,17 @@ export default function extension(pi: ExtensionAPI) {
 			await cancel(ctx, "Cancelled by operator");
 		},
 	});
+	pi.registerShortcut(transcriptShortcut, {
+		description: "Toggle live peer review transcript",
+		handler: (ctx) => view.toggle(ctx),
+	});
 	pi.registerCommand("peer-review", {
 		description:
 			"Review committed changes [base], inspect transcript, or retry after failure",
 		async handler(args, ctx) {
 			try {
 				if (args.trim() === "transcript") {
-					await ctx.ui.editor(
-						"Peer review transcript (session only)",
-						transcript.join("\n\n") || "No review",
-					);
+					await view.toggle(ctx);
 					return;
 				}
 				if (args.trim() === "retry") {

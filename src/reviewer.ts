@@ -77,6 +77,11 @@ export function inherited(
 		) ?? [];
 	return { tools, excluded, unavailable };
 }
+export type ReviewerActivity =
+	| { type: "reply-start" }
+	| { type: "text"; delta: string }
+	| { type: "tool-start"; name: string }
+	| { type: "tool-end"; name: string; failed: boolean };
 export type Resources = Pick<
 	BuildSystemPromptOptions,
 	"contextFiles" | "skills"
@@ -90,6 +95,7 @@ export function reviewer(
 	signal: AbortSignal,
 	notice: (text: string) => void,
 	catalog: ToolCatalog,
+	activity?: (event: ReviewerActivity) => void,
 ) {
 	let live: ExtensionToolContext | undefined;
 	const { tools, excluded, unavailable } = inherited(
@@ -223,6 +229,26 @@ export function reviewer(
 		},
 		streamFn: (m, c, o) => ctx.modelRegistry.streamSimple(m, c, o),
 	});
+	const unsubscribe =
+		activity &&
+		agent.subscribe((event) => {
+			if (signal.aborted) return;
+			if (event.type === "message_start" && event.message.role === "assistant")
+				activity({ type: "reply-start" });
+			else if (
+				event.type === "message_update" &&
+				event.assistantMessageEvent.type === "text_delta"
+			)
+				activity({ type: "text", delta: event.assistantMessageEvent.delta });
+			else if (event.type === "tool_execution_start")
+				activity({ type: "tool-start", name: event.toolName });
+			else if (event.type === "tool_execution_end")
+				activity({
+					type: "tool-end",
+					name: event.toolName,
+					failed: event.isError,
+				});
+		});
 	return {
 		bind(c: ExtensionToolContext) {
 			live = c;
@@ -259,6 +285,7 @@ export function reviewer(
 		},
 		dispose() {
 			live = undefined;
+			unsubscribe?.();
 			agent.abort();
 		},
 	};

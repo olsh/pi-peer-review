@@ -9,6 +9,7 @@ import {
 	createAgentSession,
 	createMcpExtension,
 	DefaultResourceLoader,
+	type ExtensionUIContext,
 	SettingsManager,
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
@@ -17,6 +18,7 @@ import {
 	fauxAssistantMessage as reply,
 	fauxToolCall as tool,
 } from "@earendil-works/pi-ai/providers/faux";
+import { type Component, getKeybindings } from "@earendil-works/pi-tui";
 import extension from "../src/extension.ts";
 import { git } from "../src/git.ts";
 import { save, defaults } from "../src/config.ts";
@@ -68,12 +70,18 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			provider: "author",
 			models: [{ id: "test" }],
 		}),
-		peer = fauxProvider({ provider: "reviewer", models: [{ id: "test" }] });
+		peer = fauxProvider({
+			provider: "reviewer",
+			models: [{ id: "test" }],
+			tokensPerSecond: 500,
+			tokenSize: { min: 4, max: 4 },
+		});
 	const modelRuntime = await ModelRuntime.create({ refreshOnCreate: false });
 	modelRuntime.registerNativeProvider(primary.provider);
 	modelRuntime.registerNativeProvider(peer.provider);
 	await save(home, {
 		...defaults,
+		ui: { autoShowTranscript: true },
 		reviewer: { provider: "reviewer", model: "test", thinkingLevel: "off" },
 	});
 	const call = (name: string, args: Record<string, unknown>) =>
@@ -196,9 +204,76 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		settingsManager,
 		sessionManager: SessionManager.inMemory(work),
 	});
+	let panel: (Component & { dispose?(): void }) | undefined;
+	const renderPanel = () => panel?.render(85).join("\n") ?? "";
+	let openings = 0;
+	let sawPartial = false;
+	let cancelOnPreview = false;
+	let stopRequest: Promise<unknown> | undefined;
+	const ui: Pick<ExtensionUIContext, "custom" | "notify" | "setStatus"> = {
+		async custom(factory, options) {
+			openings++;
+			assert.equal(options?.overlay, true);
+			return new Promise((resolve, reject) => {
+				void Promise.resolve(
+					factory(
+						{
+							terminal: { rows: 50 },
+							requestRender() {
+								const frame = renderPanel();
+								if (
+									cancelOnPreview &&
+									!stopRequest &&
+									frame.includes("streaming (unvalidated)")
+								)
+									stopRequest = session.prompt("/peer-review-stop");
+								if (
+									!sawPartial &&
+									frame.includes("streaming (unvalidated)") &&
+									frame.includes("{") &&
+									!frame.includes("overall_explanation")
+								) {
+									sawPartial = true;
+									panel?.handleInput?.("\x1b");
+								}
+							},
+						} as Parameters<typeof factory>[0],
+						{ fg: (_color: string, value: string) => value } as Parameters<
+							typeof factory
+						>[1],
+						getKeybindings() as Parameters<typeof factory>[2],
+						(value) => {
+							panel?.dispose?.();
+							panel = undefined;
+							resolve(value);
+						},
+					),
+				)
+					.then((component) => {
+						panel = component;
+					})
+					.catch(reject);
+			});
+		},
+		notify() {},
+		setStatus() {},
+	};
 	try {
-		await session.bindExtensions({});
+		await session.bindExtensions({
+			uiContext: ui as ExtensionUIContext,
+			mode: "tui",
+		});
 		await session.prompt("PRIMARY_ONLY push committed work");
+		assert.equal(sawPartial, true);
+		assert.equal(
+			openings,
+			1,
+			"auto-show does not reopen after dismissal in a later round",
+		);
+		assert.equal(panel, undefined);
+		await session.prompt("/peer-review transcript");
+		assert.equal(openings, 2);
+		assert.match(renderPanel(), /Completed/);
 		assert.deepEqual(
 			checks,
 			["clean", "skill", "mcp", "retained", "fresh", "primary retained"],
@@ -214,6 +289,51 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			await git(remote, ["rev-parse", "refs/heads/reviewed"]),
 			final,
 		);
+
+		await session.prompt("/peer-review transcript");
+		assert.equal(renderPanel(), "");
+		primary.setResponses([
+			call("peer_review", { base: initial }),
+			exchange({}),
+			reply("Stopped."),
+		]);
+		peer.setResponses([verdict(false)]);
+		cancelOnPreview = true;
+		await session.prompt("Start manual review and cancel during streaming");
+		assert.ok(stopRequest);
+		await stopRequest;
+		assert.equal(openings, 3, "manual review also auto-opens");
+		assert.match(renderPanel(), /Failed · Cancelled by operator/);
+		assert.doesNotMatch(
+			renderPanel(),
+			/streaming \(unvalidated\)|Verified the contract/,
+		);
+		assert.equal(
+			await git(remote, ["rev-parse", "refs/heads/reviewed"]),
+			final,
+		);
+
+		await session.prompt("/peer-review transcript");
+		await session.prompt("/peer-review retry");
+		await writeFile(
+			join(home, "peer-review.json"),
+			JSON.stringify({
+				version: defaults.version,
+				reviewer: { provider: "reviewer", model: "test", thinkingLevel: "off" },
+				review: defaults.review,
+				triggers: defaults.triggers,
+			}),
+		);
+		primary.setResponses([
+			call("peer_review", { base: initial }),
+			exchange({}),
+			reply("Finished manual review."),
+		]);
+		peer.setResponses([verdict(false)]);
+		await session.prompt("Review using settings without the new UI option");
+		assert.equal(openings, 3, "existing settings do not auto-open the overlay");
+		await session.prompt("/peer-review transcript");
+		assert.match(renderPanel(), /Completed[\s\S]+manual; no push requested/);
 	} finally {
 		await session.extensionRunner.emit({
 			type: "session_shutdown",
@@ -221,4 +341,5 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		});
 		session.dispose();
 	}
+	assert.equal(renderPanel(), "", "shutdown dismisses the overlay");
 });

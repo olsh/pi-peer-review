@@ -28,15 +28,28 @@ await test("config is atomic and validated; no model or thinking fallback", asyn
 	};
 	const file = join(dir, "peer-review.json");
 	await writeFile(file, JSON.stringify(legacy));
-	assert.deepEqual(await load(dir), { ...legacy, readOnlyTools: [] });
+	assert.deepEqual(await load(dir), {
+		...legacy,
+		ui: defaults.ui,
+		readOnlyTools: [],
+	});
 	await writeFile(
 		file,
 		JSON.stringify({ ...legacy, readOnlyTools: ["old_allowlist_entry"] }),
 	);
 	assert.deepEqual(await load(dir), {
 		...legacy,
+		ui: defaults.ui,
 		readOnlyTools: ["old_allowlist_entry"],
 	});
+	assert.deepEqual(validate({ ...legacy, version: 2 }).ui, defaults.ui);
+	const autoShow = { ...cfg, ui: { autoShowTranscript: true } };
+	await save(dir, autoShow);
+	assert.deepEqual(await load(dir), autoShow);
+	assert.throws(
+		() => validate({ ...cfg, ui: { autoShowTranscript: "yes" } }),
+		/Invalid auto-show/,
+	);
 	assert.throws(() => validate({ ...cfg, readOnlyTools: [] }));
 	await writeFile(join(dir, "peer-review.json"), "null");
 	await assert.rejects(load(dir));

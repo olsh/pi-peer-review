@@ -65,6 +65,12 @@ export async function settings(ctx: ExtensionContext) {
 			["enabled", "disabled"],
 			old?.triggers.beforePush === false ? "disabled" : "enabled",
 		)) === "enabled";
+	const autoShowTranscript =
+		(await pick(
+			"Auto-show live transcript (terminal)",
+			["disabled", "enabled"],
+			old?.ui?.autoShowTranscript ? "enabled" : "disabled",
+		)) === "enabled";
 	if (old && old.version !== defaults.version)
 		check(
 			await ui.confirm(
@@ -78,6 +84,7 @@ export async function settings(ctx: ExtensionContext) {
 		reviewer: { provider, model: id, thinkingLevel },
 		review: { maxRounds, maxDebateTurns, continueThreshold },
 		triggers: { beforePush },
+		ui: { autoShowTranscript },
 	});
 	if (beforePush) await modelFor(ctx, cfg);
 	await save(dir, cfg);

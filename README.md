@@ -18,7 +18,7 @@ Restart Pi or `/reload`. For local development, from the checkout use `npm ci` a
 
 Run **`/peer-review-settings`**. The reviewer picker starts with models from connected providers. Type to filter by provider, model ID, or display name. Press **Tab** to switch between **Connected** and **All** without clearing the search. All labels unavailable models; use `/login` or configure a Pi custom provider to connect. RPC clients get separate scope, search, and model dialogs.
 
-After choosing a model, pick its thinking level, review/debate limits (1–10), continuation threshold, and pre-push toggle. It is valid for both agents to use the same model. There is no fallback to the primary model or another provider. Without configuration, automatic review is **on** and pushes are **blocked**, not passed through.
+After choosing a model, pick its thinking level, review/debate limits (1–10), continuation threshold, pre-push toggle, and **Auto-show live transcript (terminal)**. Auto-show is off by default. When enabled, the overlay opens once at the start of each manual or pre-push review. It is valid for both agents to use the same model. There is no fallback to the primary model or another provider. Without configuration, automatic review is **on** and pushes are **blocked**, not passed through.
 
 The user-level file is `<Pi agent directory>/peer-review.json` (normally `~/.pi/agent/peer-review.json`). Save using the picker; the following is the shape, **not** a model recommendation:
 
@@ -27,7 +27,8 @@ The user-level file is `<Pi agent directory>/peer-review.json` (normally `~/.pi/
   "version": 2,
   "reviewer": { "provider": "openai-codex", "model": "<pick a registered ID>", "thinkingLevel": "high" },
   "review": { "maxRounds": 3, "maxDebateTurns": 3, "continueThreshold": "P1" },
-  "triggers": { "beforePush": true }
+  "triggers": { "beforePush": true },
+  "ui": { "autoShowTranscript": false }
 }
 ```
 
@@ -38,10 +39,12 @@ New settings automatically share callable tools marked read-only by Pi, subject 
 | Command | Action |
 | --- | --- |
 | `/peer-review [base]` | Review clean committed HEAD. Use the merge base with the given ref, otherwise the tracking branch, otherwise the empty tree. Fixes are additive commits. Never pushes. |
-| `/peer-review transcript` | Inspect the most recent run's scope, tool exclusions, findings, evidence, counters, fixes and summary in an editor. Closing it does not change the record. |
+| `/peer-review transcript` or **Alt+R** | Toggle the read-only live transcript, even while review is running. RPC clients can use the slash command for a snapshot in a dialog. |
 | `/peer-review-stop` | Cancel, dispose review state and withhold approval. |
 | `/peer-review retry` | After resolving a failure, clear the session's retry latch. Does **not** approve or execute a push. Retry the original command for a fresh review. |
 | `/peer-review-settings` | Configure the reviewer and policy. |
+
+The overlay follows the latest exchange. Use **↑/↓** or **Page Up/Page Down** to scroll, **End** to resume following, and **Esc** or **Alt+R** to close without cancelling review. Reviewer text is marked unvalidated while streaming and replaced by formatted findings or decisions after validation. The view includes tool activity, not raw tool inputs/results, the input diff, or private reasoning. The most recent run stays available in memory until the next review or session shutdown; very large entries and older history may be clipped.
 
 The primary can call `peer_review` with an optional `base`. `peer_review_exchange` and `peer_review_validate` are model-only workflow tools. Do not call them from another orchestration tool. The status line shows reviewer, round, phase and finding count. The final record includes disposition and fix counts, priority totals, validation evidence, stop reason and push result.
 

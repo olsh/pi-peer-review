@@ -10,6 +10,7 @@ import {
 } from "../src/protocol.ts";
 import type { Scope } from "../src/git.ts";
 import { defaults } from "../src/config.ts";
+import { Transcript } from "../src/transcript.ts";
 export const codex = (p: number) => ({
 	title: `[P${p}] Fix the return value`,
 	body: "A caller receives a wrong value",
@@ -34,6 +35,7 @@ const rows = (ps: number[], key: string, d: string) =>
 	}));
 function rig(responses: unknown[], maxRounds = 3, maxDebateTurns = 2) {
 	const snapshots: string[][] = [];
+	const transcript = new Transcript();
 	let tip = "a",
 		pushes = 0,
 		disposals = 0;
@@ -67,13 +69,14 @@ function rig(responses: unknown[], maxRounds = 3, maxDebateTurns = 2) {
 				pushes++;
 				return "pushed";
 			},
-			note: () => {},
+			note: (event) => transcript.workflow(event),
 		},
 	);
 	return {
 		w,
 		ctl,
 		snapshots,
+		transcript,
 		counts: () => [pushes, disposals],
 		validate() {
 			tip = "b";
@@ -199,6 +202,38 @@ await test("dispute remains visible; still fix undisputed findings and never pus
 	assert.equal(r.w.summary().fixed, 1);
 	assert.equal(r.w.phase, "failed");
 	assert.equal(r.counts()[0], 0);
+	assert.match(
+		r.transcript.snapshot(),
+		/Unresolved disputes: R1F1[\s\S]+Failed · Debate limit[\s\S]+Push: not authorized/,
+	);
+});
+await test("a failed fix stays visible in the transcript", async () => {
+	const r = rig([
+		verdict([1]),
+		message("REVIEWER_RESPONSE", 1, {
+			items: rows([1], "decision", "confirm"),
+		}),
+	]);
+	await r.w.step({});
+	await r.w.step(
+		message("AUTHOR_RESPONSE", 1, { items: rows([1], "decision", "accept") }),
+	);
+	await assert.rejects(
+		r.w.step(
+			message("FIX_RESULT", 1, {
+				passed: false,
+				head: "b",
+				validation: "Contract test still fails",
+				items: rows([1], "status", "failed"),
+			}),
+		),
+		/failed remediation/,
+	);
+	assert.match(
+		r.transcript.snapshot(),
+		/Author · Round 1 fix report\nR1F1 · failed[\s\S]+Validation\nReported failed on b\nContract test still fails/,
+	);
+	assert.equal(r.counts()[0], 0);
 });
 await test("final round still remediates and missing validation blocks completion", async () => {
 	for (const valid of [false, true]) {
@@ -235,9 +270,14 @@ await test("malformed output has one recovery; aborted workflow cannot finish", 
 	const r = rig([{}, {}]);
 	await assert.rejects(r.w.step({}), /correction/);
 	assert.equal(r.snapshots[0].length, 2);
+	assert.equal(
+		r.transcript.snapshot().match(/requesting one correction/g)?.length,
+		1,
+	);
 	const ok = rig([{}, verdict([])]);
 	await ok.w.step({});
 	assert.equal(ok.w.phase, "complete");
+	assert.match(ok.transcript.snapshot(), /No findings[\s\S]+Completed/);
 	const stopped = rig([]);
 	stopped.ctl.abort();
 	await assert.rejects(stopped.w.step({}));

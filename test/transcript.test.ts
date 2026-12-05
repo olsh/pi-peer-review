@@ -1,0 +1,262 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { Agent } from "@earendil-works/pi-agent-core";
+import {
+	fauxAssistantMessage,
+	fauxProvider,
+} from "@earendil-works/pi-ai/providers/faux";
+import {
+	type ExtensionUIContext,
+	ModelRuntime,
+} from "@earendil-works/pi-coding-agent";
+import {
+	getKeybindings,
+	stripTerminalSequences,
+	Text,
+	TuiAltScreen,
+	TuiMainScreen,
+	type Component,
+	type Terminal,
+	visibleWidth,
+} from "@earendil-works/pi-tui";
+import { Transcript } from "../src/transcript.ts";
+import { transcriptView } from "../src/transcript-view.ts";
+
+await test("transcript replaces provisional text with validated evidence, sanitizes, bounds, and resets", () => {
+	const transcript = new Transcript();
+	const stop = transcript.subscribe(() => {
+		throw new Error("display disconnected");
+	});
+	transcript.activity({ type: "text", delta: "{\x1b]52;c;" });
+	transcript.activity({
+		type: "text",
+		delta: "clipboard\x07\u009bformatted\r\npartial",
+	});
+	assert.match(transcript.snapshot(), /unvalidated\)\n\{ formatted\npartial/);
+	assert.doesNotMatch(transcript.snapshot(), /clipboard/);
+	transcript.workflow({ type: "reviewer-retry", round: 1 });
+	assert.match(transcript.snapshot(), /requesting one correction/);
+	assert.doesNotMatch(transcript.snapshot(), /partial/);
+	transcript.activity({ type: "text", delta: "corrected provisional text" });
+	transcript.workflow({
+		type: "findings",
+		round: 1,
+		items: [],
+		explanation: "Verified the patch.",
+	});
+	assert.match(
+		transcript.snapshot(),
+		/Reviewer · Round 1\nNo findings\.\nVerified the patch/,
+	);
+	assert.doesNotMatch(transcript.snapshot(), /provisional/);
+	transcript.activity({ type: "tool-start", name: "files" });
+	transcript.activity({ type: "tool-end", name: "files", failed: true });
+	assert.match(
+		transcript.snapshot(),
+		/Listing committed files[\s\S]+files failed/,
+	);
+	stop();
+	for (let i = 0; i < 250; i++) transcript.add("Review status", `Entry ${i}`);
+	transcript.activity({ type: "text", delta: "a".repeat(10_000) });
+	assert.equal(transcript.history.length, 200);
+	assert.ok(transcript.dropped > 0);
+	assert.match(transcript.preview?.text ?? "", /Text truncated/);
+	transcript.reset();
+	assert.equal(transcript.snapshot(), "No review");
+});
+
+for (const Tui of [TuiMainScreen, TuiAltScreen]) {
+	await test(`${Tui.name}: scripted live overlay redraws, pauses, follows, and restores focus`, async () => {
+		const transcript = new Transcript();
+		const view = transcriptView(transcript);
+		const peer = fauxProvider({
+			tokensPerSecond: 200,
+			tokenSize: { min: 2, max: 2 },
+		});
+		peer.setResponses([
+			fauxAssistantMessage(`new live reply${"!".repeat(40)}`),
+		]);
+		const runtime = await ModelRuntime.create({ refreshOnCreate: false });
+		runtime.registerNativeProvider(peer.provider);
+		const agent = new Agent({
+			initialState: { model: peer.getModel() },
+			streamFn: (m, c, o) => runtime.streamSimple(m, c, o),
+		});
+		let previewReady: (() => void) | undefined;
+		const preview = new Promise<void>((resolve) => {
+			previewReady = resolve;
+		});
+		const unsubscribe = agent.subscribe((event) => {
+			if (
+				event.type === "message_update" &&
+				event.assistantMessageEvent.type === "text_delta"
+			) {
+				transcript.activity({
+					type: "text",
+					delta: event.assistantMessageEvent.delta,
+				});
+				if (transcript.preview?.text.includes("new live reply"))
+					previewReady?.();
+			}
+		});
+		let output = "";
+		let input: ((data: string) => void) | undefined;
+		let underlyingInput: string | undefined;
+		const terminal: Terminal = {
+			rows: 22,
+			columns: 66,
+			kittyProtocolActive: false,
+			start(onInput) {
+				input = onInput;
+			},
+			stop() {},
+			async drainInput() {},
+			write(data) {
+				output += data;
+			},
+			moveBy() {},
+			hideCursor() {},
+			showCursor() {},
+			clearLine() {},
+			clearFromCursor() {},
+			clearScreen() {},
+			setTitle() {},
+			setProgress() {},
+			setProgramStatus() {},
+		};
+		const tui = new Tui(terminal);
+		const primary = new Text("primary Pi conversation");
+		const editor = {
+			render: () => ["editor"],
+			invalidate() {},
+			handleInput(data: string) {
+				underlyingInput = data;
+			},
+		};
+		tui.addChild(primary);
+		tui.addChild(editor);
+		tui.setFocus(editor);
+		tui.start();
+		let component: Component | undefined;
+		const ui: Pick<ExtensionUIContext, "custom" | "editor" | "notify"> = {
+			async custom(factory, options) {
+				return new Promise((resolve, reject) => {
+					let dismiss = () => {};
+					void Promise.resolve(
+						factory(
+							tui,
+							{ fg: (_color: string, text: string) => text } as Parameters<
+								typeof factory
+							>[1],
+							getKeybindings() as Parameters<typeof factory>[2],
+							(value) => {
+								dismiss();
+								resolve(value);
+							},
+						),
+					)
+						.then((c) => {
+							assert.equal(options?.overlay, true);
+							component = c;
+							const handle = tui.showOverlay(
+								c,
+								typeof options.overlayOptions === "function"
+									? options.overlayOptions()
+									: options.overlayOptions,
+							);
+							dismiss = () => {
+								handle.hide();
+								c.dispose?.();
+							};
+						})
+						.catch(reject);
+				});
+			},
+			async editor() {
+				assert.fail("Unexpected snapshot dialog");
+			},
+			notify(message) {
+				assert.fail(message);
+			},
+		};
+		const ctx = { mode: "tui" as const, ui };
+		const screen = () => {
+			output = "";
+			tui.renderNow(true);
+			return stripTerminalSequences(output);
+		};
+		const key = (data: string) => {
+			assert.ok(input);
+			input(data);
+		};
+		try {
+			for (let i = 0; i < 10; i++) transcript.add("Author", `Word ${i} 界😀`);
+			await view.toggle(ctx);
+			assert.match(screen(), /Word 9/);
+			assert.doesNotMatch(output, /Word 0/);
+			key("\x1b[H");
+			assert.match(screen(), /Paused[\s\S]+Word 0/);
+			let ended = false;
+			const finished = agent.prompt("Review").then(() => {
+				ended = true;
+			});
+			await Promise.race([preview, finished]);
+			assert.equal(
+				ended,
+				false,
+				"the renderer can show reply text before completion",
+			);
+			assert.doesNotMatch(screen(), /new live reply/);
+			key("\x1b[F");
+			assert.match(screen(), /Following[\s\S]+new live reply/);
+			await finished;
+			assert.ok(component?.render(8).every((line) => visibleWidth(line) <= 8));
+			key("\x1br");
+			assert.doesNotMatch(screen(), /Peer review transcript/);
+			key("x");
+			assert.equal(underlyingInput, "x");
+			view.show(ctx);
+			await Promise.resolve();
+			assert.match(screen(), /new live reply/);
+			key("\x1b");
+			assert.doesNotMatch(screen(), /Peer review transcript/);
+			assert.equal(underlyingInput, "x");
+		} finally {
+			unsubscribe();
+			agent.abort();
+			view.close();
+			tui.stop();
+		}
+	});
+}
+
+await test("RPC uses only a snapshot and a failed TUI overlay is recoverable", async () => {
+	const transcript = new Transcript();
+	transcript.add("Validation", "Tests passed.");
+	let snapshot = "",
+		attempts = 0,
+		failures = 0;
+	const view = transcriptView(transcript);
+	const ui: Pick<ExtensionUIContext, "custom" | "editor" | "notify"> = {
+		async editor(_title, prefill) {
+			snapshot = prefill ?? "";
+			return "edited";
+		},
+		async custom() {
+			attempts++;
+			throw new Error("cannot show");
+		},
+		notify() {
+			failures++;
+		},
+	};
+	view.show({ mode: "rpc", ui });
+	await view.toggle({ mode: "rpc", ui });
+	assert.equal(snapshot, "Validation\nTests passed.");
+	assert.equal(transcript.snapshot(), snapshot);
+	assert.equal(attempts, 0);
+	await view.toggle({ mode: "tui", ui });
+	await view.toggle({ mode: "tui", ui });
+	assert.equal(attempts, 2);
+	assert.equal(failures, 2);
+});

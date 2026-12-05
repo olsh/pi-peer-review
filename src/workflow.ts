@@ -6,7 +6,9 @@ import {
 	findings,
 	fixes,
 	message,
+	obj,
 	replies,
+	string,
 	repeat,
 	resolve,
 	type Finding,
@@ -15,12 +17,24 @@ export interface Reviewer {
 	ask(text: string): Promise<string>;
 	dispose(): void;
 }
+export type WorkflowEvent =
+	| { type: "status"; text: string }
+	| { type: "reviewer-retry"; round: number }
+	| { type: "findings"; round: number; items: Finding[]; explanation: string }
+	| { type: "author"; round: number; items: ReturnType<typeof author> }
+	| { type: "reviewer"; round: number; items: ReturnType<typeof replies> }
+	| { type: "fixes"; round: number; report: ReturnType<typeof fixes> }
+	| {
+			type: "outcome";
+			phase: "complete" | "failed";
+			summary: ReturnType<Workflow["summary"]>;
+	  };
 export interface Host {
 	snapshot(allowFix: boolean): Promise<Scope>;
 	create(scope: Scope): Reviewer;
 	patch(scope: Scope): Promise<string>;
 	finish(scope: Scope): Promise<string>;
-	note(text: string): void;
+	note(event: WorkflowEvent): void;
 	signal: AbortSignal;
 }
 export type Phase =
@@ -33,6 +47,7 @@ async function structured<T>(
 	agent: Reviewer,
 	prompt: string,
 	parse: (v: unknown) => T,
+	onRetry: () => void,
 ) {
 	for (let attempt = 0; ; attempt++) {
 		const raw = await agent.ask(prompt);
@@ -43,6 +58,7 @@ async function structured<T>(
 				throw new Error(
 					"Invalid structured reviewer response after correction",
 				);
+			onRetry();
 			prompt = `Repair the previous JSON, without markdown or additional commentary. ${e instanceof Error ? e.message : "Invalid schema"}`;
 		}
 	}
@@ -77,6 +93,11 @@ export class Workflow {
 		this.dispose();
 		this.phase = "failed";
 		this.stopReason = reason;
+		this.host.note({
+			type: "outcome",
+			phase: "failed",
+			summary: this.summary(),
+		});
 		return this.output(
 			JSON.stringify(
 				message("REVIEW_FAILED", this.round, {
@@ -110,9 +131,10 @@ export class Workflow {
 	}
 	private output(text: string) {
 		this.last = text;
-		this.host.note(text);
 		return text;
 	}
+	private reviewerRetry = () =>
+		this.host.note({ type: "reviewer-retry", round: this.round });
 	private async done() {
 		this.dispose();
 		this.completed++;
@@ -126,6 +148,10 @@ export class Workflow {
 			this.turn = 0;
 			this.phase = "investigate";
 			this.validated = undefined;
+			this.host.note({
+				type: "status",
+				text: `Confirmed severity requires a fresh review in round ${this.round}.`,
+			});
 			return this.output(
 				`Confirmed severity requires a fresh round ${this.round}. Call peer_review_exchange with reply={}.`,
 			);
@@ -139,6 +165,11 @@ export class Workflow {
 			(this.current.some((f) => f.fix === "fixed")
 				? "; final fixes have not had another independent full review"
 				: "");
+		this.host.note({
+			type: "outcome",
+			phase: "complete",
+			summary: this.summary(),
+		});
 		return this.output(
 			JSON.stringify(message("REVIEW_COMPLETED", this.round, this.summary())),
 		);
@@ -150,6 +181,10 @@ export class Workflow {
 		);
 		this.host.signal.throwIfAborted();
 		if (this.phase === "investigate") {
+			this.host.note({
+				type: "status",
+				text: `Round ${this.round} · Independent investigation`,
+			});
 			this.scope = await this.host.snapshot(false);
 			this.agent = this.host.create(this.scope);
 			const patch = await this.host.patch(this.scope);
@@ -157,7 +192,7 @@ export class Workflow {
 				patch.length <= 240000,
 				"Patch exceeds single-review input limit (240000 characters)",
 			);
-			this.current = await structured(
+			const verdict = await structured(
 				this.agent,
 				JSON.stringify(
 					message("REVIEW_REQUEST", this.round, {
@@ -167,8 +202,14 @@ export class Workflow {
 						task: "Investigate the complete committed diff and return only the Codex verdict JSON.",
 					}),
 				),
-				(v) => findings(v, this.round),
+				(v) => ({
+					items: findings(v, this.round),
+					explanation: string(obj(v).overall_explanation),
+				}),
+				this.reviewerRetry,
 			);
+			this.current = verdict.items;
+			this.host.note({ type: "findings", round: this.round, ...verdict });
 			this.history.push(...this.current);
 			if (!this.current.length) return this.done();
 			this.phase = "debate";
@@ -184,6 +225,7 @@ export class Workflow {
 				return this.repair(e);
 			}
 			this.invalid = 0;
+			this.host.note({ type: "fixes", round: this.round, report });
 			const scope = await this.host.snapshot(true);
 			for (const row of report.items) {
 				const f = confirmed.find((f) => f.id === row.id);
@@ -199,7 +241,6 @@ export class Workflow {
 			);
 			for (const f of confirmed) f.fix = "fixed";
 			this.validations.push(`${this.validated.command}: ${report.validation}`);
-			this.host.note(JSON.stringify(report));
 			this.scope = scope;
 			return this.done();
 		}
@@ -212,7 +253,7 @@ export class Workflow {
 		this.invalid = 0;
 		await this.host.snapshot(false);
 		check(this.agent, "Lost reviewer context");
-		this.host.note(JSON.stringify(args));
+		this.host.note({ type: "author", round: this.round, items: args });
 		this.turn++;
 		const answer = await structured(
 			this.agent,
@@ -223,15 +264,26 @@ export class Workflow {
 				}),
 			),
 			(v) => replies(v, this.round, open),
+			this.reviewerRetry,
 		);
-		this.host.note(JSON.stringify(answer));
+		this.host.note({ type: "reviewer", round: this.round, items: answer });
 		resolve(open, args, answer, this.turn >= this.cfg.review.maxDebateTurns);
+		const disputed = open.filter((f) => f.state === "disputed");
+		if (disputed.length)
+			this.host.note({
+				type: "status",
+				text: `Unresolved disputes: ${disputed.map((f) => f.id).join(", ")}. Push is blocked.`,
+			});
 		if (this.current.some((f) => f.state === "open"))
 			return this.authorRequest(answer);
 		this.dispose();
 		const todo = this.current.filter((f) => f.state === "confirmed");
 		if (!todo.length) return this.done();
 		this.phase = "remediate";
+		this.host.note({
+			type: "status",
+			text: `Waiting for the author to fix and test ${todo.length} confirmed finding(s).`,
+		});
 		return this.output(
 			JSON.stringify(
 				message("FIX_REQUEST", this.round, {
@@ -245,9 +297,17 @@ export class Workflow {
 	private repair(e: unknown) {
 		if (++this.invalid > 1)
 			throw new Error("Invalid author response after correction");
+		this.host.note({
+			type: "status",
+			text: "The author’s response did not match the protocol; requesting one correction.",
+		});
 		return `Invalid reply: ${e instanceof Error ? e.message : "schema error"}. Retry once. ${this.last}`;
 	}
 	private authorRequest(counterarguments?: unknown) {
+		this.host.note({
+			type: "status",
+			text: "Waiting for the author to assess the open findings.",
+		});
 		return this.output(
 			JSON.stringify(
 				message("REVIEW_FINDINGS", this.round, {

@@ -26,6 +26,7 @@ export type Config = {
 		continueThreshold: Priority;
 	};
 	triggers: { beforePush: boolean };
+	ui?: { autoShowTranscript: boolean };
 } & (
 	| { version: 2; readOnlyTools?: never }
 	| { version?: never; readOnlyTools: string[] }
@@ -34,6 +35,7 @@ export const defaults = {
 	version: 2 as const,
 	review: { maxRounds: 3, maxDebateTurns: 3, continueThreshold: "P1" as const },
 	triggers: { beforePush: true },
+	ui: { autoShowTranscript: false },
 };
 export function validate(value: unknown): Config {
 	const v = obj(value),
@@ -46,6 +48,14 @@ export function validate(value: unknown): Config {
 		"Invalid thinking level",
 	);
 	check(typeof t.beforePush === "boolean", "Invalid trigger");
+	const autoShowTranscript =
+		v.ui === undefined
+			? defaults.ui.autoShowTranscript
+			: obj(v.ui).autoShowTranscript;
+	check(
+		typeof autoShowTranscript === "boolean",
+		"Invalid auto-show transcript setting",
+	);
 	check(v.version === undefined || v.version === 2, "Unknown settings version");
 	const toolPolicy = (() => {
 		if (v.version === 2) {
@@ -76,6 +86,7 @@ export function validate(value: unknown): Config {
 			continueThreshold: priority(r.continueThreshold),
 		},
 		triggers: { beforePush: t.beforePush },
+		ui: { autoShowTranscript },
 	};
 }
 export async function load(dir: string) {
