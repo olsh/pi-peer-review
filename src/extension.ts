@@ -141,7 +141,7 @@ export default function extension(pi: ExtensionAPI) {
 			const initial = await scope(ctx.cwd, intent, signal, base);
 			if (intent && !intent.upstream && initial.old === initial.tip) {
 				const unchanged =
-					"Destination already at local commit; nothing to review or push";
+					"Local remote-tracking ref already matches HEAD; nothing outgoing. Fetch if the ref is stale.";
 				record(r, "Result", unchanged);
 				await close(ctx, r);
 				return unchanged;

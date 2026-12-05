@@ -470,6 +470,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		await writeFile(join(work, "value"), "WORKTREE_ONLY\n");
 		await writeFile(join(work, "scratch"), "UNTRACKED_ONLY\n");
 		await writeFile(join(work, ".gitattributes"), "value -diff\n");
+		await g("add", ".gitattributes");
 		const outgoing = await g("rev-parse", "HEAD");
 		assert.match(
 			await g("diff", final, outgoing, "--", "value"),

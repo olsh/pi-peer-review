@@ -2,7 +2,8 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdir, rmdir, realpath } from "node:fs/promises";
 import { resolve } from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
 import { check } from "./protocol.ts";
 const exec = promisify(execFile);
 export async function git(
@@ -10,6 +11,7 @@ export async function git(
 	args: string[],
 	signal?: AbortSignal,
 	absent = false,
+	env?: NodeJS.ProcessEnv,
 ) {
 	try {
 		return (
@@ -23,13 +25,14 @@ export async function git(
 					...process.env,
 					GIT_TERMINAL_PROMPT: "0",
 					GIT_NO_LAZY_FETCH: "1",
+					...env,
 				},
 			})
 		).stdout.replace(/\r?\n$/, "");
 	} catch (e) {
 		if (absent && (e as { code: unknown }).code === 1) return "";
 		throw new Error(
-			`Git ${args[0]} failed (cancelled, missing object, permissions, size limit, or changed refs); inspect repository privately`,
+			`Git ${args[0] === "--bare" ? args[1] : args[0]} failed (cancelled, missing object, permissions, size limit, or changed refs); inspect repository privately`,
 		);
 	}
 }
@@ -89,6 +92,21 @@ export interface Scope {
 const config = (root: string, key: string, s?: AbortSignal) =>
 	git(root, ["config", "--get-all", key], s, true);
 const branch = (v: string) => v.replace(/^refs\/heads\//, "");
+const fingerprint = (endpoint: string) =>
+	createHash("sha256").update(endpoint).digest("hex");
+async function pushEndpoint(
+	root: string,
+	remote: string,
+	signal?: AbortSignal,
+) {
+	const endpoint = await git(
+		root,
+		["remote", "get-url", "--push", "--all", remote],
+		signal,
+	);
+	check(endpoint && !/[\r\n]/.test(endpoint), "Multiple push URLs unsupported");
+	return endpoint;
+}
 async function emptyTree(cwd: string, signal?: AbortSignal) {
 	return (await git(cwd, ["rev-parse", "--show-object-format"], signal)) ===
 		"sha256"
@@ -157,8 +175,7 @@ export async function scope(
 			(await g(["remote"])).split(/\r?\n/).includes(remote),
 		"Unknown or ambiguous named remote",
 	);
-	const endpoint = await g(["remote", "get-url", "--push", "--all", remote]);
-	check(endpoint && !/[\r\n]/.test(endpoint), "Multiple push URLs unsupported");
+	const endpoint = await pushEndpoint(root, remote, signal);
 	check(
 		!(await conf(`remote.${remote}.push`)) &&
 			!(await conf("push.pushOption")) &&
@@ -201,29 +218,27 @@ export async function scope(
 		}
 	}
 	await g(["check-ref-format", dest]);
-	const shortDest = i.dst && !i.dst.startsWith("refs/") ? i.dst : undefined;
-	const query = await g([
-		"ls-remote",
-		"--refs",
-		"--",
-		endpoint,
-		dest,
-		...(shortDest ? [`refs/tags/${shortDest}`] : []),
-	]);
-	check(
-		!shortDest || !query.includes(`\trefs/tags/${shortDest}`),
-		"Ambiguous short destination; specify refs/heads/... explicitly",
+	// Use local tracking data for the review. The destination is verified only
+	// after review; stale cache entries cannot authorize transmission.
+	const tracking = `refs/remotes/${remote}/${branch(dest)}`;
+	const old = await git(
+		root,
+		["rev-parse", "--verify", "--quiet", tracking],
+		signal,
+		true,
 	);
-	const old = query.split(/\s/)[0];
-	check(!query || query.split("\t")[1] === dest, "Ambiguous remote result");
-	if (old) await g(["merge-base", "--is-ancestor", old, tip]);
+	if (old)
+		check(
+			(await g(["merge-base", old, tip])) === old,
+			"Local destination tracking ref is not an ancestor of HEAD; reconcile it first",
+		);
 	return {
 		...common,
 		remote,
 		dest,
 		old,
 		base: old || (await emptyTree(root, signal)),
-		endpoint: createHash("sha256").update(endpoint).digest("hex"),
+		endpoint: fingerprint(endpoint),
 		upstream: i.upstream,
 	};
 }
@@ -247,11 +262,27 @@ export async function changesets(
 		signal,
 	);
 }
+export async function committedGit(
+	root: string,
+	tree: string,
+	args: string[],
+	signal?: AbortSignal,
+) {
+	const dir = await git(root, ["rev-parse", "--absolute-git-dir"], signal);
+	// Run without a checkout or index. Newer Git reads committed attributes via
+	// the environment; older Git ignores it and uses normal binary detection.
+	return git(dir, ["--bare", ...args], signal, false, {
+		GIT_DIR: dir,
+		GIT_WORK_TREE: undefined,
+		GIT_INDEX_FILE: resolve(tmpdir(), `pi-peer-review-${randomUUID()}.index`),
+		GIT_ATTR_SOURCE: tree,
+	});
+}
 const committedDiff = (s: Scope, options: string[], signal?: AbortSignal) =>
-	git(
+	committedGit(
 		s.root,
+		s.tip,
 		[
-			`--attr-source=${s.tip}`,
 			"diff",
 			"--no-ext-diff",
 			"--no-textconv",
@@ -290,6 +321,29 @@ export async function replay(s: Scope, i: Intent, signal: AbortSignal) {
 	check(
 		same(s, await scope(s.root, i, signal)),
 		"Outgoing state changed before push",
+	);
+	const endpoint = await pushEndpoint(s.root, s.remote, signal);
+	check(fingerprint(endpoint) === s.endpoint, "Push endpoint changed");
+	const shortDest = i.dst && !i.dst.startsWith("refs/") ? i.dst : undefined;
+	const refs = await git(
+		s.root,
+		[
+			"ls-remote",
+			"--refs",
+			"--",
+			endpoint,
+			s.dest,
+			...(shortDest ? [`refs/tags/${shortDest}`] : []),
+		],
+		signal,
+	);
+	check(
+		!shortDest || !refs.includes(`\trefs/tags/${shortDest}`),
+		"Ambiguous short destination; specify refs/heads/... explicitly",
+	);
+	check(
+		refs === (s.old ? `${s.old}\t${s.dest}` : ""),
+		"Remote branch differs from the local tracking ref; fetch and retry the review",
 	);
 	signal.throwIfAborted();
 	// The explicit lease is a compare-and-swap, NOT permission to overwrite history: scope() proved old <= tip.

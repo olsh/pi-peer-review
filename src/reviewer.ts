@@ -18,7 +18,7 @@ import {
 } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { Config } from "./config.ts";
-import { changesets, git, type Scope } from "./git.ts";
+import { changesets, committedGit, git, type Scope } from "./git.ts";
 import { check, integer, string } from "./protocol.ts";
 const rubric = readFileSync(
 	new URL("../docs/vendor/rubric.md", import.meta.url),
@@ -257,10 +257,10 @@ export function reviewer(
 				"Commit not on this outgoing page",
 			);
 			return result(
-				await git(
+				await committedGit(
 					scope.root,
+					commit,
 					[
-						`--attr-source=${commit}`,
 						"show",
 						"--no-ext-diff",
 						"--no-textconv",

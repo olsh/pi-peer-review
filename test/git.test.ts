@@ -76,9 +76,23 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	const c = await scope(work, { upstream: false });
 	assert.equal(c.base, b.tip);
 	assert.equal(c.dest, "refs/heads/reviewed");
+	const offline = join(dir, "offline");
+	await rename(remote, offline);
+	try {
+		assert.deepEqual(await scope(work, { upstream: false }), c);
+		assert.match(await diff(c), /\+third/);
+		await assert.rejects(replay(c, { upstream: false }, s), /ls-remote/);
+	} finally {
+		await rename(offline, remote);
+	}
 	await git(remote, ["update-ref", c.dest, a.tip, b.tip]);
-	await assert.rejects(replay(c, { upstream: false }, s));
+	assert.deepEqual(await scope(work, { upstream: false }), c);
+	await assert.rejects(
+		replay(c, { upstream: false }, s),
+		/differs from the local tracking ref/,
+	);
 	assert.equal(await git(remote, ["rev-parse", c.dest]), a.tip);
+	await g("fetch", "origin");
 	await writeFile(join(work, "dirty"), "untracked-only\n");
 	await writeFile(join(work, "original"), "staged-only\n");
 	await g("add", "original");
