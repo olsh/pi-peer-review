@@ -163,7 +163,7 @@ await test("RPC uses standard dialogs and returns the exact selected model", asy
 	);
 });
 
-await test("cancelling model selection leaves the saved settings untouched", async (t) => {
+await test("cancelling preserves settings, and saving no longer prompts for tool names", async (t) => {
 	const home = await mkdtemp(join(tmpdir(), "model-picker-"));
 	t.after(() => rm(home, { recursive: true, force: true }));
 	const oldHome = process.env.PI_CODING_AGENT_DIR;
@@ -178,19 +178,28 @@ await test("cancelling model selection leaves the saved settings untouched", asy
 	});
 	const file = join(home, "peer-review.json");
 	const original = await readFile(file, "utf8");
+	let cancel = true;
 	const ctx = {
 		hasUI: true,
 		mode: "rpc",
 		modelRegistry: registry,
 		ui: {
-			input: async () => "",
-			select: async (title: string) => {
-				if (title === "Reviewer model scope") return "Connected";
-				assert.equal(title, "Reviewer model");
-				return undefined;
+			input: async (title: string) => {
+				assert.match(title, /Filter by provider/);
+				return "";
 			},
+			select: async (title: string, choices: string[]) => {
+				if (title === "Reviewer model" && cancel) return undefined;
+				if (title === "Automatic pre-push review") return "disabled";
+				return choices[0];
+			},
+			notify: (message: string) =>
+				assert.equal(message, "Peer review settings saved"),
 		},
 	} as unknown as ExtensionContext;
-	await assert.rejects(settings(ctx, []), /Settings unchanged/);
+	await assert.rejects(settings(ctx), /Settings unchanged/);
 	assert.equal(await readFile(file, "utf8"), original);
+	cancel = false;
+	await settings(ctx);
+	assert.match(await readFile(file, "utf8"), /"beforePush": false/);
 });

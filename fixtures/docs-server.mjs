@@ -19,6 +19,12 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 								inputSchema: { type: "object", properties: {} },
 								annotations: { readOnlyHint: true },
 							},
+							{
+								name: "update",
+								description:
+									"Unannotated fixture tool that should not be shared",
+								inputSchema: { type: "object", properties: {} },
+							},
 						],
 					}
 				: method === "tools/call" && params.name === "lookup"

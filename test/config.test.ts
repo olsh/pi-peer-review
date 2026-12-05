@@ -7,6 +7,7 @@ import { defaults, load, modelFor, save, validate } from "../src/config.ts";
 import type {
 	ExtensionContext,
 	ExtensionToolContext,
+	ToolInfo,
 } from "@earendil-works/pi-coding-agent";
 import { inherited } from "../src/reviewer.ts";
 const cfg = validate({
@@ -18,6 +19,11 @@ await test("config is atomic and validated; no model or thinking fallback", asyn
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	assert.equal(await load(dir), undefined);
 	await save(dir, cfg);
+	assert.deepEqual(await load(dir), cfg);
+	await writeFile(
+		join(dir, "peer-review.json"),
+		JSON.stringify({ ...cfg, readOnlyTools: ["old_allowlist_entry"] }),
+	);
 	assert.deepEqual(await load(dir), cfg);
 	await writeFile(join(dir, "peer-review.json"), "null");
 	await assert.rejects(load(dir));
@@ -46,17 +52,54 @@ await test("config is atomic and validated; no model or thinking fallback", asyn
 		validate({ ...cfg, review: { ...cfg.review, maxRounds: 0 } }),
 	);
 });
-await test("delegates allowlisted nested tools only; shell and recursive workflows always excluded", async () => {
-	const names = [
+await test("inherits only callable read-only tools and rechecks permissions at execution", async () => {
+	const annotated = [
 		"mcp__docs__search",
 		"schema_lookup",
 		"powershell",
 		"bash",
 		"edit",
 		"write",
+		"read",
 		"codemode",
 		"peer_review_exchange",
-		"untrusted",
+	];
+	const readOnly = { readOnlyHint: true };
+	const catalog: Pick<
+		ToolInfo,
+		"name" | "annotations" | "exposure" | "reachesTools"
+	>[] = [
+		...annotated.map((name) => ({
+			name,
+			exposure: "direct" as const,
+			annotations: readOnly,
+		})),
+		{
+			name: "orchestrator",
+			exposure: "direct",
+			annotations: readOnly,
+			reachesTools: () => "all",
+		},
+		{
+			name: "contradictory",
+			exposure: "direct",
+			annotations: { ...readOnly, destructiveHint: true },
+		},
+		{ name: "unannotated", exposure: "direct" },
+		{
+			name: "mutating",
+			exposure: "direct",
+			annotations: { readOnlyHint: false },
+		},
+		{ name: "not_callable", exposure: "model-only", annotations: readOnly },
+	];
+	const names = [
+		...annotated,
+		"orchestrator",
+		"contradictory",
+		"unannotated",
+		"mutating",
+		"unknown",
 	];
 	const calls: string[] = [];
 	const ctx = {
@@ -70,12 +113,18 @@ await test("delegates allowlisted nested tools only; shell and recursive workflo
 			return { result: { content: [] }, isError: false };
 		},
 	} as unknown as ExtensionToolContext;
-	const { tools, excluded } = inherited(ctx, names.slice(0, -1), () => ctx);
+	const { tools, excluded } = inherited(
+		ctx,
+		() => catalog,
+		() => ctx,
+	);
 	assert.deepEqual(
 		tools.map((t) => t.name),
-		names.slice(0, 2),
+		annotated.slice(0, 2),
 	);
 	assert.deepEqual(excluded, names.slice(2));
 	await tools[0].execute("id", {});
-	assert.deepEqual(calls, names.slice(0, 1));
+	catalog[0].annotations = { readOnlyHint: false };
+	await assert.rejects(tools[0].execute("id", {}), /no longer eligible/);
+	assert.deepEqual(calls, [annotated[0]]);
 });

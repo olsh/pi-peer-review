@@ -75,7 +75,6 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 	await save(home, {
 		...defaults,
 		reviewer: { provider: "reviewer", model: "test", thinkingLevel: "off" },
-		readOnlyTools: ["mcp__docs__lookup"],
 	});
 	const call = (name: string, args: Record<string, unknown>) =>
 		reply(tool(name, JSON.parse(JSON.stringify(args))), {
@@ -109,6 +108,8 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			const text = JSON.stringify(ctx);
 			assert.ok(!text.includes("PRIMARY_ONLY"));
 			assert.ok(text.includes("Inspect the test contract"));
+			assert.ok(text.includes('"name":"mcp__docs__lookup"'));
+			assert.ok(!text.includes('"name":"mcp__docs__update"'));
 			checks.push("clean");
 			return call("inspect", { path: skill });
 		},

@@ -18,7 +18,7 @@ Restart Pi or `/reload`. For local development, from the checkout use `npm ci` a
 
 Run **`/peer-review-settings`**. The reviewer picker starts with models from connected providers. Type to filter by provider, model ID, or display name. Press **Tab** to switch between **Connected** and **All** without clearing the search. All labels unavailable models; use `/login` or configure a Pi custom provider to connect. RPC clients get separate scope, search, and model dialogs.
 
-After choosing a model, pick its thinking level, review/debate limits (1–10), continuation threshold, pre-push toggle, and trusted read-only tool names. It is valid for both agents to use the same model. There is no fallback to the primary model or another provider. Without configuration, automatic review is **on** and pushes are **blocked**, not passed through.
+After choosing a model, pick its thinking level, review/debate limits (1–10), continuation threshold, and pre-push toggle. It is valid for both agents to use the same model. There is no fallback to the primary model or another provider. Without configuration, automatic review is **on** and pushes are **blocked**, not passed through.
 
 The user-level file is `<Pi agent directory>/peer-review.json` (normally `~/.pi/agent/peer-review.json`). Save using the picker; the following is the shape, **not** a model recommendation:
 
@@ -26,12 +26,11 @@ The user-level file is `<Pi agent directory>/peer-review.json` (normally `~/.pi/
 {
   "reviewer": { "provider": "openai-codex", "model": "<pick a registered ID>", "thinkingLevel": "high" },
   "review": { "maxRounds": 3, "maxDebateTurns": 3, "continueThreshold": "P1" },
-  "triggers": { "beforePush": true },
-  "readOnlyTools": []
+  "triggers": { "beforePush": true }
 }
 ```
 
-Read-only tools are *exact Pi tool names*, e.g. `mcp__docs__lookup`, not a server wildcard. Audit their behavior and permissions before adding them. Do not put credentials here. A repository cannot opt itself out via a project-local settings file.
+Callable tools marked read-only by Pi are shared automatically, subject to the exclusions below. Older `readOnlyTools` lists are ignored and removed next time settings are saved. To restrict what the reviewer can access, hide tools or disable untrusted MCP servers in Pi. Do not put credentials in this file. A repository cannot opt itself out via a project-local settings file.
 
 ## Use it
 
@@ -62,7 +61,7 @@ The primary can call `peer_review` with an optional `base`. `peer_review_exchang
 - The remote name, push endpoint fingerprint, source/destination refs, base, tip and repository are rechecked. An explicit `--force-with-lease=<ref>:<old>` implements the remote-side equality check **only after** proving the old commit is an ancestor of the exact new OID (or that the branch is new). This cannot authorize a non-fast-forward update. Never use an unconditional force flag. Git config, remotes, hooks, credentials and executables are trusted local infrastructure and must not be modified concurrently with replay. Git hooks still run. `-u` configures tracking after successful transport.
 - Interception is a Pi workflow guard, **not an OS security sandbox or a server-side branch policy**. The extension observes model `bash`/`powershell` tools, nested tool calls through Pi, interactive `!` commands, and rejects recognizable custom push tools and directly visible Git aliases. It does not interpret arbitrary programs, shell aliases, generated scripts/commands, transport APIs or shell escapes. It cannot stop another process, a hostile primary, commands outside Pi or another extension that executes Git directly. Use server-side controls for mandatory organizational enforcement.
 - Each reviewer uses a native in-memory `Agent` and the active model registry. It receives loaded project context and the skill inventory, **not** the primary system prompt, messages, previous rounds or conclusions. The reviewer can list/inspect tracked files at the frozen commit, inspect outgoing commits and read discovered skills. It has no general shell, editor, writer or peer-review controls. It cannot run tests itself. Filesystem writes, deployment and remediation belong to the primary.
-- Native MCP and custom tools are called through the primary's **existing** `ctx.executeTool` capability during reviewer exchanges. No duplicate MCP server is spawned. Only callable, explicitly trusted read-only tools are linked; model-only, opaque, hidden or unavailable tools cannot be cloned. The transcript records the shared/excluded callable names. A configured but unavailable tool aborts review. MCP annotations are hints, not proof: never allowlist a shell, arbitrary interpreter, mutable SQL, general HTTP client or multiplexer. A mislabeled/compromised service can have side effects. Inherited tools can return sensitive data to your selected provider; scope service credentials accordingly.
+- Native MCP and custom tools run through the primary's **existing** `ctx.executeTool` capability and permission hooks. No duplicate MCP server is spawned. A callable tool is shared only if it declares `readOnlyHint: true`; tools marked destructive, tools that can call other tools, shells, writers, and the primary's unscoped file tools are excluded. The transcript records shared and excluded callable tools. Annotations are unverified: a mislabeled tool can have side effects, and even genuinely read-only tools can return sensitive data to the selected reviewer provider. Only connect trusted servers and scope their credentials accordingly.
 - Review is in memory, not a durable background job. Interruption loses approval. The primary's normal Pi messages, tool arguments and nested-call metadata are subject to Pi's usual session storage and provider retention; use `--no-session` when appropriate. Never submit a secret as a validation command, put sensitive evidence in a commit or share a transcript without inspecting it. Inspect repository content before sending it to another provider. No telemetry, transcript files or credentials are written by this extension.
 
 ## Troubleshooting

@@ -2,6 +2,7 @@ import { Agent, type AgentTool } from "@earendil-works/pi-agent-core";
 import type {
 	BuildSystemPromptOptions,
 	ExtensionToolContext,
+	ToolInfo,
 } from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
@@ -20,17 +21,31 @@ export const result = (text: string) => ({
 	content: [{ type: "text" as const, text }],
 	details: undefined,
 });
+// Use the reviewer's scoped Git readers instead of the primary's filesystem tools.
 const forbidden =
-	/^(?:peer_review(?:_|$)|bash$|powershell$|edit$|write$|codemode$|subagent|agent_|multi_tool_use|files$|inspect$|history$)/i;
+	/^(?:peer_review(?:_|$)|subagent|agent_|multi_tool_use|(?:bash|powershell|edit|write|read|grep|find|ls|codemode|tool_search|files|inspect|history)$)/i;
+type ToolMetadata = Pick<
+	ToolInfo,
+	"name" | "annotations" | "exposure" | "reachesTools"
+>;
+type ToolCatalog = () => readonly ToolMetadata[];
+const canShare = (tool?: ToolMetadata) =>
+	tool?.annotations?.readOnlyHint === true &&
+	tool.annotations.destructiveHint !== true &&
+	tool.exposure !== "hidden" &&
+	tool.exposure !== "model-only" &&
+	!tool.reachesTools &&
+	!forbidden.test(tool.name);
 export function inherited(
 	ctx: ExtensionToolContext,
-	allow: string[],
+	catalog: ToolCatalog,
 	getCtx: () => ExtensionToolContext,
 ) {
 	const tools: AgentTool[] = [],
 		excluded: string[] = [];
+	const known = new Map(catalog().map((tool) => [tool.name, tool]));
 	for (const tool of ctx.tools) {
-		if (forbidden.test(tool.name) || !allow.includes(tool.name)) {
+		if (!canShare(known.get(tool.name))) {
 			excluded.push(tool.name);
 			continue;
 		}
@@ -40,7 +55,13 @@ export function inherited(
 			description: tool.description,
 			parameters: tool.parameters,
 			execute: async (_id, args, signal) => {
-				const out = await getCtx().executeTool(tool.name, args, { signal });
+				const live = getCtx();
+				check(
+					live.tools.some((t) => t.name === tool.name) &&
+						canShare(catalog().find((t) => t.name === tool.name)),
+					`Read-only tool ${tool.name} is no longer eligible`,
+				);
+				const out = await live.executeTool(tool.name, args, { signal });
 				check(!out.isError, `Read-only tool ${tool.name} failed`);
 				return out.result;
 			},
@@ -60,20 +81,16 @@ export function reviewer(
 	scope: Scope,
 	signal: AbortSignal,
 	notice: (text: string) => void,
+	catalog: ToolCatalog,
 ) {
 	let live: ExtensionToolContext | undefined;
-	const { tools, excluded } = inherited(ctx, cfg.readOnlyTools, () => {
+	const { tools, excluded } = inherited(ctx, catalog, () => {
 		check(live, "No active review exchange");
 		return live;
 	});
 	notice(
 		`Nested tools shared: ${tools.map((t) => t.name).join(", ") || "none"}. Excluded: ${excluded.join(", ") || "none"}.`,
 	);
-	for (const name of cfg.readOnlyTools)
-		check(
-			tools.some((t) => t.name === name),
-			`Configured read-only tool unavailable or forbidden: ${name}`,
-		);
 	const skillPaths = (resources.skills ?? []).map(
 		({ name, description, filePath, baseDir }) => ({
 			name,

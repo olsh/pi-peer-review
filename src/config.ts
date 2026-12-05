@@ -26,12 +26,10 @@ export interface Config {
 		continueThreshold: Priority;
 	};
 	triggers: { beforePush: boolean };
-	readOnlyTools: string[];
 }
 export const defaults = {
 	review: { maxRounds: 3, maxDebateTurns: 3, continueThreshold: "P1" as const },
 	triggers: { beforePush: true },
-	readOnlyTools: [] as string[],
 };
 export function validate(value: unknown): Config {
 	const v = obj(value),
@@ -44,12 +42,6 @@ export function validate(value: unknown): Config {
 		"Invalid thinking level",
 	);
 	check(typeof t.beforePush === "boolean", "Invalid trigger");
-	const tools = v.readOnlyTools ?? [];
-	check(
-		Array.isArray(tools) &&
-			tools.every((t) => typeof t === "string" && /^[\w.-]+$/.test(t)),
-		"Expected exact read-only tool names",
-	);
 	return {
 		reviewer: {
 			provider: string(m.provider),
@@ -62,7 +54,6 @@ export function validate(value: unknown): Config {
 			continueThreshold: priority(r.continueThreshold),
 		},
 		triggers: { beforePush: t.beforePush },
-		readOnlyTools: tools,
 	};
 }
 export async function load(dir: string) {

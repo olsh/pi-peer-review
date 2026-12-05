@@ -6,7 +6,7 @@ import {
 import { defaults, load, save, validate, modelFor } from "./config.ts";
 import { pickReviewerModel } from "./model-picker.ts";
 import { priorities, check } from "./protocol.ts";
-export async function settings(ctx: ExtensionContext, toolNames: string[]) {
+export async function settings(ctx: ExtensionContext) {
 	check(ctx.hasUI, "Settings picker requires interactive Pi");
 	const ui = ctx.ui,
 		dir = getAgentDir();
@@ -65,24 +65,10 @@ export async function settings(ctx: ExtensionContext, toolNames: string[]) {
 			["enabled", "disabled"],
 			old?.triggers.beforePush === false ? "disabled" : "enabled",
 		)) === "enabled";
-	const allow = await ui.input(
-		"Trusted read-only tool names, comma separated (blank = none)",
-		old?.readOnlyTools.join(", "),
-	);
-	check(allow !== undefined, "Settings unchanged");
-	const readOnlyTools = allow
-		.split(",")
-		.map((x) => x.trim())
-		.filter(Boolean);
-	check(
-		readOnlyTools.every((n) => toolNames.includes(n)),
-		"Unknown tool name; inspect Pi tool inventory",
-	);
 	const cfg = validate({
 		reviewer: { provider, model: id, thinkingLevel },
 		review: { maxRounds, maxDebateTurns, continueThreshold },
 		triggers: { beforePush },
-		readOnlyTools,
 	});
 	if (beforePush) await modelFor(ctx, cfg);
 	await save(dir, cfg);

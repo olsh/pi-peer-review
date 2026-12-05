@@ -141,7 +141,16 @@ export default function extension(pi: ExtensionAPI) {
 						r.live && resources,
 						"Missing live Pi tool or resource context",
 					);
-					r.agent = reviewer(r.live, resources, model, cfg, s, signal, note);
+					r.agent = reviewer(
+						r.live,
+						resources,
+						model,
+						cfg,
+						s,
+						signal,
+						note,
+						() => pi.getAllTools(),
+					);
 					r.agent.bind(r.live);
 					return r.agent;
 				},
@@ -367,10 +376,7 @@ export default function extension(pi: ExtensionAPI) {
 		async handler(_a, ctx) {
 			try {
 				check(!run, "Stop the active review first");
-				await settings(
-					ctx,
-					pi.getAllTools().map((t) => t.name),
-				);
+				await settings(ctx);
 				latch = "";
 			} catch (e) {
 				ctx.ui.notify(error(e), "warning");
