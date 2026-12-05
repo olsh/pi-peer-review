@@ -202,12 +202,17 @@ export default function extension(pi: ExtensionAPI) {
 		}
 	}
 	pi.on("before_agent_start", (e, ctx) => {
-		// Tool calls start more model turns in the same run, including the final reply.
-		if (!run) ctx.ui.setStatus(statusKey, undefined);
+		if (!run && e.messageType === "custom")
+			ctx.ui.setStatus(statusKey, undefined);
 		resources = {
 			skills: e.systemPromptOptions.skills,
 			contextFiles: e.systemPromptOptions.contextFiles,
 		};
+	});
+	pi.on("message_start", (e, ctx) => {
+		// Queued user prompts can start a conversation turn within the same agent run.
+		if (!run && e.message.role === "user")
+			ctx.ui.setStatus(statusKey, undefined);
 	});
 	pi.on("agent_before_settle", async (e, ctx) => {
 		const r = run;

@@ -366,13 +366,27 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 				triggers: defaults.triggers,
 			}),
 		);
+		let followUpAnswered = false;
+		const followUp = "Queued follow-up after review";
 		primary.setResponses([
 			call("peer_review", { base: initial }),
 			exchange({}),
-			reply("Finished manual review."),
+			async () => {
+				assert.equal(footerStatus, "PR (test) 1/3");
+				await session.prompt(followUp, { streamingBehavior: "followUp" });
+				assert.equal(footerStatus, "PR (test) 1/3");
+				return reply("Finished manual review.");
+			},
+			(ctx) => {
+				assert.ok(JSON.stringify(ctx).includes(followUp));
+				assert.equal(footerStatus, undefined);
+				followUpAnswered = true;
+				return reply("Answered follow-up.");
+			},
 		]);
 		peer.setResponses([verdict()]);
 		await session.prompt("Review using settings without the new UI option");
+		assert.equal(followUpAnswered, true, "queued user turn clears the footer");
 		assert.equal(openings, 3, "existing settings do not auto-open the overlay");
 		await session.prompt("/peer-review permissions");
 		assert.match(
