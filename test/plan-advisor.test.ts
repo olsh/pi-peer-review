@@ -60,7 +60,12 @@ const verdict = (...concerns: string[]) => reply(JSON.stringify({ concerns }));
 const execute = "Execute the plan (track progress)";
 const stay = "Stay in plan mode";
 
-async function setup(t: TestContext, withPlan = true, toolFixtures = false) {
+async function setup(
+	t: TestContext,
+	withPlan = true,
+	toolFixtures = false,
+	advisorWindow?: number,
+) {
 	const dir = await mkdtemp(join(tmpdir(), "pi-plan-advisor-"));
 	const cwd = join(dir, "workspace");
 	const home = join(dir, "agent");
@@ -93,7 +98,7 @@ async function setup(t: TestContext, withPlan = true, toolFixtures = false) {
 	});
 	const advisor = fauxProvider({
 		provider: "plan-advisor",
-		models: [{ id: "test" }, { id: "other" }],
+		models: [{ id: "test", contextWindow: advisorWindow }, { id: "other" }],
 	});
 	const model = {
 		provider: advisor.getModel().provider,
@@ -113,6 +118,7 @@ async function setup(t: TestContext, withPlan = true, toolFixtures = false) {
 	const log = join(dir, "calls.jsonl");
 	const gate = join(dir, "release");
 	const planningTools = join(dir, "planning-tools.ts");
+	const lateTool = join(dir, "late-tool.ts");
 	const mcpConfig = join(home, "mcp.json");
 	const mcp = {
 		mcpServers: {
@@ -129,6 +135,16 @@ async function setup(t: TestContext, withPlan = true, toolFixtures = false) {
 	};
 	if (toolFixtures) {
 		await writeFile(mcpConfig, JSON.stringify(mcp));
+		await writeFile(
+			lateTool,
+			`export default function (pi) {
+			pi.registerCommand("load-late-tool", { handler: async () => pi.registerTool({
+				name:"late_custom", label:"Late fixture", description:"Inspect late fixture evidence",
+				parameters:{type:"object",properties:{}},
+				async execute() { return { content:[{type:"text",text:"LATE_CUSTOM"}] }; },
+			}) });
+		}`,
+		);
 		await writeFile(
 			planningTools,
 			`export default function (pi) {
@@ -169,7 +185,7 @@ async function setup(t: TestContext, withPlan = true, toolFixtures = false) {
 					root,
 					inputTransform,
 					bundledPlan,
-					...(toolFixtures ? [planningTools, "builtin:mcp"] : []),
+					...(toolFixtures ? [planningTools, lateTool, "builtin:mcp"] : []),
 				]
 			: [root],
 		extensionFactories: [
@@ -658,6 +674,90 @@ await test("reconfirming Project-aware does not restore a tool revoked in anothe
 	const revisedConfig = { ...cfg, project: { ...cfg.project, tools: [] } };
 	await f.configureProject(true, () => saveAdvisor(f.home, revisedConfig));
 	assert.deepEqual(await loadAdvisor(f.home), revisedConfig);
+});
+
+await test("concurrent settings writers cannot both commit against the same grant list", async (t) => {
+	const f = await setup(t, true, true);
+	await f.configureProject(true);
+	await f.manageTools("custom_evidence");
+	const cfg = await loadAdvisor(f.home);
+	assert.ok(cfg?.project?.tools?.length);
+	const revoke = { ...cfg, project: { ...cfg.project, tools: [] } };
+	const add = {
+		...cfg,
+		project: {
+			...cfg.project,
+			tools: [
+				{ name: "added", fingerprint: "f".repeat(64) },
+				...cfg.project.tools,
+			],
+		},
+	};
+	const outcomes = await Promise.allSettled([
+		saveAdvisor(f.home, revoke, { expected: cfg }),
+		saveAdvisor(f.home, add, { expected: cfg }),
+	]);
+	assert.equal(
+		outcomes.filter((item) => item.status === "fulfilled").length,
+		1,
+	);
+	assert.deepEqual(
+		await loadAdvisor(f.home),
+		outcomes[0].status === "fulfilled" ? revoke : add,
+	);
+	await saveAdvisor(f.home, revoke);
+	await assert.rejects(
+		saveAdvisor(f.home, add, { expected: cfg }),
+		/settings changed/,
+	);
+	assert.deepEqual(await loadAdvisor(f.home), revoke);
+});
+
+await test("file-backed extensions can register their first plannable tool after session start", async (t) => {
+	const f = await setup(t, true, true);
+	await f.configureProject(true);
+	assert.ok(
+		!f.session.getAllTools().some(({ name }) => name === "late_custom"),
+	);
+	await f.session.prompt("/load-late-tool");
+	await f.manageTools("late_custom");
+	await f.session.prompt("/plan");
+	f.primary.setResponses([
+		call("late_custom"),
+		(ctx) => {
+			assert.match(JSON.stringify(ctx.messages.at(-1)), /LATE_CUSTOM/);
+			return reply(plan);
+		},
+		call(handoffTool),
+		reply("Keeping the draft."),
+	]);
+	f.advisor.setResponses([
+		call("late_custom"),
+		(ctx) => {
+			assert.match(JSON.stringify(ctx.messages.at(-1)), /LATE_CUSTOM/);
+			return verdict();
+		},
+	]);
+	await f.session.prompt(goal);
+	assert.match(f.events.at(-1) ?? "", /no material gaps/);
+});
+
+await test("advisor schema and message size limits are enforced before contacting the provider", async (t) => {
+	const f = await setup(t, true, true, 8000);
+	await f.configureProject(true);
+	await f.manageTools("custom_evidence");
+	await f.session.prompt("/plan");
+	f.primary.setResponses([
+		reply(plan),
+		call(handoffTool),
+		reply("Keeping the draft."),
+	]);
+	f.advisor.setResponses([
+		() => assert.fail("Oversized requests must not reach the provider"),
+	]);
+	await f.session.prompt(goal);
+	assert.equal(f.advisor.state.callCount, 0);
+	assert.match(f.events.at(-1) ?? "", /unreviewed .*tool definitions exceed/);
 });
 
 await test("changed tool grants can be replaced or revoked even when the list is full", async (t) => {

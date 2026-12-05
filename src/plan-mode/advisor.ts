@@ -3,7 +3,8 @@ import {
 	getAgentDir,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { realpath } from "node:fs/promises";
+import { mkdir, realpath, rmdir } from "node:fs/promises";
+import { join } from "node:path";
 import { pickModel } from "../model-picker.ts";
 import { check, obj, string } from "../protocol.ts";
 import { readSettings, writeSettings } from "../settings-file.ts";
@@ -39,7 +40,15 @@ type ProjectInput = {
 };
 export type DraftInput = { goal?: string; refinement?: string; draft: string };
 export type Advice =
-	| { kind: "off" | "unapproved" | "cancelled" | "failed" | "timeout" }
+	| {
+			kind:
+				| "off"
+				| "unapproved"
+				| "cancelled"
+				| "failed"
+				| "timeout"
+				| "input-too-large";
+	  }
 	| { kind: "reviewed"; model: ModelChoice; concerns: string[] };
 
 function grants(value: unknown): ToolGrant[] {
@@ -132,8 +141,36 @@ export function loadAdvisor(dir: string) {
 	return readSettings(dir, file, validate);
 }
 
-export function saveAdvisor(dir: string, config: AdvisorSettings) {
-	return writeSettings(dir, file, validate(config));
+export async function saveAdvisor(
+	dir: string,
+	config: AdvisorSettings,
+	comparison?: { expected?: AdvisorSettings; replacingInvalid?: boolean },
+) {
+	const lock = join(dir, `${file}.lock`);
+	await mkdir(dir, { recursive: true });
+	try {
+		await mkdir(lock);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		throw new Error(
+			"Plan Advisor settings are locked by another session; reopen the settings. If a session crashed, check that it stopped before removing plan-advisor.json.lock.",
+		);
+	}
+	try {
+		if (comparison) {
+			const current = await loadAdvisor(dir).catch((error: unknown) => {
+				if (!comparison.replacingInvalid) throw error;
+				return undefined;
+			});
+			check(
+				JSON.stringify(current) === JSON.stringify(comparison.expected),
+				"Plan Advisor settings changed; reopen the settings",
+			);
+		}
+		await writeSettings(dir, file, validate(config));
+	} finally {
+		await rmdir(lock);
+	}
 }
 
 async function chooseTools(
@@ -240,18 +277,22 @@ export async function advisorSettings(
 		);
 		const tools = await chooseTools(ctx, project, candidates);
 		if (!tools) return;
-		check(
-			sameConsent(project, await currentProject(ctx)),
-			"Plan Advisor settings changed; reopen the settings",
+		await saveAdvisor(
+			dir,
+			{
+				...old,
+				enabled: true,
+				mode: "project",
+				project: { ...project, tools },
+			},
+			{ expected: old },
 		);
-		await saveAdvisor(dir, {
-			...old,
-			enabled: true,
-			mode: "project",
-			project: { ...project, tools },
-		});
 	} else if (choice === "Off")
-		await saveAdvisor(dir, { enabled: false, model: old?.model });
+		await saveAdvisor(
+			dir,
+			{ enabled: false, model: old?.model },
+			{ expected: old, replacingInvalid },
+		);
 	else if (choice === "On" || choice === "Project-aware") {
 		const model = await pickModel(ctx, old?.model, "Advisor model");
 		if (!model) return;
@@ -279,17 +320,17 @@ export async function advisorSettings(
 				ui.notify("Plan Advisor: Project-aware", "info");
 				return;
 			}
-			check(
-				JSON.stringify(old) === JSON.stringify(current),
-				"Plan Advisor settings changed; reopen the settings",
-			);
 		}
-		await saveAdvisor(dir, {
-			enabled: true,
-			model: selected,
-			mode: project ? "project" : undefined,
-			project,
-		});
+		await saveAdvisor(
+			dir,
+			{
+				enabled: true,
+				model: selected,
+				mode: project ? "project" : undefined,
+				project,
+			},
+			{ expected: old, replacingInvalid },
+		);
 	} else return;
 	ui.notify(`Plan Advisor: ${choice === "On" ? "draft-only" : choice}`, "info");
 }
@@ -325,6 +366,8 @@ function parseAdvice(raw: string): string[] {
 	});
 }
 
+class AdvisorInputLimit extends Error {}
+
 async function inspect(
 	ctx: ExtensionContext,
 	model: NonNullable<ExtensionContext["model"]>,
@@ -333,6 +376,10 @@ async function inspect(
 	signal: AbortSignal,
 ) {
 	let requests = 0;
+	let tooLarge = false;
+	const maxTokens = Math.min(2048, model.maxTokens);
+	// Bound UTF-8 bytes conservatively, leaving room for provider framing and output.
+	const budget = Math.min(100_000, model.contextWindow - maxTokens - 1024);
 	const agent = new Agent({
 		initialState: {
 			model,
@@ -348,19 +395,25 @@ async function inspect(
 			);
 			await project.verify?.();
 			signal.throwIfAborted();
+			// Pi's transcript includes tool declarations on system messages.
+			if (Buffer.byteLength(JSON.stringify(c.messages)) > budget) {
+				tooLarge = true;
+				throw new AdvisorInputLimit();
+			}
 			return ctx.modelRegistry.streamSimple(m, c, {
 				...o,
 				signal,
 				cacheRetention: "none",
-				maxTokens: Math.min(2048, model.maxTokens),
+				maxTokens,
 			});
 		},
 	});
 	const guidance = await within(() => project.guidance(signal), signal);
 	const prompt = JSON.stringify({ ...input, project: guidance });
-	check(prompt.length <= 75_000, "Project Advisor input is too large");
+	if (Buffer.byteLength(prompt) > 75_000) throw new AdvisorInputLimit();
 	try {
 		await within(() => agent.prompt(prompt), signal);
+		if (tooLarge) throw new AdvisorInputLimit();
 		await project.verify?.();
 		const last = agent.state.messages.at(-1);
 		check(last?.role === "assistant", "Advisor did not return a verdict");
@@ -442,13 +495,15 @@ export async function consultAdvisor(
 			.map((block) => block.text)
 			.join("");
 		return { kind: "reviewed", model: cfg.model, concerns: parseAdvice(text) };
-	} catch {
+	} catch (error) {
 		return {
 			kind: turn?.aborted
 				? "cancelled"
 				: timeout.aborted
 					? "timeout"
-					: "failed",
+					: error instanceof AdvisorInputLimit
+						? "input-too-large"
+						: "failed",
 		};
 	} finally {
 		ctx.ui.setStatus(status, undefined);

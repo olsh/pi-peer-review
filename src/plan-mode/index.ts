@@ -151,7 +151,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	function access(
 		ctx: ExtensionContext,
 		consent: ProjectConsent,
-		name?: string,
+		names?: string | ReadonlySet<string>,
 	) {
 		const active = new Set(pi.getActiveTools());
 		const grants = new Map(
@@ -160,7 +160,12 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		const candidate = approvals.snapshot(ctx);
 		return new Map(
 			pi.getAllTools().flatMap((tool) => {
-				if (name && tool.name !== name) return [];
+				if (
+					typeof names === "string"
+						? tool.name !== names
+						: names && !names.has(tool.name)
+				)
+					return [];
 				const direct = active.has(tool.name) && tool.exposure !== "hidden";
 				const callable =
 					tool.exposure === "codemode" ||
@@ -701,12 +706,12 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	pi.on("tool_result", async (event, ctx) => {
 		const call = dispatched.get(event.toolCallId);
 		if (!call) return;
+		const contributing =
+			call.name === batchTool ? call.budget.seen : new Set([call.name]);
 		const current = (await stillApproved(ctx, call.consent, call.author))
-			? access(ctx, call.consent)
+			? access(ctx, call.consent, contributing)
 			: undefined;
-		const valid = [
-			...(call.name === batchTool ? call.budget.seen : [call.name]),
-		].every((name) => current?.has(name));
+		const valid = [...contributing].every((name) => current?.has(name));
 		if (!valid)
 			return {
 				content: [
@@ -858,6 +863,9 @@ After completing a step, put its [DONE:n] tag on a separate line.`,
 		if (advice.kind === "unapproved") {
 			candidate.status =
 				"Plan mode — unreviewed (Project-aware consent required)";
+		} else if (advice.kind === "input-too-large") {
+			candidate.status =
+				"Plan mode — unreviewed (advisor input and tool definitions exceed the model's planning budget; reduce tool grants or choose a larger model)";
 		} else if (advice.kind === "failed" || advice.kind === "timeout") {
 			candidate.status = `Plan mode — unreviewed (advisor ${advice.kind === "timeout" ? "timed out" : "unavailable or returned invalid feedback"})`;
 		} else if (advice.kind === "reviewed") {

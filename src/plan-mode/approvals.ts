@@ -119,7 +119,11 @@ export function approvalCatalog(pi: ExtensionAPI) {
 	const sources = new Map<string, string>();
 	function start(ctx: ExtensionContext) {
 		sources.clear();
-		for (const { sourceInfo } of pi.getAllTools()) {
+		const known = [
+			...pi.getAllTools(),
+			...pi.getCommands().filter(({ source }) => source === "extension"),
+		];
+		for (const { sourceInfo } of known) {
 			if (!isAbsolute(sourceInfo.path) || sources.has(sourceInfo.path))
 				continue;
 			try {
@@ -146,6 +150,8 @@ export function approvalCatalog(pi: ExtensionAPI) {
 			if (!sourceProofs.has(path)) {
 				try {
 					const proof = digest([realpathSync(path), smallFile(path)]);
+					// A tool may be the first public resource Pi reports for its extension.
+					if (!sources.has(path)) sources.set(path, proof);
 					sourceProofs.set(
 						path,
 						sources.get(path) === proof ? proof : undefined,
