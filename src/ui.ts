@@ -3,95 +3,290 @@ import {
 	getAgentDir,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { defaults, load, save, validate, modelFor } from "./config.ts";
+import {
+	SelectList,
+	truncateToWidth,
+	wrapTextWithAnsi,
+} from "@earendil-works/pi-tui";
+import { type Config, defaults, load, modelFor, save } from "./config.ts";
 import { pickModel } from "./model-picker.ts";
-import { priorities, check } from "./protocol.ts";
-export async function settings(ctx: ExtensionContext) {
+import { check, priorities } from "./protocol.ts";
+
+const title = "Peer review settings";
+const range = Array.from({ length: 10 }, (_, i) => i + 1);
+const enabled = (value: boolean) => (value ? "enabled" : "disabled");
+
+type SettingRow = { label: string; value: string; edit: () => Promise<void> };
+type PageRow = { label: string; value?: string };
+
+async function selectRow(
+	ctx: ExtensionContext,
+	rows: PageRow[],
+	selected: number,
+	message?: string,
+) {
+	if (ctx.mode !== "tui") {
+		const labels = rows.map(({ label, value }) =>
+			value === undefined ? label : `${label}: ${value}`,
+		);
+		const choice = await ctx.ui.select(
+			message ? `${title} — ${message}` : title,
+			labels,
+		);
+		const index = choice === undefined ? -1 : labels.indexOf(choice);
+		return index < 0 ? undefined : index;
+	}
+
+	return ctx.ui.custom<number | undefined>(
+		(tui, theme, kb, done) => {
+			const accent = (line: string) => theme.fg("accent", line);
+			const dim = (line: string) => theme.fg("dim", line);
+			const list = new SelectList(
+				rows.map(({ label, value }, index) => ({
+					label,
+					value: String(index),
+					description: value,
+				})),
+				Math.max(1, Math.min(rows.length, tui.terminal.rows - 8)),
+				{
+					selectedPrefix: accent,
+					selectedText: accent,
+					description: dim,
+					scrollInfo: dim,
+					noMatch: dim,
+				},
+			);
+			list.setSelectedIndex(selected);
+			list.onSelect = (item) => done(Number(item.value));
+			list.onCancel = () => done(undefined);
+			return {
+				capturesViewportInput: list.capturesViewportInput,
+				invalidate: () => list.invalidate(),
+				render(width: number) {
+					const value = list.getSelectedItem()?.description;
+					const wrap = (line: string) =>
+						wrapTextWithAnsi(line, Math.max(1, width));
+					return [
+						accent(title),
+						...list.render(width),
+						...(value ? wrap(`Value: ${value}`).map(dim) : []),
+						...(message
+							? wrap(message).map((line) => theme.fg("warning", line))
+							: []),
+						dim(
+							`${kb.getKeys("tui.select.confirm").join("/")} to select · ${kb.getKeys("tui.select.cancel").join("/")} to discard draft`,
+						),
+					].map((line) => truncateToWidth(line, width, ""));
+				},
+				handleInput(data: string) {
+					list.handleInput(data);
+					tui.requestRender();
+				},
+			};
+		},
+		{ blocked: { kind: "question", message: title } },
+	);
+}
+
+export async function settings(ctx: ExtensionContext, dir = getAgentDir()) {
 	check(ctx.hasUI, "Settings picker requires interactive Pi");
-	const ui = ctx.ui,
-		dir = getAgentDir();
+	const { ui } = ctx;
 	let old: Awaited<ReturnType<typeof load>>;
 	try {
 		old = await load(dir);
 	} catch {
-		check(
-			await ui.confirm(
+		if (
+			!(await ui.confirm(
 				"Invalid peer-review.json",
 				"Replace the invalid settings? New settings automatically share eligible read-only tools.",
-			),
-			"Settings unchanged",
-		);
+			))
+		)
+			return;
 	}
-	const pick = async (label: string, values: string[], current?: string) => {
-		const choices = Array.from(
-			new Set([
-				...(current && values.includes(current) ? [current] : []),
-				...values,
-			]),
-		);
-		check(choices.length, `No available ${label}`);
-		const v = await ui.select(label, choices);
-		check(v, "Settings unchanged");
-		return v;
+
+	let reviewer = old?.reviewer;
+	const review: Config["review"] = { ...defaults.review, ...old?.review };
+	const triggers = { ...defaults.triggers, ...old?.triggers };
+	const transcript: Required<NonNullable<Config["ui"]>> = {
+		...defaults.ui,
+		...old?.ui,
 	};
-	const model = await pickModel(ctx, old?.reviewer);
-	check(model, "Settings unchanged");
-	const { provider, id } = model;
-	const thinkingLevel = await pick(
-		"Reviewer thinking level",
-		getSupportedThinkingLevels(model),
-		old?.reviewer.thinkingLevel,
-	);
-	const review = old?.review ?? defaults.review;
-	const n = Array.from({ length: 10 }, (_, i) => String(i + 1));
-	const maxRounds = Number(
-		await pick("Maximum rounds", n, String(review.maxRounds)),
-	);
-	const maxDebateTurns = Number(
-		await pick(
-			"Maximum debate turns per round",
-			n,
-			String(review.maxDebateTurns),
-		),
-	);
-	const continueThreshold = await pick(
-		"Repeat after confirmed severity at least",
-		[...priorities],
-		review.continueThreshold,
-	);
-	const beforePush =
-		(await pick(
-			"Automatic pre-push review",
-			["enabled", "disabled"],
-			old?.triggers.beforePush === false ? "disabled" : "enabled",
-		)) === "enabled";
-	const autoShowTranscript =
-		(await pick(
-			"Auto-show live transcript (terminal)",
-			["disabled", "enabled"],
-			old?.ui?.autoShowTranscript ? "enabled" : "disabled",
-		)) === "enabled";
-	const logLevel = await pick(
-		"Transcript log level",
-		["info", "debug"],
-		old?.ui?.logLevel ?? defaults.ui.logLevel,
-	);
-	if (old && old.version !== defaults.version)
-		check(
-			await ui.confirm(
-				"Enable automatic read-only tool sharing?",
-				"Replace the old allowlist. The reviewer can access all eligible read-only tools; tool results may be sent to the reviewer model provider.",
+	let allowlist = old?.readOnlyTools;
+
+	async function pick<T>(
+		label: string,
+		values: readonly T[],
+		current?: T,
+		format: (value: T) => string = String,
+	) {
+		check(values.length, `No available choices for ${label}`);
+		const choices =
+			current !== undefined && values.includes(current)
+				? [current, ...values.filter((value) => value !== current)]
+				: values;
+		const labels = choices.map(format);
+		const choice = await ui.select(label, labels);
+		return choice === undefined ? undefined : choices[labels.indexOf(choice)];
+	}
+	function option<T>(
+		label: string,
+		current: T,
+		values: readonly T[],
+		apply: (value: T) => void,
+		format: (value: T) => string = String,
+	): SettingRow {
+		return {
+			label,
+			value: format(current),
+			async edit() {
+				const choice = await pick(label, values, current, format);
+				if (choice !== undefined) apply(choice);
+			},
+		};
+	}
+
+	const thinkingLabel = "Reviewer thinking level";
+	let selected = 0;
+	let message: string | undefined;
+	for (;;) {
+		const rows: SettingRow[] = [
+			{
+				label: "Reviewer model",
+				value: reviewer ? `${reviewer.provider}/${reviewer.model}` : "Not set",
+				async edit() {
+					const model = await pickModel(ctx, reviewer);
+					if (!model) return;
+					const levels = getSupportedThinkingLevels(model);
+					const current = reviewer?.thinkingLevel;
+					const thinkingLevel =
+						current && levels.includes(current)
+							? current
+							: await pick(thinkingLabel, levels);
+					if (thinkingLevel !== undefined)
+						reviewer = {
+							provider: model.provider,
+							model: model.id,
+							thinkingLevel,
+						};
+				},
+			},
+			{
+				label: thinkingLabel,
+				value: reviewer?.thinkingLevel ?? "Select a reviewer first",
+				async edit() {
+					check(reviewer, "Select a reviewer model first");
+					const { provider, model: id, thinkingLevel: current } = reviewer;
+					const model = ctx.modelRegistry.find(provider, id);
+					check(
+						model?.provider === provider && model.id === id,
+						`Reviewer unavailable: ${provider}/${id}`,
+					);
+					const thinkingLevel = await pick(
+						thinkingLabel,
+						getSupportedThinkingLevels(model),
+						current,
+					);
+					if (thinkingLevel !== undefined)
+						reviewer = { provider, model: id, thinkingLevel };
+				},
+			},
+			option("Maximum rounds", review.maxRounds, range, (v) => {
+				review.maxRounds = v;
+			}),
+			option("Maximum debate turns", review.maxDebateTurns, range, (v) => {
+				review.maxDebateTurns = v;
+			}),
+			option(
+				"Continuation threshold",
+				review.continueThreshold,
+				priorities,
+				(v) => {
+					review.continueThreshold = v;
+				},
 			),
-			"Settings unchanged",
+			option(
+				"Automatic pre-push review",
+				triggers.beforePush,
+				[true, false],
+				(v) => {
+					triggers.beforePush = v;
+				},
+				enabled,
+			),
+			option(
+				"Auto-show live transcript",
+				transcript.autoShowTranscript,
+				[false, true],
+				(v) => {
+					transcript.autoShowTranscript = v;
+				},
+				enabled,
+			),
+			option(
+				"Transcript log level",
+				transcript.logLevel,
+				["info", "debug"] as const,
+				(v) => {
+					transcript.logLevel = v;
+				},
+			),
+		];
+		if (allowlist !== undefined)
+			rows.push({
+				label: "Read-only tool sharing",
+				value: "Legacy allowlist",
+				async edit() {
+					if (
+						await ui.confirm(
+							"Enable automatic read-only tool sharing?",
+							"Saving will replace the old allowlist. The reviewer can access all eligible read-only tools; tool results may be sent to the reviewer model provider.",
+						)
+					) {
+						allowlist = undefined;
+						message = "Automatic tool sharing will take effect when you save.";
+					}
+				},
+			});
+		const index = await selectRow(
+			ctx,
+			[...rows, { label: "Save" }],
+			selected,
+			message,
 		);
-	const cfg = validate({
-		version: defaults.version,
-		reviewer: { provider, model: id, thinkingLevel },
-		review: { maxRounds, maxDebateTurns, continueThreshold },
-		triggers: { beforePush },
-		ui: { autoShowTranscript, logLevel },
-	});
-	if (beforePush) await modelFor(ctx, cfg);
-	await save(dir, cfg);
-	ui.notify("Peer review settings saved", "info");
+		if (index === undefined) return;
+		selected = index;
+		message = undefined;
+		try {
+			const row = rows[index];
+			if (row) {
+				await row.edit();
+				continue;
+			}
+			check(reviewer, "Select a reviewer model before saving");
+			const cfg: Config = {
+				...(allowlist === undefined
+					? { version: defaults.version }
+					: { readOnlyTools: allowlist }),
+				reviewer,
+				review,
+				triggers,
+				ui: transcript,
+			};
+			if (
+				triggers.beforePush &&
+				(!old?.triggers.beforePush ||
+					reviewer.provider !== old.reviewer.provider ||
+					reviewer.model !== old.reviewer.model ||
+					reviewer.thinkingLevel !== old.reviewer.thinkingLevel)
+			)
+				await modelFor(ctx, cfg);
+			await save(dir, cfg);
+		} catch (error) {
+			message =
+				error instanceof Error ? error.message : "Could not update settings";
+			continue;
+		}
+		ui.notify("Peer review settings saved", "info");
+		return;
+	}
 }

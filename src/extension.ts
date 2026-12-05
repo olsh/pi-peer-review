@@ -510,7 +510,7 @@ export default function extension(pi: ExtensionAPI) {
 			}),
 	});
 	pi.registerCommand("peer-review-settings", {
-		description: "Choose reviewer and review policy",
+		description: "View and edit peer review settings",
 		async handler(_a, ctx) {
 			try {
 				check(!run, "Stop the active review first");

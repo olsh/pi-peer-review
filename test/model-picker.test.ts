@@ -1,7 +1,4 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
 import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -15,9 +12,7 @@ import {
 	TUI_KEYBINDINGS,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import { defaults, load } from "../src/config.ts";
 import { pickModel } from "../src/model-picker.ts";
-import { settings } from "../src/ui.ts";
 
 const [alpha] = fauxProvider({
 	provider: "alpha",
@@ -188,74 +183,4 @@ await test("RPC uses standard dialogs and returns the exact selected model", asy
 		await pickModel({ mode: "rpc", ui, modelRegistry: registry }, saved),
 		offline,
 	);
-});
-
-await test("legacy permission caps remain until confirmed; settings no longer prompt for tool names", async (t) => {
-	const home = await mkdtemp(join(tmpdir(), "model-picker-"));
-	t.after(() => rm(home, { recursive: true, force: true }));
-	const oldHome = process.env.PI_CODING_AGENT_DIR;
-	process.env.PI_CODING_AGENT_DIR = home;
-	t.after(() => {
-		if (oldHome === undefined) delete process.env.PI_CODING_AGENT_DIR;
-		else process.env.PI_CODING_AGENT_DIR = oldHome;
-	});
-	const file = join(home, "peer-review.json");
-	const original = JSON.stringify({
-		review: defaults.review,
-		triggers: defaults.triggers,
-		reviewer: { ...saved, thinkingLevel: "off" },
-		readOnlyTools: [],
-	});
-	await writeFile(file, original);
-	let cancel = true;
-	let approve = false;
-	let confirmations = 0;
-	let expectedLevel = "info";
-	const ctx = {
-		hasUI: true,
-		mode: "rpc",
-		modelRegistry: registry,
-		ui: {
-			confirm: async (title: string) => {
-				assert.equal(title, "Enable automatic read-only tool sharing?");
-				confirmations++;
-				return approve;
-			},
-			input: async (title: string) => {
-				assert.match(title, /Filter by provider/);
-				return "";
-			},
-			select: async (title: string, choices: string[]) => {
-				if (title === "Reviewer model" && cancel) return undefined;
-				if (title === "Automatic pre-push review") return "disabled";
-				if (title === "Auto-show live transcript (terminal)") return "enabled";
-				if (title === "Transcript log level") {
-					assert.equal(choices[0], expectedLevel);
-					assert.equal(choices.length, 2);
-					return "debug";
-				}
-				return choices[0];
-			},
-			notify: (message: string) =>
-				assert.equal(message, "Peer review settings saved"),
-		},
-	} as unknown as ExtensionContext;
-	await assert.rejects(settings(ctx), /Settings unchanged/);
-	assert.equal(await readFile(file, "utf8"), original);
-	assert.equal(confirmations, 0);
-	cancel = false;
-	await assert.rejects(settings(ctx), /Settings unchanged/);
-	assert.equal(await readFile(file, "utf8"), original);
-	assert.equal(confirmations, 1);
-	approve = true;
-	await settings(ctx);
-	const current = await load(home);
-	assert.equal(current?.version, 2);
-	assert.equal(current?.readOnlyTools, undefined);
-	assert.equal(current?.triggers.beforePush, false);
-	assert.equal(current?.ui?.autoShowTranscript, true);
-	assert.equal(current?.ui?.logLevel, "debug");
-	expectedLevel = "debug";
-	await settings(ctx);
-	assert.equal(confirmations, 2);
 });

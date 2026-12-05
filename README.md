@@ -14,13 +14,15 @@ pi install git:github.com/olsh/pi-peer-review@v0.1.0
 
 Restart Pi or `/reload`. For local development, from the checkout use `npm ci` and `pi install .` (or `pi -e .` for one invocation). Use `pi list` to see the installed source. To uninstall, `pi remove git:github.com/olsh/pi-peer-review@v0.1.0` or `pi remove <local-source>`; restart/reload. Optionally delete `peer-review.json` from the Pi agent directory. There is no registry publication or hook installed by the package.
 
-## Configure once
+## Settings
 
-Run **`/peer-review-settings`**. The reviewer picker starts with models from connected providers. Type to filter by provider, model ID, or display name. Press **Tab** to switch between **Connected** and **All** without clearing the search. All labels unavailable models; use `/login` or configure a Pi custom provider to connect. RPC clients get separate scope, search, and model dialogs.
+Run **`/peer-review-settings`** to see current values. Use **↑/↓** and **Enter** to open a setting, change it, and return to the list. For example, choose **Transcript log level → debug → Save**. **Esc** backs out of a picker without changing its value; **Esc** on the settings page discards all unsaved edits. RPC clients use standard selection dialogs for the same flow.
 
-After choosing a model, pick its thinking level, review/debate limits (1–10), continuation threshold, pre-push toggle, **Auto-show live transcript (terminal)**, and **Transcript log level**. Auto-show is off and the log level is `info` by default. When enabled, the overlay opens once at the start of each manual or pre-push review. It is valid for both agents to use the same model. There is no fallback to the primary model or another provider. Without configuration, automatic review is **on** and pushes are **blocked**, not passed through.
+On first setup, choose **Reviewer model** and its thinking level before saving. The model picker starts with models from connected providers. Type to filter by provider, model ID, or display name. Press **Tab** to switch between **Connected** and **All** without clearing the search. All labels unavailable models; use `/login` or configure a Pi custom provider to connect. RPC clients get separate scope, search, and model dialogs. Changing models keeps the current thinking level if the new model supports it. Both agents may use the same model, but there is no fallback to the primary model or another provider.
 
-The user-level file is `<Pi agent directory>/peer-review.json` (normally `~/.pi/agent/peer-review.json`). Save using the picker; the following is the shape, **not** a model recommendation:
+Review and debate limits are 1–10. Auto-show is off and the transcript log level is `info` by default. Turning on **Auto-show live transcript** opens the terminal overlay once at the start of each review. Without configuration, automatic review is **on** and pushes are **blocked**, not passed through.
+
+The user-level file is `<Pi agent directory>/peer-review.json` (normally `~/.pi/agent/peer-review.json`). The following is the file format, **not** a model recommendation:
 
 ```json
 {
@@ -32,7 +34,7 @@ The user-level file is `<Pi agent directory>/peer-review.json` (normally `~/.pi/
 }
 ```
 
-New settings automatically share callable tools marked read-only by Pi, subject to the exclusions below. Older settings keep their `readOnlyTools` list as an additional limit (no tools if omitted or empty). If a listed tool is unavailable or no longer eligible, review stops and `/peer-review permissions` names it. To switch to automatic sharing, run `/peer-review-settings` and confirm the one-time migration. Declining leaves settings unchanged. To restrict what the reviewer can access, hide tools or disable untrusted MCP servers in Pi. Do not put credentials in this file. A repository cannot opt itself out via a project-local settings file.
+New settings automatically share callable tools marked read-only by Pi, subject to the exclusions below. Older settings keep their `readOnlyTools` list as an additional limit (no tools if omitted or empty). If a listed tool is unavailable or no longer eligible, review stops and `/peer-review permissions` names it. To switch to automatic sharing, open **Read-only tool sharing** in `/peer-review-settings`, confirm the migration, then select **Save**. Ordinary edits leave the legacy allowlist in place. To restrict what the reviewer can access, hide tools or disable untrusted MCP servers in Pi. Do not put credentials in this file. A repository cannot opt itself out via a project-local settings file.
 
 ## Optional: automatic Plan Advisor
 
