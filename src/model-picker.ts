@@ -1,10 +1,15 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
+	decodePrintableKey,
 	Input,
+	type Keybinding,
+	type KeyId,
+	matchesKey,
 	SelectList,
 	type SelectItem,
 	truncateToWidth,
+	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { check } from "./protocol.ts";
 
@@ -18,6 +23,7 @@ type PickerContext = Pick<ExtensionContext, "mode"> & {
 	>;
 };
 const title = "Reviewer model";
+const pageSize = 8;
 const modelKey = (provider: string, id: string) =>
 	JSON.stringify([provider, id]);
 const nextScope = (scope: Scope) =>
@@ -103,9 +109,10 @@ export async function pickReviewerModel(
 				scrollInfo: dim,
 				noMatch: () => dim(emptyMessage(scope)),
 			};
+			let choices: Choice[];
 			const buildList = (preferred = savedKey) => {
-				const choices = matching(scope, search.getValue());
-				const list = new SelectList(choices, 8, listTheme, {
+				choices = matching(scope, search.getValue());
+				const list = new SelectList(choices, pageSize, listTheme, {
 					minPrimaryColumnWidth: 18,
 					maxPrimaryColumnWidth: 56,
 				});
@@ -117,12 +124,18 @@ export async function pickReviewerModel(
 						? preferredIndex
 						: choices.findIndex((choice) => choice.value === savedKey),
 				);
-				list.onSelect = ({ value }) =>
-					done(choices.find((choice) => choice.value === value)?.model);
-				list.onCancel = () => done(undefined);
 				return list;
 			};
 			let list = buildList();
+			const move = (offset: number, wrap: boolean) => {
+				const count = choices.length;
+				if (!count) return;
+				const selected = list.getSelectedItem();
+				const index =
+					choices.findIndex((choice) => choice.value === selected?.value) +
+					offset;
+				list.setSelectedIndex(wrap ? (index + count) % count : index);
+			};
 			return {
 				capturesViewportInput: true,
 				get focused() {
@@ -136,30 +149,49 @@ export async function pickReviewerModel(
 					list.invalidate();
 				},
 				render(width: number) {
-					const scopeKey = kb.getKeys("tui.input.tab").join("/");
+					const selected = list.getSelectedItem();
 					return [
 						accent(title),
-						dim(`${scope} · ${scopeKey}: ${nextScope(scope)}`),
+						dim(`${scope} · tab: ${nextScope(scope)}`),
 						...search.render(width),
 						...list.render(width),
-						dim(
-							`${kb.getKeys("tui.select.confirm")[0]}: select · ${kb.getKeys("tui.select.cancel")[0]}: cancel`,
-						),
+						...(selected
+							? wrapTextWithAnsi(
+									`Selected: ${selected.label}`,
+									Math.max(1, width),
+								).map(dim)
+							: []),
+						dim("enter: select · escape: cancel"),
 					].map((line) => truncateToWidth(line, width, ""));
 				},
 				handleInput(data: string) {
-					if (kb.matches(data, "tui.input.tab")) {
+					// Printable list bindings (e.g. j/k) must remain searchable text.
+					const typing =
+						decodePrintableKey(data) !== undefined || !/\p{Cc}/u.test(data);
+					const key = (binding: Keybinding, fallback: KeyId) =>
+						!typing &&
+						(matchesKey(data, fallback) || kb.matches(data, binding));
+					if (key("tui.input.tab", "tab")) {
 						scope = nextScope(scope);
 						list = buildList(list.getSelectedItem()?.value);
-					} else if (
-						kb.matches(data, "tui.select.up") ||
-						kb.matches(data, "tui.select.down") ||
-						kb.matches(data, "tui.select.pageUp") ||
-						kb.matches(data, "tui.select.pageDown") ||
-						kb.matches(data, "tui.select.confirm") ||
-						kb.matches(data, "tui.select.cancel")
-					) {
-						list.handleInput(data);
+					} else if (key("tui.select.up", "up")) {
+						move(-1, true);
+					} else if (key("tui.select.down", "down")) {
+						move(1, true);
+					} else if (key("tui.select.pageUp", "pageUp")) {
+						move(-pageSize, false);
+					} else if (key("tui.select.pageDown", "pageDown")) {
+						move(pageSize, false);
+					} else if (key("tui.select.confirm", "enter")) {
+						const selected = list.getSelectedItem();
+						const model = choices.find(
+							(choice) => choice.value === selected?.value,
+						)?.model;
+						if (model) done(model);
+						return;
+					} else if (key("tui.select.cancel", "escape")) {
+						done(undefined);
+						return;
 					} else {
 						const previous = search.getValue();
 						search.handleInput(data);

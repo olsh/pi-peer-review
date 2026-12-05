@@ -9,7 +9,8 @@ import type {
 	ExtensionToolContext,
 	ToolInfo,
 } from "@earendil-works/pi-coding-agent";
-import { inherited } from "../src/reviewer.ts";
+import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { inherited, reviewer } from "../src/reviewer.ts";
 const cfg = validate({
 	...defaults,
 	reviewer: { provider: "custom", model: "same-id", thinkingLevel: "off" },
@@ -143,6 +144,44 @@ await test("inherits only callable read-only tools and rechecks permissions at e
 			allow,
 		);
 	assert.deepEqual(capped([]).excluded, names);
+	assert.deepEqual(capped(["schema_lookup", "missing", "bash"]).unavailable, [
+		"missing",
+		"bash",
+	]);
+	const notices: string[] = [];
+	assert.throws(
+		() =>
+			reviewer(
+				ctx,
+				{},
+				fauxProvider().getModel(),
+				validate({
+					reviewer: cfg.reviewer,
+					review: cfg.review,
+					triggers: cfg.triggers,
+					readOnlyTools: ["missing"],
+				}),
+				{
+					root: "",
+					base: "",
+					tip: "",
+					source: "",
+					remote: "",
+					dest: "",
+					old: "",
+					endpoint: "",
+					upstream: false,
+				},
+				new AbortController().signal,
+				(message) => notices.push(message),
+				() => catalog,
+			),
+		/Configured read-only tools unavailable or forbidden: missing/,
+	);
+	assert.match(
+		notices.join("\n"),
+		/Unavailable or forbidden legacy tools: missing/,
+	);
 	assert.deepEqual(
 		capped(["schema_lookup", "bash", "unannotated"]).tools.map((t) => t.name),
 		["schema_lookup"],

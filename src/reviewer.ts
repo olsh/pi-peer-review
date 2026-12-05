@@ -71,7 +71,11 @@ export function inherited(
 			},
 		});
 	}
-	return { tools, excluded };
+	const unavailable =
+		legacyAllowlist?.filter(
+			(name) => !tools.some((tool) => tool.name === name),
+		) ?? [];
+	return { tools, excluded, unavailable };
 }
 export type Resources = Pick<
 	BuildSystemPromptOptions,
@@ -88,7 +92,7 @@ export function reviewer(
 	catalog: ToolCatalog,
 ) {
 	let live: ExtensionToolContext | undefined;
-	const { tools, excluded } = inherited(
+	const { tools, excluded, unavailable } = inherited(
 		ctx,
 		catalog,
 		() => {
@@ -98,7 +102,11 @@ export function reviewer(
 		cfg.readOnlyTools,
 	);
 	notice(
-		`Nested tools shared: ${tools.map((t) => t.name).join(", ") || "none"}. Excluded: ${excluded.join(", ") || "none"}.${cfg.readOnlyTools === undefined ? "" : " Legacy allowlist in effect; use /peer-review-settings to enable automatic sharing."}`,
+		`Nested tools shared: ${tools.map((t) => t.name).join(", ") || "none"}. Excluded: ${excluded.join(", ") || "none"}.${cfg.readOnlyTools === undefined ? "" : " Legacy allowlist in effect; use /peer-review-settings to enable automatic sharing."}${unavailable.length ? ` Unavailable or forbidden legacy tools: ${unavailable.join(", ")}.` : ""}`,
+	);
+	check(
+		!unavailable.length,
+		`Configured read-only tools unavailable or forbidden: ${unavailable.join(", ")}`,
 	);
 	const skillPaths = (resources.skills ?? []).map(
 		({ name, description, filePath, baseDir }) => ({

@@ -10,7 +10,9 @@ import {
 	CURSOR_MARKER,
 	getKeybindings,
 	isFocusable,
+	KeybindingsManager,
 	stripTerminalSequences,
+	TUI_KEYBINDINGS,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { defaults, load } from "../src/config.ts";
@@ -39,7 +41,7 @@ const registry = {
 const saved = { provider: "beta", model: "shared" };
 const unexpected = async () => assert.fail("Unexpected UI call");
 
-async function openPicker(models = registry) {
+async function openPicker(models = registry, bindings = getKeybindings()) {
 	let dialog: Component | undefined;
 	let settled = false;
 	const ui: Pick<ExtensionContext["ui"], "custom" | "input" | "select"> = {
@@ -51,7 +53,7 @@ async function openPicker(models = registry) {
 						{ fg: (_color: string, value: string) => value } as Parameters<
 							typeof factory
 						>[1],
-						getKeybindings() as Parameters<typeof factory>[2],
+						bindings as Parameters<typeof factory>[2],
 						(result) => {
 							settled = true;
 							resolve(result);
@@ -136,6 +138,37 @@ await test("with no connected models, All remains usable and empty results canno
 	assert.ok(picker.render(24).some((line) => line.includes(CURSOR_MARKER)));
 	picker.key("\x1b");
 	assert.equal(await picker.picked, undefined);
+});
+
+await test("long highlighted reviewer IDs are shown and printable list bindings remain searchable", async () => {
+	const prefix = `model-${"x".repeat(80)}`;
+	const models = [
+		...fauxProvider({
+			provider: "paired",
+			models: [
+				{ id: `${prefix}-j`, name: "Same model" },
+				{ id: `${prefix}-k`, name: "Same model" },
+			],
+		}).models,
+	];
+	const keys = new KeybindingsManager(TUI_KEYBINDINGS, {
+		"tui.select.up": "k",
+		"tui.select.down": "j",
+	});
+	const picker = await openPicker(
+		{ getAvailable: () => models, getAll: () => models },
+		keys,
+	);
+	const selected = (width: number) =>
+		picker.screen(width).split("Selected:")[1]?.replace(/\s/g, "");
+	assert.ok(selected(120)?.startsWith(`paired/${prefix}-j`));
+	picker.key("\x1b[B");
+	assert.ok(selected(32)?.startsWith(`paired/${prefix}-k`));
+	picker.key("j");
+	assert.match(picker.screen(32), /> j/);
+	assert.ok(selected(32)?.startsWith(`paired/${prefix}-j`));
+	picker.key("\r");
+	assert.equal(await picker.picked, models[0]);
 });
 
 await test("RPC uses standard dialogs and returns the exact selected model", async () => {

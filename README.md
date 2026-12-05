@@ -31,7 +31,7 @@ The user-level file is `<Pi agent directory>/peer-review.json` (normally `~/.pi/
 }
 ```
 
-New settings automatically share callable tools marked read-only by Pi, subject to the exclusions below. Older settings keep their `readOnlyTools` list as an additional limit (no tools if omitted or empty). To switch to automatic sharing, run `/peer-review-settings` and confirm the one-time migration. Declining leaves settings unchanged. To restrict what the reviewer can access, hide tools or disable untrusted MCP servers in Pi. Do not put credentials in this file. A repository cannot opt itself out via a project-local settings file.
+New settings automatically share callable tools marked read-only by Pi, subject to the exclusions below. Older settings keep their `readOnlyTools` list as an additional limit (no tools if omitted or empty). If a listed tool is unavailable or no longer eligible, review stops and the transcript names it. To switch to automatic sharing, run `/peer-review-settings` and confirm the one-time migration. Declining leaves settings unchanged. To restrict what the reviewer can access, hide tools or disable untrusted MCP servers in Pi. Do not put credentials in this file. A repository cannot opt itself out via a project-local settings file.
 
 ## Use it
 
