@@ -93,6 +93,12 @@ export class Workflow {
 			rounds: this.completed,
 			started: this.round,
 			findings: this.history.length,
+			byPriority: Object.fromEntries(
+				["P0", "P1", "P2", "P3"].map((p) => [
+					p,
+					this.history.filter((f) => f.priority === p).length,
+				]),
+			),
 			confirmed: counts("confirmed"),
 			withdrawn: counts("withdrawn"),
 			disputed: counts("disputed"),
@@ -181,16 +187,17 @@ export class Workflow {
 			const scope = await this.host.snapshot(true);
 			for (const row of report.items) {
 				const f = confirmed.find((f) => f.id === row.id);
-				if (f) f.fix = row.status;
+				if (f && row.status === "failed") f.fix = "failed";
 			}
 			check(
 				report.passed &&
 					this.validated?.tip === scope.tip &&
 					report.head === scope.tip &&
 					scope.tip !== this.scope?.tip &&
-					confirmed.every((f) => f.fix === "fixed"),
+					report.items.every((f) => f.status === "fixed"),
 				"Missing tested fix commit, unsuccessful validation, or failed remediation",
 			);
+			for (const f of confirmed) f.fix = "fixed";
 			this.validations.push(`${this.validated.command}: ${report.validation}`);
 			this.host.note(JSON.stringify(report));
 			this.scope = scope;

@@ -25,7 +25,7 @@ export async function git(
 					GIT_NO_LAZY_FETCH: "1",
 				},
 			})
-		).stdout.trimEnd();
+		).stdout.replace(/\r?\n$/, "");
 	} catch (e) {
 		if (absent && (e as { code: unknown }).code === 1) return "";
 		throw new Error(
@@ -62,7 +62,9 @@ export function intercept(command: string): Intent | "unsupported" | undefined {
 		!/(?:^|[^\w])push\b/i.test(normalized)
 	)
 		return;
-	const m = /^git(?:\.exe)?\s+push(?:\s+([\w./: -]+))?$/i.exec(normalized);
+	const m = /^git(?:\.exe)?[ \t]+push(?:[ \t]+([\w./: \t-]+))?$/i.exec(
+		normalized,
+	);
 	if (!m) return "unsupported";
 	const args = m[1]?.trim().split(/\s+/) ?? [];
 	const upstream = args.includes("-u") || args.includes("--set-upstream");
@@ -140,6 +142,12 @@ export async function scope(
 		!i.src || i.src === source || i.src === name || i.src === "HEAD",
 		"Only the checked-out branch can be remediated",
 	);
+	if (i.src === name)
+		check(
+			(await g(["rev-parse", "--verify", "--symbolic-full-name", name])) ===
+				source,
+			"Ambiguous local source name; use HEAD",
+		);
 	const tracked = await conf(`branch.${name}.remote`);
 	const remote =
 		i.remote ||
@@ -196,7 +204,19 @@ export async function scope(
 		}
 	}
 	await g(["check-ref-format", dest]);
-	const query = await g(["ls-remote", "--refs", "--", endpoint, dest]);
+	const shortDest = i.dst && !i.dst.startsWith("refs/") ? i.dst : undefined;
+	const query = await g([
+		"ls-remote",
+		"--refs",
+		"--",
+		endpoint,
+		dest,
+		...(shortDest ? [`refs/tags/${shortDest}`] : []),
+	]);
+	check(
+		!shortDest || !query.includes(`\trefs/tags/${shortDest}`),
+		"Ambiguous short destination; specify refs/heads/... explicitly",
+	);
 	const old = query.split(/\s/)[0];
 	check(!query || query.split("\t")[1] === dest, "Ambiguous remote result");
 	if (old) await g(["merge-base", "--is-ancestor", old, tip]);
@@ -215,6 +235,19 @@ export const same = (a: Scope, b: Scope, allowTip = false) =>
 		(k) =>
 			(allowTip && k === "tip") || a[k as keyof Scope] === b[k as keyof Scope],
 	);
+export async function changesets(
+	s: Scope,
+	offset: number,
+	signal?: AbortSignal,
+) {
+	const range =
+		s.base === (await emptyTree(s.root)) ? s.tip : `${s.base}..${s.tip}`;
+	return git(
+		s.root,
+		["log", "--format=%H %s", `--skip=${offset}`, "-100", range, "--"],
+		signal,
+	);
+}
 export async function diff(s: Scope, signal?: AbortSignal) {
 	return git(
 		s.root,

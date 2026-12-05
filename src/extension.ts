@@ -198,17 +198,29 @@ export default function extension(pi: ExtensionAPI) {
 		await cancel(ctx, "Session ended");
 		resources = undefined;
 	});
-	const trigger = async (
-		ctx: ExtensionContext,
-		command: string,
-		nested = false,
-	) => {
+	const trigger = async (ctx: ExtensionContext, command: string) => {
 		const i = intercept(command);
-		if (!i) return;
+		const verbs = i
+			? []
+			: Array.from(command.matchAll(/\bgit(?:\.exe)?[ \t]+([\w-]+)/gi), (m) =>
+					m[1].toLowerCase(),
+				);
+		if (!i && !verbs.length) return;
 		try {
 			if (!run && (await load(getAgentDir()))?.triggers.beforePush === false)
 				return;
-			if (i === "unsupported" || nested)
+			if (!i) {
+				const aliases = await git(
+					ctx.cwd,
+					["config", "--name-only", "--get-regexp", "^alias\\."],
+					undefined,
+					true,
+				);
+				if (verbs.some((v) => aliases.split(/\r?\n/).includes("alias." + v)))
+					return "Git aliases are not replayable while pre-push review is enabled; use the explicit Git command.";
+				return;
+			}
+			if (i === "unsupported")
 				throw new Error(
 					"Push blocked: use a standalone git push [remote [branch[:destination]]] from the repository, not a wrapper, compound command, or unsupported flag",
 				);
@@ -223,7 +235,7 @@ export default function extension(pi: ExtensionAPI) {
 			(e.toolName === "bash" || e.toolName === "powershell") &&
 			typeof args.command === "string"
 		) {
-			const reason = await trigger(ctx, args.command, false);
+			const reason = await trigger(ctx, args.command);
 			if (reason) return { block: true, reason };
 		} else if (/(?:^|[_.-])push(?:$|[_.-])/i.test(e.toolName)) {
 			try {
@@ -315,12 +327,17 @@ export default function extension(pi: ExtensionAPI) {
 		name: "peer_review_validate",
 		label: "Validate review fixes",
 		description:
-			"Run appropriate tests via primary bash on the clean committed fix state. Select a test command whose exit status reports success/failure. Do not include secrets.",
-		parameters: Type.Object({ command: Type.String() }),
+			"Run appropriate tests via a primary shell on the clean committed fix state. Select a test command whose exit status reports success/failure. Do not include secrets.",
+		parameters: Type.Object({
+			command: Type.String(),
+			shell: Type.Optional(
+				Type.Union([Type.Literal("bash"), Type.Literal("powershell")]),
+			),
+		}),
 		exposure: "model-only",
-		reachesTools: () => ["bash"],
+		reachesTools: () => ["bash", "powershell"],
 		executionMode: "sequential",
-		execute: (_id, { command }, s, _u, ctx) =>
+		execute: (_id, { command, shell }, s, _u, ctx) =>
 			withRun(ctx, s, async (r, w) => {
 				check(
 					w.phase === "remediate" && !intercept(command),
@@ -328,8 +345,11 @@ export default function extension(pi: ExtensionAPI) {
 				);
 				const before = await w.host.snapshot(true);
 				check(before.tip !== w.scope?.tip, "Commit fixes before validation");
+				const name =
+					shell ??
+					(ctx.tools.some((t) => t.name === "bash") ? "bash" : "powershell");
 				const outcome = await ctx.executeTool(
-					"bash",
+					name,
 					{ command },
 					{ signal: r.controller.signal },
 				);

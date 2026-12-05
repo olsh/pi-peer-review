@@ -1,0 +1,87 @@
+# pi-peer-review
+
+**Same environment. Independent context. Different perspective.** A private Pi package that reviews a committed change, lets its author challenge the reviewer, validates fixes, and can push exactly the reviewed result. No other AI CLI, service, credentials store, Docker, GitHub API or tmux is used by the extension. The Git remote need not be GitHub.
+
+## Install
+
+Requires Pi **1.8.0** APIs, Node 22.19+ (development/CI uses 24), Git on PATH, and an authenticated Pi provider. Supports native Windows, Linux and macOS. On Windows install Git for Windows; WSL isn't needed. The primary needs a callable Pi shell for validating fixes. A reviewer needs no shell.
+
+Give Git read access to the private `olsh/pi-peer-review` repository first (for example, `gh auth login` followed by `gh auth setup-git`, or your Git credential manager). Do not embed a token in a URL. Then use Pi's Git package installer:
+
+```sh
+pi install git:github.com/olsh/pi-peer-review@v0.1.0
+```
+
+Restart Pi or `/reload`. For local development, from the checkout use `npm ci` and `pi install .` (or `pi -e .` for one invocation). Use `pi list` to see the installed source. To uninstall, `pi remove git:github.com/olsh/pi-peer-review@v0.1.0` or `pi remove <local-source>`; restart/reload. Optionally delete `peer-review.json` from the Pi agent directory. There is no registry publication or hook installed by the package.
+
+## Configure once
+
+Run **`/peer-review-settings`**. Pick an exact provider, its model ID, one of that model's supported thinking levels, review/debate limits (1–10), continuation threshold, pre-push toggle and trusted read-only tool names. Use `/login` or configure a Pi custom provider as usual. It is valid for both agents to use the same model. There is no fallback to the primary model or another provider. Without configuration, automatic review is **on** and pushes are **blocked**, not passed through.
+
+The user-level file is `<Pi agent directory>/peer-review.json` (normally `~/.pi/agent/peer-review.json`). Save using the picker; the following is the shape, **not** a model recommendation:
+
+```json
+{
+  "reviewer": { "provider": "openai-codex", "model": "<pick a registered ID>", "thinkingLevel": "high" },
+  "review": { "maxRounds": 3, "maxDebateTurns": 3, "continueThreshold": "P1" },
+  "triggers": { "beforePush": true },
+  "readOnlyTools": []
+}
+```
+
+Read-only tools are *exact Pi tool names*, e.g. `mcp__docs__lookup`, not a server wildcard. Audit their behavior and permissions before adding them. Do not put credentials here. A repository cannot opt itself out via a project-local settings file.
+
+## Use it
+
+| Command | Action |
+| --- | --- |
+| `/peer-review [base]` | Review clean committed HEAD. Use the merge base with the given ref, otherwise the tracking branch, otherwise the empty tree. Fixes are additive commits. Never pushes. |
+| `/peer-review transcript` | Inspect the most recent run's scope, tool exclusions, findings, evidence, counters, fixes and summary in an editor. Closing it does not change the record. |
+| `/peer-review-stop` | Cancel, dispose review state and withhold approval. |
+| `/peer-review retry` | After resolving a failure, clear the session's retry latch. Does **not** approve or execute a push. Retry the original command for a fresh review. |
+| `/peer-review-settings` | Configure the reviewer and policy. |
+
+The primary can call `peer_review` with an optional `base`. `peer_review_exchange` and `peer_review_validate` are model-only workflow tools. Do not call them from another orchestration tool. The status line shows reviewer, round, phase and finding count. The final record includes disposition and fix counts, priority totals, validation evidence, stop reason and push result.
+
+### Automatic push
+
+1. Commit the intended changes, leaving a clean worktree. Have the agent run a standalone `git push` or, for example, `git push -u origin HEAD:refs/heads/topic`.
+2. Pi **blocks the shell call**. That is expected: the extension has captured the intent. Don't retry it. Review proceeds in the original primary conversation, not a replacement author session.
+3. A new reviewer sees the complete net diff, not merely the latest commit. It can inspect the committed files and outgoing commit history. It submits the original Codex verdict. The orchestrator validates it and assigns IDs like `R1F2`.
+4. The primary investigates **every** finding and accepts, challenges or requests evidence. The same reviewer confirms, withdraws or revises. A revision goes back to the author; it isn't silently accepted. Outstanding disagreement at the turn limit is a visible dispute.
+5. The primary remediates all confirmed issues, creates new commits, and runs an appropriate validation command through its normal Pi shell on the final committed state. A successful tool exit, unchanged tree/HEAD and matching structured fix report are required. Test selection and evidence are the author's responsibility; exit zero is not proof of correctness.
+6. **Only continuation** uses the severity threshold. Fixed P0/P1 defects still cause another fresh review at threshold P1 if rounds remain. Withdrawn P1s don't. Confirmed P2/P3s are fixed even when no further round is needed. Disputed findings block push, but do not prevent remediation of other confirmed findings. The final permitted round still debates and fixes; its fixes are explicitly reported as not independently re-reviewed.
+7. On success the extension calls Git directly with an immutable source commit, the one authorized destination, and a compare-and-swap condition. No reusable approval token or second model-issued push exists. A high-priority fix in the last allowed round is not permission to skip tests. On cancellation/error the original push stays blocked. Like any Git client, a disconnect once transmission has started can have an unknown outcome: check the remote before retrying.
+
+### Scope, permission and enforcement boundaries
+
+- Supports a checked-out branch, a named remote and one branch refspec, with optional `-u`/`--set-upstream`. Supports ordinary `simple`, `upstream` and `current` modes subject to unambiguous tracking. For a new branch use an explicit remote and source/destination. A new remote branch is reviewed conservatively from the empty tree. Existing branches compare against the **live destination OID**; fetch before starting if that object isn't present. Every round covers the full base-to-current-tip scope.
+- No force-push, rebase, amend, deletion, tag, wildcard, mirror, multiple destination, multiple push URL, submodule push, shallow repo, or shell pipeline replay. Unsupported visible compound pushes are rejected **as a whole**. Separate a command such as `git commit ... && git push` into two calls. Explicit `refs/heads/...` removes branch/tag ambiguity. A clean index/worktree is required throughout investigation/debate; only linear descendant commits are accepted during remediation.
+- The remote name, push endpoint fingerprint, source/destination refs, base, tip and repository are rechecked. An explicit `--force-with-lease=<ref>:<old>` implements the remote-side equality check **only after** proving the old commit is an ancestor of the exact new OID (or that the branch is new). This cannot authorize a non-fast-forward update. Never use an unconditional force flag. Git config, remotes, hooks, credentials and executables are trusted local infrastructure and must not be modified concurrently with replay. Git hooks still run. `-u` configures tracking after successful transport.
+- Interception is a Pi workflow guard, **not an OS security sandbox or a server-side branch policy**. The extension observes model `bash`/`powershell` tools, nested tool calls through Pi, interactive `!` commands, and rejects recognizable custom push tools and directly visible Git aliases. It does not interpret arbitrary programs, shell aliases, generated scripts/commands, transport APIs or shell escapes. It cannot stop another process, a hostile primary, commands outside Pi or another extension that executes Git directly. Use server-side controls for mandatory organizational enforcement.
+- Each reviewer uses a native in-memory `Agent` and the active model registry. It receives loaded project context and the skill inventory, **not** the primary system prompt, messages, previous rounds or conclusions. The reviewer can list/inspect tracked files at the frozen commit, inspect outgoing commits and read discovered skills. It has no general shell, editor, writer or peer-review controls. It cannot run tests itself. Filesystem writes, deployment and remediation belong to the primary.
+- Native MCP and custom tools are called through the primary's **existing** `ctx.executeTool` capability during reviewer exchanges. No duplicate MCP server is spawned. Only callable, explicitly trusted read-only tools are linked; model-only, opaque, hidden or unavailable tools cannot be cloned. The transcript records the shared/excluded callable names. A configured but unavailable tool aborts review. MCP annotations are hints, not proof: never allowlist a shell, arbitrary interpreter, mutable SQL, general HTTP client or multiplexer. A mislabeled/compromised service can have side effects. Inherited tools can return sensitive data to your selected provider; scope service credentials accordingly.
+- Review is in memory, not a durable background job. Interruption loses approval. The primary's normal Pi messages, tool arguments and nested-call metadata are subject to Pi's usual session storage and provider retention; use `--no-session` when appropriate. Never submit a secret as a validation command, put sensitive evidence in a commit or share a transcript without inspecting it. Inspect repository content before sending it to another provider. No telemetry, transcript files or credentials are written by this extension.
+
+## Troubleshooting
+
+**Push blocked / no reviewer:** select an exact model and supported level. Check authentication in Pi. Invalid/malformed output gets one corrective attempt; repeated schema errors, provider errors, validation failures, unresolved defects or disputes fail closed. Inspect `/peer-review transcript`, resolve the blocker, then `/peer-review retry`.
+
+**Git failure:** inspect `git status`, `git branch -vv`, the intended destination and credentials privately. Fetch missing destination commits rather than rewriting history. If the destination changes, start over. There is a cross-session lock directory `pi-peer-review.lock` in the Git common directory; after a process crash remove it **only** when certain no review owns it. Do not delete a live lock.
+
+**Large change or resource unavailable:** the entire net patch must fit the selected reviewer's context and the 240,000-character transport limit. Oversize input fails; it isn't silently truncated and approved. Split oversized pushes. Binary changes may require a safe inspection tool. Connect the read-only MCP tool in the primary first and verify its exact registered name. If the primary cannot run validation, enable its Bash or PowerShell tool. Low-effort models may need a higher thinking level or better protocol-following model.
+
+## Development
+
+```sh
+npm ci
+npm run hooks:install
+npm run format
+npm run check
+```
+
+`hooks:install` sets **this clone's** `core.hooksPath` to `.githooks`. Inspect existing hook configuration first; if you already have hooks, integrate the two scripts with those hooks instead. The pre-commit hook checks formatting, TypeScript and lint; pre-push also runs tests. Neither hook calls a model. Restore the previous hooks path or `git config --local --unset core.hooksPath` to undo. Runtime installation never changes repository hooks.
+
+`tsc --noEmit`, Biome and type-aware ESLint (`typescript-eslint`, including floating/misused promises and exhaustiveness) run in CI on Ubuntu, Windows and macOS. Tests use temporary working and bare repositories. The SDK test uses actual Pi extension events, retained agent sessions, a stdio MCP server and real Git, **with scripted provider replies**. `npm test` requires no model credentials or model charges.
+
+See [research, architecture and Codex provenance](docs/design.md). `src/protocol.ts` validates wire messages and finding states; `workflow.ts` owns phase transitions; `git.ts` resolves and replays intent; `reviewer.ts` isolates context/tools; `extension.ts` joins these to Pi lifecycle and cancellation. Settings and UI live in `config.ts` and `ui.ts`. [Apache-2.0](LICENSE); the unmodified [Codex rubric](docs/vendor/rubric.md) has its own [upstream notice](docs/vendor/NOTICE).
