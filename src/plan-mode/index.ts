@@ -49,6 +49,7 @@ import {
 } from "./project-tools.ts";
 import {
 	completedSteps,
+	CompletionScanner,
 	extractPlan,
 	markCompletedSteps,
 	type TodoItem,
@@ -159,7 +160,7 @@ function todoText(
 	bold: (text: string) => string,
 	compact = false,
 ) {
-	const heading = /^(\*\*|__)(\S.*?\S|\S)\1(?=\s|$)/.exec(text);
+	const heading = /^(\*\*|__)(\S.*?)\1/.exec(text);
 	if (!heading) return text;
 	return bold(heading[2]) + (compact ? "" : text.slice(heading[0].length));
 }
@@ -177,6 +178,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	let executionMode = false;
 	let todoItems: TodoItem[] = [];
 	let previewDone = new Set<number>();
+	let progressStream: CompletionScanner | undefined;
 	let planning: Planning | undefined;
 	let pendingRefinement: string | undefined;
 	let project: ProjectConsent | undefined;
@@ -561,9 +563,9 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		}
 	}
 
-	// Treat streaming markers as a preview only. A cut-off or failed reply may
-	// contain a marker that is not committed by the completed turn.
-	function previewProgress(ctx: ExtensionContext, text: string) {
+	// Reconcile the live preview against the final assistant text before tools
+	// start. Only turn_end can persist progress.
+	function reconcilePreview(ctx: ExtensionContext, text: string) {
 		const done = completedSteps(text);
 		const next = new Set(
 			todoItems.flatMap(({ step, completed }) =>
@@ -937,7 +939,9 @@ ${progressInstructions}`,
 
 	// Pi's general input hooks can already have transformed text by the time it
 	// reaches us. Only separately forward text from our own Refine dialog.
-	pi.on("message_start", ({ message }) => {
+	pi.on("message_start", ({ message }, ctx) => {
+		if (executionMode && ctx.hasUI && isAssistantMessage(message))
+			progressStream = new CompletionScanner();
 		if (!planModeEnabled || message.role !== "user") return;
 		const text = (
 			typeof message.content === "string"
@@ -980,20 +984,33 @@ ${progressInstructions}`,
 		}
 	}
 
-	pi.on("message_update", ({ message, assistantMessageEvent }, ctx) => {
-		if (!executionMode || !ctx.hasUI || !isAssistantMessage(message)) return;
-		const delta = assistantMessageEvent;
-		if (delta.type === "text_end") {
-			previewProgress(ctx, visibleText(message));
-		} else if (delta.type === "text_delta" && delta.delta.includes("\n")) {
-			// Do not interpret a partial line as a marker (more text may follow it).
-			const text = visibleText(message);
-			previewProgress(ctx, text.slice(0, text.lastIndexOf("\n") + 1));
+	pi.on("message_update", ({ assistantMessageEvent: stream }, ctx) => {
+		if (!executionMode || !progressStream) return;
+		// A text block ends a line even if the provider omitted a trailing newline.
+		const delta =
+			stream.type === "text_delta"
+				? stream.delta
+				: stream.type === "text_end"
+					? "\n"
+					: undefined;
+		if (delta === undefined) return;
+		let changed = false;
+		for (const step of progressStream.push(delta)) {
+			if (
+				!previewDone.has(step) &&
+				todoItems.some((item) => item.step === step && !item.completed)
+			) {
+				previewDone.add(step);
+				changed = true;
+			}
 		}
+		if (changed) updateStatus(ctx);
 	});
 	pi.on("message_end", ({ message }, ctx) => {
-		if (!executionMode || !ctx.hasUI || !isAssistantMessage(message)) return;
-		previewProgress(
+		if (!isAssistantMessage(message)) return;
+		progressStream = undefined;
+		if (!executionMode || !ctx.hasUI) return;
+		reconcilePreview(
 			ctx,
 			["stop", "toolUse"].includes(message.stopReason)
 				? visibleText(message)
@@ -1135,6 +1152,7 @@ ${progressInstructions}`,
 	});
 
 	pi.on("agent_settled", async (event, ctx) => {
+		progressStream = undefined;
 		if (previewDone.size) {
 			previewDone.clear();
 			updateStatus(ctx);

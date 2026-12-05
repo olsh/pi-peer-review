@@ -46,7 +46,7 @@ import {
 	gitTool,
 	handoffTool,
 } from "../src/plan-mode/project-tools.ts";
-import { extractPlan } from "../src/plan-mode/utils.ts";
+import { CompletionScanner, extractPlan } from "../src/plan-mode/utils.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const bundledPlan = fileURLToPath(
@@ -1786,6 +1786,18 @@ await test("plan parsing preserves short steps, exact action text and identifier
 	);
 });
 
+await test("streamed completion markers respect line endings and fences across chunks", () => {
+	const scanner = new CompletionScanner();
+	assert.deepEqual(scanner.push("[DONE:9]"), []);
+	assert.deepEqual(scanner.push(" is only a mention\r\n  ~~"), []);
+	assert.deepEqual(scanner.push("~text\n<!-- [DONE:4] -->\n"), []);
+	assert.deepEqual(scanner.push("  ~~~\n<!-- [DO"), []);
+	assert.deepEqual(scanner.push("NE:7] -->\r"), []);
+	assert.deepEqual(scanner.push("\n[DONE:10]\n[DONE:11]"), [7, 10]);
+	assert.deepEqual(scanner.push("\n"), [11]);
+	assert.deepEqual(scanner.push("\n"), []);
+});
+
 await test("only explicit visible completion markers advance progress, including after resume", async (t) => {
 	const f = await setup(t);
 	await f.session.prompt("/plan");
@@ -1826,7 +1838,7 @@ await test("execution previews progress before tools and shows one UI-only compl
 	f.executeNext();
 	const longStep =
 		"Switch every caller over only after verifying compatibility with the previous schema.";
-	const titledPlan = `Plan:\n1. **Introduce a new schema.** Include migration and rollback notes in the design.\n2. ${longStep}`;
+	const titledPlan = `Plan:\n1. **Introduce a new schema.**: Include **migration and rollback** notes in the design.\n2. ${longStep}`;
 	let streamed = false;
 	let beforeTool = false;
 	let cards = 0;
@@ -1862,7 +1874,7 @@ await test("execution previews progress before tools and shows one UI-only compl
 			assert.match(messages, /<!-- \[DONE:1\] -->/);
 			assert.match(
 				messages,
-				/Include migration and rollback notes in the design/,
+				/Include \*\*migration and rollback\*\* notes in the design/,
 			);
 			return reply(
 				[
@@ -1896,7 +1908,7 @@ await test("execution previews progress before tools and shows one UI-only compl
 	assert.match(lines ?? "", /Plan Complete! ✓/);
 	assert.match(lines ?? "", /☑ 1\. <b>Introduce a new schema\.<\/b>/);
 	assert.match(lines ?? "", /☑ 2\. Switch every caller over/);
-	assert.doesNotMatch(lines ?? "", /Include migration and rollback notes/);
+	assert.doesNotMatch(lines ?? "", /Include|migration and rollback/);
 	const requests: string[] = [];
 	const followUp = (ctx: TranscriptContext) => {
 		requests.push(JSON.stringify(ctx.messages));
