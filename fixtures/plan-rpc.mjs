@@ -37,11 +37,23 @@ primary.setResponses([
 	),
 ]);
 advisor.setResponses([
-	fauxAssistantMessage('{"concerns":["PRIVATE_RPC_CRITIQUE"]}'),
+	fauxAssistantMessage(
+		mode === "print-fail"
+			? "PRIVATE_RPC_INVALID"
+			: '{"concerns":["PRIVATE_RPC_CRITIQUE"]}',
+	),
 ]);
 const modelRuntime = await ModelRuntime.create({ refreshOnCreate: false });
 modelRuntime.registerNativeProvider(primary.provider);
 modelRuntime.registerNativeProvider(advisor.provider);
+await Promise.all(
+	[primary.getModel().provider, advisor.getModel().provider].map((provider) =>
+		modelRuntime.refreshProviderAvailability(
+			provider,
+			new AbortController().signal,
+		),
+	),
+);
 const settingsManager = SettingsManager.inMemory({ retry: { enabled: false } });
 const resourceLoader = new DefaultResourceLoader({
 	cwd,
@@ -72,7 +84,7 @@ const host = {
 		session.dispose();
 	},
 };
-if (mode === "print")
+if (mode === "print" || mode === "print-fail")
 	process.exitCode = await runPrintMode(host, {
 		mode: "text",
 		initialMessage: "Plan my migration",

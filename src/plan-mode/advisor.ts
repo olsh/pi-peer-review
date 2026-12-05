@@ -10,7 +10,7 @@ import { check, obj, string } from "../protocol.ts";
 import { readSettings, writeSettings } from "../settings-file.ts";
 import {
 	PlanningInputLimit,
-	privateReply,
+	advisorReply,
 	within,
 	type RecordUsage,
 } from "./private-planner.ts";
@@ -182,16 +182,15 @@ export async function consultAdvisor(
 		const project = await within(() => guidance(signal, tools), signal);
 		const prompt = JSON.stringify({ ...input, project });
 		if (Buffer.byteLength(prompt) > 75_000) throw new PlanningInputLimit();
-		const { text } = await privateReply(
+		const text = await advisorReply(
 			ctx,
 			model,
 			systemPrompt,
-			[],
 			prompt,
 			tools,
 			signal,
 			record,
-			{ advisor: true, verify },
+			verify,
 		);
 		await verify();
 		const { concerns } = obj(JSON.parse(text));

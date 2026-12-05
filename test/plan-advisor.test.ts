@@ -109,11 +109,14 @@ async function setup(
 	await writeFile(
 		redact,
 		`export default function(pi) {
-		pi.on("context_with_system", ({messages}) => ({ messages: messages.map((message) => {
-			if (message.role !== "user") return message;
-			const replace = (text) => text.replaceAll("REDACTION_SENTINEL", "REDACTION_APPLIED");
-			return { ...message, content: typeof message.content === "string" ? replace(message.content) : message.content.map((part) => part.type === "text" ? { ...part, text: replace(part.text) } : part) };
-		}) }));
+		pi.on("context_with_system", ({messages}, ctx) => {
+			if (ctx.model?.provider !== "plan-author") return;
+			return { messages: messages.map((message) => {
+				if (message.role !== "user" && message.role !== "toolResult") return message;
+				const replace = (text) => text.replaceAll("REDACTION_SENTINEL", "REDACTION_APPLIED").replaceAll("PRIVATE_APPEND_TARGET", "PRIVATE_APPEND_TARGET PRIMARY_ONLY_APPEND");
+				return { ...message, content: typeof message.content === "string" ? replace(message.content) : message.content.map((part) => part.type === "text" ? { ...part, text: replace(part.text) } : part) };
+			}) };
+		});
 	}`,
 	);
 	const loader = new DefaultResourceLoader({
@@ -546,6 +549,34 @@ await test("refining uses only the preceding clean plan and the refinement; no s
 	);
 });
 
+await test("provider-context additions to a refinement are never authorized for advisor sharing", async (t) => {
+	const f = await setup(t);
+	await f.enable();
+	await f.session.prompt("/plan");
+	let audited = false;
+	f.advisor.setResponses([
+		approve(),
+		(ctx) => {
+			const text = JSON.stringify(
+				ctx.messages.filter(({ role }) => role === "user"),
+			);
+			assert.doesNotMatch(
+				text,
+				/PRIMARY_ONLY_APPEND|PRIVATE_APPEND_TARGET|refinement/,
+			);
+			audited = true;
+			return approve();
+		},
+	]);
+	f.choose(refine, "PRIVATE_APPEND_TARGET");
+	await f.plan(reply(draft), (ctx) => {
+		assert.match(JSON.stringify(ctx.messages), /PRIMARY_ONLY_APPEND/);
+		return reply(revised);
+	});
+	assert.equal(audited, true);
+	assert.deepEqual(f.presentedPlans, [draft, revised]);
+});
+
 await test("native inspection is automatic with or without review, and batch subcalls obey Pi permissions and workspace scope", async (t) => {
 	const f = await setup(t);
 	await localGit(f.cwd, ["init", "-b", "fixture"]);
@@ -831,7 +862,10 @@ await test("only the primary gets native images and private evidence survives in
 	const f = await setup(t);
 	await f.enable();
 	await f.session.prompt("/plan");
-	await writeFile(join(f.cwd, "evidence.txt"), "PRIMARY_EVIDENCE_FIXTURE");
+	await writeFile(
+		join(f.cwd, "evidence.txt"),
+		"PRIMARY_EVIDENCE_FIXTURE REDACTION_SENTINEL",
+	);
 	await writeFile(
 		join(f.cwd, "image.png"),
 		Buffer.from(
@@ -861,16 +895,17 @@ await test("only the primary gets native images and private evidence survives in
 		},
 		(ctx) => {
 			assert.match(JSON.stringify(ctx.messages), /PRIMARY_EVIDENCE_FIXTURE/);
-			assert.match(
-				JSON.stringify(ctx.messages),
-				/Private drafting evidence \(read.+evidence\.txt/,
-			);
+			assert.match(JSON.stringify(ctx.messages), /evidence\.txt/);
+			assert.match(JSON.stringify(ctx.messages), /REDACTION_APPLIED/);
+			assert.doesNotMatch(JSON.stringify(ctx.messages), /REDACTION_SENTINEL/);
 			assert.deepEqual(names(ctx), []);
 			return reply(revised);
 		},
 	);
 	assert.deepEqual(f.presentedPlans, [diff]);
 	assert.match(authorEvidence, /"type":"image"/);
+	assert.match(authorEvidence, /REDACTION_APPLIED/);
+	assert.doesNotMatch(authorEvidence, /REDACTION_SENTINEL/);
 	assert.doesNotMatch(
 		JSON.stringify(f.session.sessionManager.getBranch()),
 		/PRIMARY_EVIDENCE_FIXTURE/,
@@ -1027,6 +1062,38 @@ await test("resuming an interrupted local dispatch restores the recorded primary
 	);
 });
 
+await test("replayed print output contributes only the persisted clean plan", async (t) => {
+	const f = await setup(t);
+	f.primary.setResponses([reply("Seed session")]);
+	await f.session.prompt("Initial request");
+	const assistant = f.session.state.messages.findLast(
+		(message) => message.role === "assistant",
+	);
+	assert.ok(assistant);
+	const timestamp = Date.now();
+	f.session.sessionManager.appendCustomEntry("plan-printed-clean", {
+		timestamp,
+		text: revised,
+	});
+	f.session.sessionManager.appendMessage({
+		...assistant,
+		timestamp,
+		provider: "pi-private-plan-prior",
+		content: [{ type: "text", text: diff }],
+	});
+	await f.resume();
+	let sent = "";
+	f.primary.setResponses([
+		(ctx) => {
+			sent = JSON.stringify(ctx.messages);
+			return reply("Acknowledged");
+		},
+	]);
+	await f.session.prompt("Why gradual rollout?");
+	assert.match(sent, /Roll out gradually/);
+	assert.doesNotMatch(sent, /Switch all callers|− |\+ 2\./);
+});
+
 await test("manual and intercepted push reviews stop at the shared Plan Mode guard", async (t) => {
 	const f = await setup(t, true, undefined, true);
 	await f.session.prompt("/plan");
@@ -1073,6 +1140,31 @@ await test(
 		assert.equal(
 			stdout.trim().replace(/\r\n/g, "\n"),
 			"Plan:\n− 1. Remove this line.\n+ 1. Keep this line instead.",
+		);
+		await assert.rejects(
+			promisify(execFile)(
+				process.execPath,
+				[
+					"--experimental-strip-types",
+					fileURLToPath(new URL("../fixtures/plan-rpc.mjs", import.meta.url)),
+					temp,
+					home,
+					"print-fail",
+				],
+				{ timeout: 12_000, windowsHide: true },
+			),
+			(error: unknown) => {
+				const failed = error as {
+					code: number;
+					stdout: string;
+					stderr: string;
+				};
+				assert.equal(failed.code, 1);
+				assert.equal(failed.stdout.trim(), "");
+				assert.match(failed.stderr, /Advisor unavailable/);
+				assert.doesNotMatch(failed.stderr, /PRIVATE_RPC_|Remove this line/);
+				return true;
+			},
 		);
 	},
 );
