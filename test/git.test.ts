@@ -44,6 +44,9 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	await assert.rejects(lock(work));
 	await release();
 	await assert.rejects(scope(work, { upstream: false }));
+	await g("config", "--add", "remote.origin.pushOption", "ci.skip");
+	await assert.rejects(scope(work, intent), /options/);
+	await g("config", "--unset-all", "remote.origin.pushOption");
 	const a = await scope(work, intent);
 	assert.match(await diff(a), /original/);
 	assert.match(await diff(a), /second/);

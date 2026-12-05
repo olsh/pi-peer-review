@@ -165,7 +165,7 @@ export async function scope(
 	check(
 		!(await conf(`remote.${remote}.push`)) &&
 			!(await conf("push.pushOption")) &&
-			!(await conf("remote.pushOption")),
+			!(await conf(`remote.${remote}.pushOption`)),
 		"Configured push refspecs/options unsupported",
 	);
 	for (const k of [
