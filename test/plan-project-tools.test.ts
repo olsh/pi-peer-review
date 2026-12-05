@@ -254,6 +254,6 @@ await test("Git planning inspection reads live changes without running configure
 	);
 	await assert.rejects(
 		scopePath(root, "read", { path: "../outside.txt" }),
-		/outside the approved workspace/,
+		/outside the workspace/,
 	);
 });

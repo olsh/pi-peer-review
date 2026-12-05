@@ -44,10 +44,11 @@ export function eligibleTool(tool: ToolInfo) {
 	// name collisions with native tools, or tools that can reach arbitrary tools.
 	return (
 		tool.exposure === "direct" &&
-		!tool.reachesTools &&
-		((tool.name === gitTool && fromPlanMode(tool)) ||
-			(fileTools.has(tool.name) &&
-				tool.sourceInfo.path === `builtin:${tool.name}`))
+		((tool.name === batchTool && fromPlanMode(tool)) ||
+			(!tool.reachesTools &&
+				((tool.name === gitTool && fromPlanMode(tool)) ||
+					(fileTools.has(tool.name) &&
+						tool.sourceInfo.path === `builtin:${tool.name}`))))
 	);
 }
 
@@ -89,17 +90,17 @@ async function resolveInspectionPath(root: string, cwd: string, path: unknown) {
 	// actually leads before dispatch, just as for links within the workspace.
 	check(
 		relativePath(root, requested) || relativePath(cwd, requested),
-		"Path is outside the approved workspace",
+		"Path is outside the workspace",
 	);
 	let actual: string;
 	try {
 		actual = await realpath(requested);
 	} catch {
-		throw new Error("Path does not exist in the approved workspace");
+		throw new Error("Path does not exist in the workspace");
 	}
 	check(
 		realPathInProject(root, actual) && nativePath(actual),
-		"Resolved path is outside the approved workspace",
+		"Resolved path is outside the workspace",
 	);
 	return actual;
 }
@@ -301,9 +302,7 @@ export async function gitExecutable(
 			// Continue inspecting absolute PATH entries only.
 		}
 	}
-	throw new Error(
-		"No Git executable found on PATH outside the approved workspace",
-	);
+	throw new Error("No Git executable found on PATH outside the workspace");
 }
 
 export async function inspectGit(
@@ -353,7 +352,7 @@ export async function inspectGit(
 	);
 	check(
 		(await realpath(top)) === root,
-		"Git inspection requires the approved workspace to be the repository root",
+		"Git inspection requires the workspace to be the repository root",
 	);
 	const prefix = [`--work-tree=${root}`];
 	if (operation === "status" || operation === "unstaged") {
