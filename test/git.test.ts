@@ -144,8 +144,45 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	);
 	assert.equal(await diff(await scope(shallow, undefined, s, "HEAD")), "");
 
-	// Both parents are common ancestors and they disagree on the diff baseline.
 	const tree = await g("rev-parse", `${b.tip}^{tree}`);
+	const cut = await g(
+		"commit-tree",
+		tree,
+		"-p",
+		divergent.tip,
+		"-m",
+		"hidden parent",
+	);
+	const shallowDest = await g(
+		"commit-tree",
+		tree,
+		"-p",
+		b.tip,
+		"-p",
+		cut,
+		"-m",
+		"shallow destination",
+	);
+	await g("update-ref", "refs/remotes/other/shallow-dest", shallowDest);
+	const hiddenFork = {
+		remote: "other",
+		src: "HEAD",
+		dst: "refs/heads/shallow-dest",
+		upstream: false,
+	};
+	assert.equal((await scope(work, hiddenFork)).base, divergent.tip);
+	const shallowPath = join(work, ".git", "shallow");
+	await writeFile(shallowPath, `${cut}\n`);
+	try {
+		await assert.rejects(
+			scope(work, hiddenFork),
+			/shallow checkout is missing review history/,
+		);
+	} finally {
+		await rm(shallowPath);
+	}
+
+	// Both parents are common ancestors and they disagree on the diff baseline.
 	const left = await g("commit-tree", tree, "-p", b.tip, "-m", "left");
 	const right = await g(
 		"commit-tree",
@@ -186,11 +223,14 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 		}),
 		/Multiple common ancestors/,
 	);
-	// With a chosen diff base, history still excludes both shared parents.
+	// Explicit manual comparison to the left parent includes the other parent.
 	const chosen = await scope(work, undefined, s, left);
-	const exactHistory = { ...chosen, old: theirMerge };
-	assert.equal(await changesets(exactHistory, 0), `${ourMerge} local merge`);
-	assert.equal((await scopeStats(exactHistory)).commits, 1);
+	const commits = (await changesets(chosen, 0)).split("\n");
+	assert.deepEqual(
+		new Set(commits),
+		new Set([`${ourMerge} local merge`, `${right} right`]),
+	);
+	assert.equal((await scopeStats(chosen)).commits, 2);
 	await g("switch", "main");
 
 	await g("config", "push.default", "upstream");

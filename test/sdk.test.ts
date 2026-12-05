@@ -343,6 +343,33 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		await session.prompt("/peer-review transcript");
 		assert.equal(renderPanel(), "");
 		assert.equal(footerStatus, "PR (test) 2/3: P0 1, P1 1");
+
+		await g("switch", "-c", "behind", initial);
+		let attemptedReview = false;
+		peer.setResponses([
+			() => {
+				attemptedReview = true;
+				return verdict();
+			},
+		]);
+		primary.setResponses([
+			call("bash", { command: "git push origin HEAD:refs/heads/reviewed" }),
+			(ctx) => {
+				assert.match(
+					JSON.stringify(ctx),
+					/behind the destination; no pending commits to review/,
+				);
+				return reply("No pending changes.");
+			},
+		]);
+		await session.prompt("Try pushing this behind-only branch");
+		assert.equal(attemptedReview, false);
+		assert.equal(
+			await git(remote, ["rev-parse", "refs/heads/reviewed"]),
+			final,
+		);
+		await g("switch", "main");
+
 		primary.setResponses([
 			() => {
 				assert.equal(footerStatus, undefined);
@@ -490,7 +517,10 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		await g("config", "remote.origin.pushOption", "ci.skip");
 		primary.setResponses([
 			call("bash", { command: "git push origin HEAD:refs/heads/release" }),
-			exchange({}),
+			async () => {
+				await g("config", "--unset", "remote.origin.pushOption");
+				return exchange({});
+			},
 			reply("Reviewed without pushing."),
 		]);
 		let reviewedWithoutPushPlan = false;
@@ -510,7 +540,6 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			/Automatic push does not support configured push options/,
 		);
 		assert.equal(await git(remote, ["rev-parse", "refs/heads/release"]), final);
-		await g("config", "--unset", "remote.origin.pushOption");
 		await g("branch", "--set-upstream-to=origin/reviewed");
 
 		primary.setResponses([

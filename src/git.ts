@@ -179,9 +179,13 @@ async function reviewBase(
 			"The shallow checkout is missing review history. Deepen it or choose a local base with complete outgoing history.";
 		check(!ref || fork, message);
 		const outgoing = new Set(
-			(await localGit(root, ["rev-list", range(ref, tip), "--"], signal)).split(
-				/\r?\n/,
-			),
+			(
+				await localGit(
+					root,
+					["rev-list", ref ? `${ref}...${tip}` : tip, "--"],
+					signal,
+				)
+			).split(/\r?\n/),
 		);
 		check(
 			!boundaries
@@ -406,15 +410,7 @@ export async function scopeStats(s: Scope, signal?: AbortSignal) {
 	}
 	return { commits: Number(count), files: rows.length, added, deleted };
 }
-export async function replay(s: Scope, i: Intent, signal: AbortSignal) {
-	check(
-		same(s, await scope(s.root, i, signal)),
-		"Outgoing state changed before push",
-	);
-	check(
-		!s.old || s.base === s.old,
-		"Review finished, but this push would not fast-forward. Update your branch before pushing; nothing was pushed.",
-	);
+export async function checkTransport(s: Scope, signal: AbortSignal) {
 	check(
 		(await localGit(
 			s.root,
@@ -438,6 +434,18 @@ export async function replay(s: Scope, i: Intent, signal: AbortSignal) {
 		const v = await conf(k);
 		check(!v || ["no", "false", "off", "0"].includes(v), `Unsupported ${k}`);
 	}
+}
+
+export async function replay(s: Scope, i: Intent, signal: AbortSignal) {
+	check(
+		same(s, await scope(s.root, i, signal)),
+		"Outgoing state changed before push",
+	);
+	check(
+		!s.old || s.base === s.old,
+		"Review finished, but this push would not fast-forward. Update your branch before pushing; nothing was pushed.",
+	);
+	await checkTransport(s, signal);
 	signal.throwIfAborted();
 	// If old exists it is the reviewed merge base, so the lease only guards against races.
 	// An immutable source OID also prevents a concurrent local commit from hitching a ride.

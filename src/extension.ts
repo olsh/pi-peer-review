@@ -7,6 +7,7 @@ import {
 import { Type } from "typebox";
 import { defaults, load, modelFor, type TranscriptLogLevel } from "./config.ts";
 import {
+	checkTransport,
 	diff,
 	localGit as git,
 	intercept,
@@ -136,16 +137,24 @@ export default function extension(pi: ExtensionAPI) {
 				intent ? "Preparing pre-push review…" : "Preparing manual review…",
 				"debug",
 			);
-			if (cfg.ui?.autoShowTranscript) view.show(ctx);
 			r.release = await lock(ctx.cwd);
 			const initial = await scope(ctx.cwd, intent, signal, base);
-			if (intent && !intent.upstream && initial.old === initial.tip) {
-				const unchanged =
-					"Local remote-tracking ref already matches HEAD; nothing outgoing. Fetch if the ref is stale.";
-				record(r, "Result", unchanged);
+			const behind =
+				initial.base === initial.tip && initial.old !== initial.tip;
+			if (
+				intent &&
+				(behind || (!intent.upstream && initial.old === initial.tip))
+			) {
+				const message = behind
+					? "Local branch is behind the destination; no pending commits to review. Update your branch before pushing."
+					: "Local remote-tracking ref already matches HEAD; nothing outgoing. Fetch if the ref is stale.";
+				record(r, "Result", message);
 				await close(ctx, r);
-				return unchanged;
+				return message;
 			}
+			const transportError =
+				intent && (await checkTransport(initial, signal).catch(error));
+			if (cfg.ui?.autoShowTranscript) view.show(ctx);
 			const model = await modelFor(ctx, cfg);
 			signal.throwIfAborted();
 			const snapshot: Workflow["host"]["snapshot"] = async (mode) => {
@@ -254,10 +263,14 @@ export default function extension(pi: ExtensionAPI) {
 					);
 					return patch;
 				},
-				finish: (s) =>
-					intent
-						? replay(s, intent, signal)
-						: Promise.resolve("manual; no push requested"),
+				async finish(s) {
+					if (!intent) return "manual; no push requested";
+					if (transportError) {
+						failedThisTurn = true;
+						return `not attempted · ${transportError}`;
+					}
+					return replay(s, intent, signal);
+				},
 				note: (event) => {
 					if (r.transcriptRun === transcript.runId)
 						transcript.workflow(event, modelLabel(r.live?.model));
