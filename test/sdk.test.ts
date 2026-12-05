@@ -482,9 +482,14 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		const push = call("bash", {
 			command: "git push origin HEAD:refs/heads/reviewed",
 		});
+		// The upstream is up to date, but the explicit push destination is behind.
+		await g("push", "origin", "HEAD:refs/heads/up-to-date");
+		await g("branch", "--set-upstream-to=origin/up-to-date");
+		await git(remote, ["update-ref", "refs/heads/release", final]);
+		await g("fetch", "origin");
 		await g("config", "remote.origin.pushOption", "ci.skip");
 		primary.setResponses([
-			push,
+			call("bash", { command: "git push origin HEAD:refs/heads/release" }),
 			exchange({}),
 			reply("Reviewed without pushing."),
 		]);
@@ -502,13 +507,11 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		assert.equal(reviewedWithoutPushPlan, true);
 		assert.match(
 			notifications.at(-1) ?? "",
-			/completed[\s\S]+Push: not attempted[\s\S]+Configured push refspecs\/options unsupported/,
+			/Automatic push does not support configured push options/,
 		);
-		assert.equal(
-			await git(remote, ["rev-parse", "refs/heads/reviewed"]),
-			final,
-		);
+		assert.equal(await git(remote, ["rev-parse", "refs/heads/release"]), final);
 		await g("config", "--unset", "remote.origin.pushOption");
+		await g("branch", "--set-upstream-to=origin/reviewed");
 
 		primary.setResponses([
 			push,

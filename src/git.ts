@@ -137,8 +137,7 @@ async function pushEndpoint(
 		["remote", "get-url", "--push", "--all", remote],
 		signal,
 	);
-	check(endpoint && !/[\r\n]/.test(endpoint), "Multiple push URLs unsupported");
-	return endpoint;
+	return endpoint && !/[\r\n]/.test(endpoint) ? fingerprint(endpoint) : "";
 }
 async function emptyTree(cwd: string, signal?: AbortSignal) {
 	return (await localGit(
@@ -158,6 +157,15 @@ async function reviewBase(
 ) {
 	const fork =
 		ref && (await localGit(root, ["merge-base", ref, tip], signal, true));
+	if (ref && !fork)
+		check(
+			(await localGit(
+				root,
+				["rev-parse", "--is-shallow-repository"],
+				signal,
+			)) === "false",
+			"Cannot find the review base in this shallow checkout. Deepen it or choose a known local base.",
+		);
 	return fork || (await emptyTree(root, signal));
 }
 export async function scope(
@@ -198,7 +206,11 @@ export async function scope(
 				)
 			: "";
 		check(!manualBase || oid, "Review base not found in this checkout");
-		return { ...common, base: await reviewBase(root, tip, oid, signal) };
+		return {
+			...common,
+			old: oid,
+			base: await reviewBase(root, tip, oid, signal),
+		};
 	}
 	check(
 		!i.dst || i.dst.startsWith("refs/heads/"),
@@ -228,20 +240,14 @@ export async function scope(
 	);
 	const endpoint = await pushEndpoint(root, remote, signal);
 	check(
-		!(await conf(`remote.${remote}.push`)) &&
-			!(await conf("push.pushOption")) &&
-			!(await conf(`remote.${remote}.pushOption`)),
-		"Configured push refspecs/options unsupported",
+		i.src || !(await conf(`remote.${remote}.push`)),
+		"Specify one branch explicitly when the remote has configured push refspecs",
 	);
-	for (const k of [
-		`remote.${remote}.mirror`,
-		"push.followTags",
-		"push.recurseSubmodules",
-		"submodule.recurse",
-	]) {
-		const v = await conf(k);
-		check(!v || ["no", "false", "off", "0"].includes(v), `Unsupported ${k}`);
-	}
+	const mirror = await conf(`remote.${remote}.mirror`);
+	check(
+		!mirror || ["no", "false", "off", "0"].includes(mirror),
+		"A mirror push does not select one review branch",
+	);
 	const merge = await conf(`branch.${name}.merge`);
 	let dest = i.dst || source;
 	if (!i.src) {
@@ -283,7 +289,7 @@ export async function scope(
 		dest,
 		old,
 		base: await reviewBase(root, tip, old, signal),
-		endpoint: fingerprint(endpoint),
+		endpoint,
 		upstream: i.upstream,
 	};
 }
@@ -292,18 +298,16 @@ export const same = (a: Scope, b: Scope, allowTip = false) =>
 		(k) =>
 			(allowTip && k === "tip") || a[k as keyof Scope] === b[k as keyof Scope],
 	);
-const commitRange = async (s: Scope, signal?: AbortSignal) =>
-	s.base === (await emptyTree(s.root, signal)) ? s.tip : `${s.base}..${s.tip}`;
+const commitRange = (s: Scope) => (s.old ? `${s.old}..${s.tip}` : s.tip);
 
 export async function changesets(
 	s: Scope,
 	offset: number,
 	signal?: AbortSignal,
 ) {
-	const range = await commitRange(s, signal);
 	return localGit(
 		s.root,
-		["log", "--format=%H %s", `--skip=${offset}`, "-100", range, "--"],
+		["log", "--format=%H %s", `--skip=${offset}`, "-100", commitRange(s), "--"],
 		signal,
 	);
 }
@@ -352,9 +356,7 @@ export const diff = (s: Scope, signal?: AbortSignal) =>
 
 export async function scopeStats(s: Scope, signal?: AbortSignal) {
 	const [count, numstat] = await Promise.all([
-		commitRange(s, signal).then((range) =>
-			localGit(s.root, ["rev-list", "--count", range, "--"], signal),
-		),
+		localGit(s.root, ["rev-list", "--count", commitRange(s), "--"], signal),
 		committedDiff(s, ["--numstat"], signal),
 	]);
 	const rows = numstat ? numstat.split("\n") : [];
@@ -385,6 +387,21 @@ export async function replay(s: Scope, i: Intent, signal: AbortSignal) {
 		)) === "false",
 		"Review finished, but a shallow checkout cannot authorize an automatic push.",
 	);
+	check(s.endpoint, "Automatic push requires exactly one push URL");
+	const conf = (k: string) => config(s.root, k, signal);
+	check(
+		!(await conf("push.pushOption")) &&
+			!(await conf(`remote.${s.remote}.pushOption`)),
+		"Automatic push does not support configured push options",
+	);
+	for (const k of [
+		"push.followTags",
+		"push.recurseSubmodules",
+		"submodule.recurse",
+	]) {
+		const v = await conf(k);
+		check(!v || ["no", "false", "off", "0"].includes(v), `Unsupported ${k}`);
+	}
 	signal.throwIfAborted();
 	// If old exists it is the reviewed merge base, so the lease only guards against races.
 	// An immutable source OID also prevents a concurrent local commit from hitching a ride.

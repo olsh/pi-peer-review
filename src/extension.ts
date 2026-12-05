@@ -138,24 +138,8 @@ export default function extension(pi: ExtensionAPI) {
 			);
 			if (cfg.ui?.autoShowTranscript) view.show(ctx);
 			r.release = await lock(ctx.cwd);
-			let pushUnavailable: string | undefined;
-			const planned =
-				intent &&
-				(await scope(ctx.cwd, intent, signal).catch((e: unknown) => {
-					signal.throwIfAborted();
-					pushUnavailable = error(e);
-					failedThisTurn = true;
-					record(
-						r,
-						"Push",
-						`Automatic push unavailable; reviewing locally. ${pushUnavailable}`,
-					);
-					return undefined;
-				}));
-			const pushIntent = planned ? intent : undefined;
-			const initial =
-				planned ?? (await scope(ctx.cwd, undefined, signal, base));
-			if (pushIntent && !pushIntent.upstream && initial.old === initial.tip) {
+			const initial = await scope(ctx.cwd, intent, signal, base);
+			if (intent && !intent.upstream && initial.old === initial.tip) {
 				const unchanged =
 					"Local remote-tracking ref already matches HEAD; nothing outgoing. Fetch if the ref is stale.";
 				record(r, "Result", unchanged);
@@ -166,7 +150,7 @@ export default function extension(pi: ExtensionAPI) {
 			signal.throwIfAborted();
 			const snapshot: Workflow["host"]["snapshot"] = async (mode) => {
 				const previous = r.wf?.scope ?? initial;
-				const now = await scope(ctx.cwd, pushIntent, signal, base);
+				const now = await scope(ctx.cwd, intent, signal, base);
 				const allowFix = mode === "fix";
 				if (mode === "before-fix" || allowFix)
 					check(
@@ -265,19 +249,15 @@ export default function extension(pi: ExtensionAPI) {
 					record(
 						r,
 						"Git scope",
-						`${s.root}\n${s.base}..${s.tip}\n${s.source} → ${pushIntent ? `${s.remote}/${s.dest}` : "local review only"}`,
+						`${s.root}\n${s.base}..${s.tip}\n${s.source} → ${intent ? `${s.remote}/${s.dest}` : "manual review only"}`,
 						"debug",
 					);
 					return patch;
 				},
 				finish: (s) =>
-					pushIntent
-						? replay(s, pushIntent, signal)
-						: Promise.resolve(
-								pushUnavailable
-									? `not attempted · ${pushUnavailable}`
-									: "manual; no push requested",
-							),
+					intent
+						? replay(s, intent, signal)
+						: Promise.resolve("manual; no push requested"),
 				note: (event) => {
 					if (r.transcriptRun === transcript.runId)
 						transcript.workflow(event, modelLabel(r.live?.model));

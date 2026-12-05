@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import {
 	git,
 	localGit,
+	changesets,
 	scope,
 	scopeStats,
 	lock,
@@ -49,11 +50,16 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	await release();
 	await assert.rejects(scope(work, { upstream: false }));
 	await assert.rejects(
+		scope(work, { ...intent, src: "other" }),
+		/checked-out branch/,
+	);
+	await assert.rejects(
 		scope(work, { ...intent, dst: "reviewed" }),
 		/explicit refs\/heads/,
 	);
+	const s = new AbortController().signal;
 	await g("config", "--add", "remote.origin.pushOption", "ci.skip");
-	await assert.rejects(scope(work, intent), /options/);
+	await assert.rejects(replay(await scope(work, intent), intent, s), /options/);
 	await g("config", "--unset-all", "remote.origin.pushOption");
 	const a = await scope(work, intent);
 	assert.match(await diff(a), /original/);
@@ -68,7 +74,6 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	const b = await scope(work, intent);
 	assert.equal(same(a, b), false);
 	assert.equal(same(a, b, true), true);
-	const s = new AbortController().signal;
 	await assert.rejects(replay(a, intent, s));
 	await assert.rejects(replay(b, { ...intent, dst: "refs/heads/other" }, s));
 	await g("remote", "add", "other", remote);
@@ -113,6 +118,56 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 		/would not fast-forward/,
 	);
 	assert.equal(await git(remote, ["rev-parse", divergent.dest]), divergent.old);
+	const shallow = join(dir, "shallow");
+	await git(dir, [
+		"clone",
+		"--depth=1",
+		"--no-single-branch",
+		"--branch",
+		"reviewed",
+		pathToFileURL(remote).href,
+		shallow,
+	]);
+	await assert.rejects(
+		scope(shallow, undefined, s, "origin/diverged"),
+		/review base in this shallow checkout/,
+	);
+
+	// Both parents are common ancestors. Only this branch's merge is outgoing.
+	const tree = await g("rev-parse", `${b.tip}^{tree}`);
+	const left = await g("commit-tree", tree, "-p", b.tip, "-m", "left");
+	const right = await g("commit-tree", tree, "-p", b.tip, "-m", "right");
+	const ourMerge = await g(
+		"commit-tree",
+		tree,
+		"-p",
+		left,
+		"-p",
+		right,
+		"-m",
+		"local merge",
+	);
+	const theirMerge = await g(
+		"commit-tree",
+		tree,
+		"-p",
+		right,
+		"-p",
+		left,
+		"-m",
+		"other merge",
+	);
+	await g("update-ref", "refs/heads/crisscross", ourMerge);
+	await g("update-ref", "refs/remotes/other/crisscross", theirMerge);
+	await g("switch", "crisscross");
+	const crisscross = await scope(work, {
+		remote: "other",
+		src: "HEAD",
+		upstream: false,
+	});
+	assert.equal(await changesets(crisscross, 0), `${ourMerge} local merge`);
+	assert.equal((await scopeStats(crisscross)).commits, 1);
+	await g("switch", "main");
 
 	await g("config", "push.default", "upstream");
 	const c = await scope(work, { upstream: false });
