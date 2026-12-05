@@ -24,6 +24,7 @@ import { transcriptView } from "../src/transcript-view.ts";
 
 await test("transcript replaces provisional text with validated evidence, sanitizes, bounds, and resets", () => {
 	const transcript = new Transcript();
+	transcript.configure("debug", "provider/model");
 	const stop = transcript.subscribe(() => {
 		throw new Error("display disconnected");
 	});
@@ -46,7 +47,7 @@ await test("transcript replaces provisional text with validated evidence, saniti
 	});
 	assert.match(
 		transcript.snapshot(),
-		/Reviewer · Round 1\nNo findings\.\nVerified the patch/,
+		/Reviewer \(provider\/model\) · Round 1\nNo findings\.\nVerified the patch/,
 	);
 	assert.doesNotMatch(transcript.snapshot(), /provisional/);
 	transcript.activity({ type: "tool-start", name: "files" });
@@ -74,9 +75,55 @@ await test("transcript replaces provisional text with validated evidence, saniti
 	);
 });
 
+await test("info keeps discussion and disputes without tool activity or raw replies", () => {
+	const transcript = new Transcript();
+	transcript.configure("info", "provider/reviewer-model");
+	transcript.add("Scope · Round 1", "3 commits, 5 files, +756/-123");
+	transcript.setPermissions("Excluded: bash");
+	transcript.workflow({ type: "status", text: "Preparing the round" });
+	transcript.workflow({ type: "reviewer-retry", round: 1 });
+	for (let i = 0; i < 250; i++) {
+		transcript.activity({ type: "tool-start", name: "history" });
+		transcript.activity({ type: "tool-end", name: "history", failed: true });
+	}
+	transcript.activity({ type: "text", delta: "RAW REVIEWER JSON" });
+	assert.equal(transcript.preview, undefined);
+	assert.equal(transcript.dropped, 0);
+	assert.equal(transcript.permissionSnapshot(), "Excluded: bash");
+
+	transcript.workflow(
+		{
+			type: "author",
+			round: 1,
+			items: [
+				{ id: "R1F1", decision: "challenge", evidence: "Read the caller." },
+			],
+		},
+		"provider/author-model",
+	);
+	transcript.workflow({
+		type: "reviewer",
+		round: 1,
+		items: [
+			{ id: "R1F1", decision: "confirm", evidence: "Checked the caller." },
+		],
+	});
+	transcript.workflow({ type: "dispute", ids: ["R1F1"] });
+	assert.equal(
+		transcript.snapshot(),
+		[
+			"Scope · Round 1\n3 commits, 5 files, +756/-123",
+			"Author (provider/author-model) · Round 1\nR1F1 · challenge\nRead the caller.",
+			"Reviewer (provider/reviewer-model) · Round 1\nR1F1 · confirm\nChecked the caller.",
+			"Dispute\nUnresolved disputes: R1F1. Push is blocked.",
+		].join("\n\n"),
+	);
+});
+
 for (const Tui of [TuiMainScreen, TuiAltScreen]) {
 	await test(`${Tui.name}: scripted live overlay redraws, pauses, follows, and restores focus`, async () => {
 		const transcript = new Transcript();
+		transcript.configure("debug", "test/reviewer");
 		const view = transcriptView(transcript);
 		const peer = fauxProvider({
 			tokensPerSecond: 200,
@@ -157,9 +204,10 @@ for (const Tui of [TuiMainScreen, TuiAltScreen]) {
 					void Promise.resolve(
 						factory(
 							tui,
-							{ fg: (_color: string, text: string) => text } as Parameters<
-								typeof factory
-							>[1],
+							{
+								fg: (color: string, text: string) =>
+									`\x1b[${color === "success" ? 32 : color === "accent" ? 36 : 90}m${text}\x1b[0m`,
+							} as Parameters<typeof factory>[1],
 							getKeybindings() as Parameters<typeof factory>[2],
 							(value) => {
 								dismiss();
@@ -202,9 +250,13 @@ for (const Tui of [TuiMainScreen, TuiAltScreen]) {
 			input(data);
 		};
 		try {
-			for (let i = 0; i < 10; i++) transcript.add("Author", `Word ${i} 界😀`);
+			for (let i = 0; i < 10; i++)
+				transcript.add("Author (test/author)", `Word ${i} 界😀`, {
+					role: "author",
+				});
 			await view.toggle(ctx);
 			assert.match(screen(), /Word 9/);
+			assert.ok(output.includes("\x1b[32mAuthor (test/author)"));
 			assert.doesNotMatch(output, /Word 0/);
 			key("\x1b[H");
 			assert.match(screen(), /Paused[\s\S]+Word 0/);
@@ -221,6 +273,7 @@ for (const Tui of [TuiMainScreen, TuiAltScreen]) {
 			assert.doesNotMatch(screen(), /new live reply/);
 			key("\x1b[F");
 			assert.match(screen(), /Following[\s\S]+new live reply/);
+			assert.ok(output.includes("\x1b[36mReviewer (test/reviewer)"));
 			await finished;
 			height = 8;
 			assert.match(screen(), /Following[\s\S]+new live reply/);

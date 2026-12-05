@@ -5,7 +5,7 @@ import {
 	type ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { load, modelFor } from "./config.ts";
+import { defaults, load, modelFor, type TranscriptLogLevel } from "./config.ts";
 import {
 	diff,
 	git,
@@ -14,6 +14,7 @@ import {
 	replay,
 	same,
 	scope,
+	scopeStats,
 	type Intent,
 	type Scope,
 } from "./git.ts";
@@ -26,6 +27,9 @@ import { transcriptShortcut, transcriptView } from "./transcript-view.ts";
 const error = (e: unknown) =>
 	e instanceof Error ? e.message : "Peer review failed";
 const statusKey = "peer-review";
+const modelLabel = (model: ExtensionContext["model"]) =>
+	model ? `${model.provider}/${model.id}` : undefined;
+const count = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
 type Run = {
 	controller: AbortController;
 	busy: boolean;
@@ -42,8 +46,14 @@ export default function extension(pi: ExtensionAPI) {
 		latch = "";
 	const transcript = new Transcript();
 	const view = transcriptView(transcript);
-	const record = (r: Run, label: string, text: string) => {
-		if (r.transcriptRun === transcript.runId) transcript.add(label, text);
+	const record = (
+		r: Run,
+		label: string,
+		text: string,
+		level?: TranscriptLogLevel,
+	) => {
+		if (r.transcriptRun === transcript.runId)
+			transcript.add(label, text, { level });
 	};
 	const status = (ctx: ExtensionContext, w: Workflow) => {
 		const counts = Object.entries(w.summary().byPriority)
@@ -61,7 +71,7 @@ export default function extension(pi: ExtensionAPI) {
 			latch = reason;
 			if (r.wf && r.wf.phase !== "failed") r.wf.fail(reason);
 			if (!r.wf)
-				record(r, "Review status", `Failed · ${reason}\nPush: not authorized`);
+				record(r, "Result", `Failed · ${reason}\nPush: not authorized`);
 		}
 		if (r.wf?.phase === "failed") latch = r.wf.stopReason;
 		r.wf?.dispose();
@@ -71,9 +81,12 @@ export default function extension(pi: ExtensionAPI) {
 		} finally {
 			run = undefined;
 			if (r.wf && r.transcriptRun === transcript.runId) status(ctx, r.wf);
-			const summary = r.wf
-				? JSON.stringify(r.wf.summary())
-				: reason || "Review ended";
+			const result = r.wf?.summary();
+			const summary = latch
+				? `Peer review failed · ${latch}`
+				: result
+					? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed · Push: ${result.push}`
+					: "Review ended";
 			ctx.ui.notify(summary, latch ? "warning" : "info");
 		}
 	}
@@ -101,33 +114,33 @@ export default function extension(pi: ExtensionAPI) {
 			transcriptRun: transcript.runId,
 		};
 		run = r;
-		record(
-			r,
-			"Review status",
-			intent ? "Preparing pre-push review…" : "Preparing manual review…",
-		);
 		const signal = r.controller.signal;
 		try {
 			const cfg = await load(getAgentDir());
 			check(cfg, "Select a reviewer in /peer-review-settings first");
 			signal.throwIfAborted();
+			transcript.configure(
+				cfg.ui?.logLevel ?? defaults.ui.logLevel,
+				`${cfg.reviewer.provider}/${cfg.reviewer.model}`,
+			);
+			record(
+				r,
+				"Review status",
+				intent ? "Preparing pre-push review…" : "Preparing manual review…",
+				"debug",
+			);
 			if (cfg.ui?.autoShowTranscript) view.show(ctx);
 			r.release = await lock(ctx.cwd);
 			const initial = await scope(ctx.cwd, intent, signal, base);
 			if (intent && !intent.upstream && initial.old === initial.tip) {
 				const unchanged =
 					"Destination already at local commit; nothing to review or push";
-				record(r, "Review status", unchanged);
+				record(r, "Result", unchanged);
 				await close(ctx, r);
 				return unchanged;
 			}
 			const model = await modelFor(ctx, cfg);
 			signal.throwIfAborted();
-			record(
-				r,
-				"Scope",
-				`${initial.root}\n${initial.base}..${initial.tip}\n${initial.source} → ${intent ? `${initial.remote}/${initial.dest}` : "manual review only"}`,
-			);
 			const snapshot = async (allowFix: boolean) => {
 				const previous = r.wf?.scope ?? initial;
 				const now = await scope(ctx.cwd, intent, signal, base);
@@ -170,10 +183,6 @@ export default function extension(pi: ExtensionAPI) {
 						(text) => {
 							if (r.transcriptRun !== transcript.runId) return;
 							transcript.setPermissions(text);
-							ctx.ui.notify(
-								"Reviewer tool permissions available in /peer-review permissions",
-								"info",
-							);
 						},
 						() => pi.getAllTools(),
 						(event) => {
@@ -184,13 +193,34 @@ export default function extension(pi: ExtensionAPI) {
 					r.agent.bind(r.live);
 					return r.agent;
 				},
-				patch: (diffScope) => diff(diffScope, signal),
+				async patch(s, round) {
+					const [patch, stats] = await Promise.all([
+						diff(s, signal),
+						scopeStats(s, signal).catch(() => undefined),
+					]);
+					signal.throwIfAborted();
+					record(
+						r,
+						`Scope · Round ${round}`,
+						stats
+							? `${count(stats.commits, "commit")}, ${count(stats.files, "file")}, +${stats.added}/-${stats.deleted}`
+							: `Change counts unavailable (${s.base.slice(0, 12)}..${s.tip.slice(0, 12)})`,
+					);
+					record(
+						r,
+						"Git scope",
+						`${s.root}\n${s.base}..${s.tip}\n${s.source} → ${intent ? `${s.remote}/${s.dest}` : "manual review only"}`,
+						"debug",
+					);
+					return patch;
+				},
 				finish: (s) =>
 					intent
 						? replay(s, intent, signal)
 						: Promise.resolve("manual; no push requested"),
 				note: (event) => {
-					if (r.transcriptRun === transcript.runId) transcript.workflow(event);
+					if (r.transcriptRun === transcript.runId)
+						transcript.workflow(event, modelLabel(r.live?.model));
 				},
 			});
 			status(ctx, r.wf);
@@ -399,7 +429,7 @@ export default function extension(pi: ExtensionAPI) {
 				const name =
 					shell ??
 					(ctx.tools.some((t) => t.name === "bash") ? "bash" : "powershell");
-				record(r, "Validation", `Running tests on ${before.tip}…`);
+				record(r, "Validation", `Running tests on ${before.tip}…`, "debug");
 				try {
 					const outcome = await ctx.executeTool(
 						name,
@@ -412,11 +442,11 @@ export default function extension(pi: ExtensionAPI) {
 						"Git state changed during tests",
 					);
 				} catch (e) {
-					record(r, "Validation", `Failed · ${error(e)}`);
+					record(r, "Validation", `Failed · ${error(e)}`, "debug");
 					throw e;
 				}
 				w.validated = { tip: before.tip, command };
-				record(r, "Validation", `Tests passed on ${before.tip}.`);
+				record(r, "Validation", `Tests passed on ${before.tip}.`, "debug");
 				return `Validation succeeded on ${before.tip}. Submit FIX_RESULT.`;
 			}),
 	});

@@ -216,6 +216,7 @@ await test("legacy permission caps remain until confirmed; settings no longer pr
 	let cancel = true;
 	let approve = false;
 	let confirmations = 0;
+	let expectedLevel = "info";
 	const ctx = {
 		hasUI: true,
 		mode: "rpc",
@@ -234,6 +235,11 @@ await test("legacy permission caps remain until confirmed; settings no longer pr
 				if (title === "Reviewer model" && cancel) return undefined;
 				if (title === "Automatic pre-push review") return "disabled";
 				if (title === "Auto-show live transcript (terminal)") return "enabled";
+				if (title === "Transcript log level") {
+					assert.equal(choices[0], expectedLevel);
+					assert.equal(choices.length, 2);
+					return "debug";
+				}
 				return choices[0];
 			},
 			notify: (message: string) =>
@@ -254,6 +260,8 @@ await test("legacy permission caps remain until confirmed; settings no longer pr
 	assert.equal(current?.readOnlyTools, undefined);
 	assert.equal(current?.triggers.beforePush, false);
 	assert.equal(current?.ui?.autoShowTranscript, true);
+	assert.equal(current?.ui?.logLevel, "debug");
+	expectedLevel = "debug";
 	await settings(ctx);
 	assert.equal(confirmations, 2);
 });

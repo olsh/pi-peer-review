@@ -19,6 +19,7 @@ export interface Reviewer {
 }
 export type WorkflowEvent =
 	| { type: "status"; text: string }
+	| { type: "dispute"; ids: string[] }
 	| { type: "reviewer-retry"; round: number }
 	| { type: "findings"; round: number; items: Finding[]; explanation: string }
 	| { type: "author"; round: number; items: ReturnType<typeof author> }
@@ -32,7 +33,7 @@ export type WorkflowEvent =
 export interface Host {
 	snapshot(allowFix: boolean): Promise<Scope>;
 	create(scope: Scope): Reviewer;
-	patch(scope: Scope): Promise<string>;
+	patch(scope: Scope, round: number): Promise<string>;
 	finish(scope: Scope): Promise<string>;
 	note(event: WorkflowEvent): void;
 	signal: AbortSignal;
@@ -187,7 +188,7 @@ export class Workflow {
 			});
 			this.scope = await this.host.snapshot(false);
 			this.agent = this.host.create(this.scope);
-			const patch = await this.host.patch(this.scope);
+			const patch = await this.host.patch(this.scope, this.round);
 			check(
 				patch.length <= 240000,
 				"Patch exceeds single-review input limit (240000 characters)",
@@ -271,8 +272,8 @@ export class Workflow {
 		const disputed = open.filter((f) => f.state === "disputed");
 		if (disputed.length)
 			this.host.note({
-				type: "status",
-				text: `Unresolved disputes: ${disputed.map((f) => f.id).join(", ")}. Push is blocked.`,
+				type: "dispute",
+				ids: disputed.map((f) => f.id),
 			});
 		if (this.current.some((f) => f.state === "open"))
 			return this.authorRequest(answer);

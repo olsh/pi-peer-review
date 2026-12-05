@@ -14,6 +14,7 @@ import {
 	string,
 	type Priority,
 } from "./protocol.ts";
+export type TranscriptLogLevel = "info" | "debug";
 export type Config = {
 	reviewer: {
 		provider: string;
@@ -26,7 +27,7 @@ export type Config = {
 		continueThreshold: Priority;
 	};
 	triggers: { beforePush: boolean };
-	ui?: { autoShowTranscript: boolean };
+	ui?: { autoShowTranscript?: boolean; logLevel?: TranscriptLogLevel };
 } & (
 	| { version: 2; readOnlyTools?: never }
 	| { version?: never; readOnlyTools: string[] }
@@ -35,7 +36,7 @@ export const defaults = {
 	version: 2 as const,
 	review: { maxRounds: 3, maxDebateTurns: 3, continueThreshold: "P1" as const },
 	triggers: { beforePush: true },
-	ui: { autoShowTranscript: false },
+	ui: { autoShowTranscript: false, logLevel: "info" as const },
 };
 export function validate(value: unknown): Config {
 	const v = obj(value),
@@ -48,13 +49,18 @@ export function validate(value: unknown): Config {
 		"Invalid thinking level",
 	);
 	check(typeof t.beforePush === "boolean", "Invalid trigger");
-	const autoShowTranscript =
-		v.ui === undefined
-			? defaults.ui.autoShowTranscript
-			: obj(v.ui).autoShowTranscript;
+	const ui = v.ui === undefined ? defaults.ui : obj(v.ui);
+	const {
+		autoShowTranscript = defaults.ui.autoShowTranscript,
+		logLevel = defaults.ui.logLevel,
+	} = ui;
 	check(
 		typeof autoShowTranscript === "boolean",
 		"Invalid auto-show transcript setting",
+	);
+	check(
+		logLevel === "info" || logLevel === "debug",
+		"Invalid transcript log level",
 	);
 	check(v.version === undefined || v.version === 2, "Unknown settings version");
 	const toolPolicy = (() => {
@@ -86,7 +92,7 @@ export function validate(value: unknown): Config {
 			continueThreshold: priority(r.continueThreshold),
 		},
 		triggers: { beforePush: t.beforePush },
-		ui: { autoShowTranscript },
+		ui: { autoShowTranscript, logLevel },
 	};
 }
 export async function load(dir: string) {

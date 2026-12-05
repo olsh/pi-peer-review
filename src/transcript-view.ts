@@ -116,7 +116,16 @@ export function transcriptView(transcript: Transcript) {
 										let lines = cache.get(entry);
 										if (!lines) {
 											lines = [
-												...wrap(entry.label).map(accent),
+												...wrap(entry.label).map((line) =>
+													theme.fg(
+														entry.role === "author"
+															? "success"
+															: entry.role === "reviewer"
+																? "accent"
+																: "muted",
+														line,
+													),
+												),
 												...wrap(entry.text.trimEnd()),
 											];
 											cache.set(entry, lines);

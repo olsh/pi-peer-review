@@ -89,8 +89,9 @@ export interface Scope {
 const config = (root: string, key: string, s?: AbortSignal) =>
 	git(root, ["config", "--get-all", key], s, true);
 const branch = (v: string) => v.replace(/^refs\/heads\//, "");
-async function emptyTree(cwd: string) {
-	return (await git(cwd, ["rev-parse", "--show-object-format"])) === "sha256"
+async function emptyTree(cwd: string, signal?: AbortSignal) {
+	return (await git(cwd, ["rev-parse", "--show-object-format"], signal)) ===
+		"sha256"
 		? "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
 		: "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 }
@@ -135,7 +136,7 @@ export async function scope(
 			base:
 				manualBase || upstream
 					? await g(["merge-base", tip, manualBase || upstream])
-					: await emptyTree(root),
+					: await emptyTree(root, signal),
 		};
 	}
 	check(
@@ -225,7 +226,7 @@ export async function scope(
 		remote,
 		dest,
 		old,
-		base: old || (await emptyTree(root)),
+		base: old || (await emptyTree(root, signal)),
 		endpoint: createHash("sha256").update(endpoint).digest("hex"),
 		upstream: i.upstream,
 	};
@@ -235,21 +236,23 @@ export const same = (a: Scope, b: Scope, allowTip = false) =>
 		(k) =>
 			(allowTip && k === "tip") || a[k as keyof Scope] === b[k as keyof Scope],
 	);
+const commitRange = async (s: Scope, signal?: AbortSignal) =>
+	s.base === (await emptyTree(s.root, signal)) ? s.tip : `${s.base}..${s.tip}`;
+
 export async function changesets(
 	s: Scope,
 	offset: number,
 	signal?: AbortSignal,
 ) {
-	const range =
-		s.base === (await emptyTree(s.root)) ? s.tip : `${s.base}..${s.tip}`;
+	const range = await commitRange(s, signal);
 	return git(
 		s.root,
 		["log", "--format=%H %s", `--skip=${offset}`, "-100", range, "--"],
 		signal,
 	);
 }
-export async function diff(s: Scope, signal?: AbortSignal) {
-	return git(
+const committedDiff = (s: Scope, options: string[], signal?: AbortSignal) =>
+	git(
 		s.root,
 		[
 			"diff",
@@ -257,12 +260,34 @@ export async function diff(s: Scope, signal?: AbortSignal) {
 			"--no-textconv",
 			"--no-color",
 			"--submodule=short",
+			...options,
 			s.base,
 			s.tip,
 			"--",
 		],
 		signal,
 	);
+
+export const diff = (s: Scope, signal?: AbortSignal) =>
+	committedDiff(s, [], signal);
+
+export async function scopeStats(s: Scope, signal?: AbortSignal) {
+	const [count, numstat] = await Promise.all([
+		commitRange(s, signal).then((range) =>
+			git(s.root, ["rev-list", "--count", range, "--"], signal),
+		),
+		committedDiff(s, ["--numstat"], signal),
+	]);
+	const rows = numstat ? numstat.split("\n") : [];
+	let added = 0,
+		deleted = 0;
+	for (const row of rows) {
+		// Git quotes tabs and newlines in paths without -z. Binary files report "-".
+		const [ins, del] = row.split("\t", 2);
+		if (ins !== "-") added += Number(ins);
+		if (del !== "-") deleted += Number(del);
+	}
+	return { commits: Number(count), files: rows.length, added, deleted };
 }
 export async function replay(s: Scope, i: Intent, signal: AbortSignal) {
 	check(

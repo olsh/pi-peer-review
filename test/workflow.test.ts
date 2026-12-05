@@ -271,6 +271,7 @@ await test("final round still remediates and missing validation blocks completio
 });
 await test("malformed output has one recovery; aborted workflow cannot finish", async () => {
 	const r = rig([{}, {}]);
+	r.transcript.configure("debug", "p/m");
 	await assert.rejects(r.w.step({}), /correction/);
 	assert.equal(r.snapshots[0].length, 2);
 	assert.equal(
@@ -281,6 +282,7 @@ await test("malformed output has one recovery; aborted workflow cannot finish", 
 	await ok.w.step({});
 	assert.equal(ok.w.phase, "complete");
 	assert.match(ok.transcript.snapshot(), /No findings[\s\S]+Completed/);
+	assert.doesNotMatch(ok.transcript.snapshot(), /requesting one correction/);
 	const stopped = rig([]);
 	stopped.ctl.abort();
 	await assert.rejects(stopped.w.step({}));

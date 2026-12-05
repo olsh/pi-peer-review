@@ -43,9 +43,25 @@ await test("config is atomic and validated; no model or thinking fallback", asyn
 		readOnlyTools: ["old_allowlist_entry"],
 	});
 	assert.deepEqual(validate({ ...legacy, version: 2 }).ui, defaults.ui);
-	const autoShow = { ...cfg, ui: { autoShowTranscript: true } };
-	await save(dir, autoShow);
-	assert.deepEqual(await load(dir), autoShow);
+	assert.deepEqual(validate({ ...cfg, ui: { autoShowTranscript: true } }).ui, {
+		...defaults.ui,
+		autoShowTranscript: true,
+	});
+	assert.deepEqual(validate({ ...cfg, ui: { logLevel: "debug" } }).ui, {
+		autoShowTranscript: false,
+		logLevel: "debug",
+	});
+	const debug = {
+		...cfg,
+		ui: { autoShowTranscript: true, logLevel: "debug" as const },
+	};
+	await save(dir, debug);
+	assert.deepEqual(await load(dir), debug);
+	for (const logLevel of ["verbose", false, null])
+		assert.throws(
+			() => validate({ ...cfg, ui: { ...defaults.ui, logLevel } }),
+			/Invalid transcript log level/,
+		);
 	assert.throws(
 		() => validate({ ...cfg, ui: { autoShowTranscript: "yes" } }),
 		/Invalid auto-show/,

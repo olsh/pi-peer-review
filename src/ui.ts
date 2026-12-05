@@ -71,6 +71,11 @@ export async function settings(ctx: ExtensionContext) {
 			["disabled", "enabled"],
 			old?.ui?.autoShowTranscript ? "enabled" : "disabled",
 		)) === "enabled";
+	const logLevel = await pick(
+		"Transcript log level",
+		["info", "debug"],
+		old?.ui?.logLevel ?? defaults.ui.logLevel,
+	);
 	if (old && old.version !== defaults.version)
 		check(
 			await ui.confirm(
@@ -84,7 +89,7 @@ export async function settings(ctx: ExtensionContext) {
 		reviewer: { provider, model: id, thinkingLevel },
 		review: { maxRounds, maxDebateTurns, continueThreshold },
 		triggers: { beforePush },
-		ui: { autoShowTranscript },
+		ui: { autoShowTranscript, logLevel },
 	});
 	if (beforePush) await modelFor(ctx, cfg);
 	await save(dir, cfg);

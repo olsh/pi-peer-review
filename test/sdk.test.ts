@@ -81,7 +81,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 	modelRuntime.registerNativeProvider(peer.provider);
 	await save(home, {
 		...defaults,
-		ui: { autoShowTranscript: true },
+		ui: { autoShowTranscript: true, logLevel: "debug" },
 		reviewer: { provider: "reviewer", model: "test", thinkingLevel: "off" },
 	});
 	const call = (name: string, args: Record<string, unknown>) =>
@@ -311,6 +311,8 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		await session.prompt("/peer-review transcript");
 		assert.equal(openings, 2);
 		assert.match(renderPanel(), /Completed/);
+		assert.match(renderPanel(), /Author \(author\/test\)/);
+		assert.match(renderPanel(), /Reviewer \(reviewer\/test\)/);
 		assert.deepEqual(
 			checks,
 			["clean", "skill", "mcp", "retained", "fresh", "primary retained"],
@@ -384,8 +386,8 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 				return reply("Answered follow-up.");
 			},
 		]);
-		peer.setResponses([verdict()]);
-		await session.prompt("Review using settings without the new UI option");
+		peer.setResponses([call("files", { contains: "value" }), verdict()]);
+		await session.prompt("Review using settings without a UI section");
 		assert.equal(followUpAnswered, true, "queued user turn clears the footer");
 		assert.equal(openings, 3, "existing settings do not auto-open the overlay");
 		await session.prompt("/peer-review permissions");
@@ -394,7 +396,17 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			/Nested tools shared: mcp__docs__lookup[\s\S]+Excluded:[\s\S]+mcp__docs__update/,
 		);
 		await session.prompt("/peer-review transcript");
-		assert.match(renderPanel(), /Completed[\s\S]+manual; no push requested/);
+		const info = renderPanel();
+		assert.match(info, /Scope · Round 1[\s\S]+1 commit, 1 file, \+1\/-1/);
+		assert.match(
+			info,
+			/Reviewer \(reviewer\/test\)[\s\S]+Verified the contract/,
+		);
+		assert.match(info, /Completed[\s\S]+manual; no push requested/);
+		assert.doesNotMatch(
+			info,
+			/Listing committed files|Tool permissions|Git scope|Independent investigation|"overall_explanation"/,
+		);
 	} finally {
 		await session.extensionRunner.emit({
 			type: "session_shutdown",

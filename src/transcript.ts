@@ -2,12 +2,18 @@ import {
 	replaceControlCharacters,
 	stripTerminalSequences,
 } from "@earendil-works/pi-tui";
+import type { TranscriptLogLevel } from "./config.ts";
 import type { Finding } from "./protocol.ts";
 import type { ReviewerActivity } from "./reviewer.ts";
 import type { WorkflowEvent } from "./workflow.ts";
 
 export const transcriptTitle = "Peer review transcript (session only)";
-export type TranscriptEntry = Readonly<{ label: string; text: string }>;
+type Role = "author" | "reviewer";
+export type TranscriptEntry = Readonly<{
+	label: string;
+	text: string;
+	role?: Role;
+}>;
 const maxEntries = 200;
 const maxText = 8_000;
 const clipped = "\n[Text truncated in transcript]";
@@ -17,6 +23,8 @@ const clean = (text: string) =>
 		.split("\n")
 		.map(replaceControlCharacters)
 		.join("\n");
+const speaker = (role: Role, model?: string) =>
+	`${role === "author" ? "Author" : "Reviewer"}${model ? ` (${model})` : ""}`;
 const findingText = (f: Finding) =>
 	`${f.id} ${f.title}\n${f.file}:${f.start}${f.end === f.start ? "" : `–${f.end}`}\n${f.body}`;
 const toolActivity = (name: string) => {
@@ -40,6 +48,8 @@ export class Transcript {
 	private generation = 0;
 	private removed = 0;
 	private permissions = "";
+	private logLevel: TranscriptLogLevel = "info";
+	private reviewerModel?: string;
 
 	get history(): readonly TranscriptEntry[] {
 		return this.entries;
@@ -53,7 +63,8 @@ export class Transcript {
 	get preview(): TranscriptEntry | undefined {
 		if (!this.raw) return undefined;
 		return {
-			label: "Reviewer · streaming (unvalidated)",
+			label: `${speaker("reviewer", this.reviewerModel)} · streaming (unvalidated)`,
+			role: "reviewer",
 			text: clean(this.raw) + (this.truncated ? clipped : ""),
 		};
 	}
@@ -79,7 +90,13 @@ export class Transcript {
 		this.truncated = false;
 		this.removed = 0;
 		this.permissions = "";
+		this.logLevel = "info";
+		this.reviewerModel = undefined;
 		this.changed();
+	}
+	configure(logLevel: TranscriptLogLevel, reviewerModel: string) {
+		this.logLevel = logLevel;
+		this.reviewerModel = clean(reviewerModel).replaceAll("\n", " ");
 	}
 	setPermissions(text: string) {
 		// One report from the current Pi tool catalog, outside the streamed history cap.
@@ -87,14 +104,21 @@ export class Transcript {
 		this.add(
 			"Tool permissions",
 			"Inspect the latest round’s complete tool permissions with /peer-review permissions.",
+			{ level: "debug" },
 		);
 	}
 	permissionSnapshot() {
 		return this.permissions || "No reviewer tool permissions recorded.";
 	}
-	add(label: string, text: string) {
+	add(
+		label: string,
+		text: string,
+		options?: { level?: TranscriptLogLevel; role?: Role },
+	) {
+		if (options?.level === "debug" && this.logLevel !== "debug") return;
 		this.entries.push({
-			label,
+			label: clean(label).replaceAll("\n", " "),
+			role: options?.role,
 			text:
 				clean(text.slice(0, maxText)) + (text.length > maxText ? clipped : ""),
 		});
@@ -111,6 +135,7 @@ export class Transcript {
 		this.changed();
 	}
 	activity(event: ReviewerActivity) {
+		if (this.logLevel !== "debug") return;
 		switch (event.type) {
 			case "reply-start":
 				this.clearPreview();
@@ -125,41 +150,55 @@ export class Transcript {
 			}
 			case "tool-start":
 				this.clearPreview();
-				this.add("Reviewer activity", toolActivity(event.name));
+				this.add("Reviewer activity", toolActivity(event.name), {
+					level: "debug",
+				});
 				break;
 			case "tool-end":
 				if (event.failed)
-					this.add("Reviewer activity", `${event.name} failed.`);
+					this.add("Reviewer activity", `${event.name} failed.`, {
+						level: "debug",
+					});
 				break;
 		}
 	}
-	workflow(event: WorkflowEvent) {
+	workflow(event: WorkflowEvent, authorModel?: string) {
 		switch (event.type) {
 			case "status":
-				this.add("Review status", event.text);
+				this.add("Review status", event.text, { level: "debug" });
+				break;
+			case "dispute":
+				this.add(
+					"Dispute",
+					`Unresolved disputes: ${event.ids.join(", ")}. Push is blocked.`,
+				);
 				break;
 			case "reviewer-retry":
 				this.clearPreview();
 				this.add(
 					"Review status",
 					`Round ${event.round} · Reviewer reply was invalid; requesting one correction.`,
+					{ level: "debug" },
 				);
 				break;
 			case "findings": {
 				this.clearPreview();
-				const label = `Reviewer · Round ${event.round}`;
+				const role = "reviewer";
+				const label = `${speaker(role, this.reviewerModel)} · Round ${event.round}`;
 				this.add(
 					label,
-					`${event.items.length ? `${event.items.length} finding(s)` : "No findings"}.\n${event.explanation}`,
+					`${event.items.length ? `${event.items.length} ${event.items.length === 1 ? "finding" : "findings"}` : "No findings"}.\n${event.explanation}`,
+					{ role },
 				);
 				for (const finding of event.items)
-					this.add(label, findingText(finding));
+					this.add(label, findingText(finding), { role });
 				break;
 			}
 			case "author":
 			case "reviewer": {
 				if (event.type === "reviewer") this.clearPreview();
-				const label = `${event.type === "author" ? "Author" : "Reviewer"} · Round ${event.round}`;
+				const role = event.type;
+				const label = `${speaker(role, role === "author" ? authorModel : this.reviewerModel)} · Round ${event.round}`;
 				const addDecision = (
 					item: (typeof event.items)[number],
 					revision?: Finding,
@@ -174,6 +213,7 @@ export class Transcript {
 					this.add(
 						label,
 						`${item.id} · ${decision}\n${item.evidence}${revised}`,
+						{ role },
 					);
 				};
 				if (event.type === "reviewer") {
@@ -186,26 +226,27 @@ export class Transcript {
 			case "fixes":
 				for (const { id, status, evidence } of event.report.items)
 					this.add(
-						`Author · Round ${event.round} fix report`,
+						`${speaker("author", authorModel)} · Round ${event.round} fix report`,
 						`${id} · ${status}\n${evidence}`,
+						{ role: "author" },
 					);
 				this.add(
 					"Validation",
-					`${event.report.passed ? "Reported passed" : "Reported failed"} on ${event.report.head}\n${event.report.validation}`,
+					`${event.report.passed ? "Reported passed" : "Reported failed"} on ${event.report.head.slice(0, 12)}\n${event.report.validation}`,
 				);
 				break;
 			case "outcome": {
 				this.clearPreview();
 				const s = event.summary;
+				const priorities = Object.entries(s.byPriority)
+					.filter(([, count]) => count > 0)
+					.map(([priority, count]) => `${priority}: ${count}`)
+					.join(", ");
 				this.add(
-					"Review status",
+					"Result",
 					[
 						`${event.phase === "complete" ? "Completed" : "Failed"} · ${s.stopReason}`,
-						`${s.rounds}/${s.started} round(s) completed · ${s.findings} finding(s) (${Object.entries(
-							s.byPriority,
-						)
-							.map(([p, n]) => `${p}: ${n}`)
-							.join(", ")})`,
+						`${s.rounds}/${s.started} rounds completed · ${s.findings} ${s.findings === 1 ? "finding" : "findings"}${priorities ? ` (${priorities})` : ""}`,
 						`${s.confirmed} confirmed · ${s.withdrawn} withdrawn · ${s.disputed} disputed · ${s.fixed} fixed`,
 						`Push: ${s.push}`,
 					].join("\n"),

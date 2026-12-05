@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
 	git,
 	scope,
+	scopeStats,
 	lock,
 	diff,
 	replay,
@@ -50,6 +51,12 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	const a = await scope(work, intent);
 	assert.match(await diff(a), /original/);
 	assert.match(await diff(a), /second/);
+	assert.deepEqual(await scopeStats(a), {
+		commits: 2,
+		files: 2,
+		added: 2,
+		deleted: 0,
+	});
 	await commit("fix");
 	const b = await scope(work, intent);
 	assert.equal(same(a, b), false);
@@ -74,6 +81,42 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	await writeFile(join(work, "dirty"), "x");
 	await assert.rejects(scope(work, intent), /stash/);
 });
+await test("scope statistics count commits and the net diff (including renamed and binary files)", async (t) => {
+	const work = await mkdtemp(join(tmpdir(), "pi review stats "));
+	t.after(() => rm(work, { recursive: true, force: true }));
+	const g = (...a: string[]) => git(work, a);
+	await g("init", "-b", "main");
+	await g("config", "user.name", "Fixture");
+	await g("config", "user.email", "fixture@example.invalid");
+	await g("config", "diff.renames", "true");
+	await writeFile(join(work, "original name.txt"), "one\ntwo\nthree\n");
+	await writeFile(join(work, "notes.txt"), "before\nold\n");
+	await g("add", ".");
+	await g("commit", "-m", "base");
+	const base = await g("rev-parse", "HEAD");
+
+	await rename(join(work, "original name.txt"), join(work, "renamed name.txt"));
+	await writeFile(join(work, "notes.txt"), "after\nold\nmore\n");
+	await writeFile(join(work, "binary"), Buffer.from([0, 1, 2]));
+	await g("add", "-A");
+	await g("commit", "-m", "changes");
+	await g("commit", "--allow-empty", "-m", "empty commit");
+	const changed = await scope(work, undefined, undefined, base);
+	assert.deepEqual(await scopeStats(changed), {
+		commits: 2,
+		files: 3,
+		added: 2,
+		deleted: 1,
+	});
+	const unchanged = await scope(work, undefined, undefined, "HEAD");
+	assert.deepEqual(await scopeStats(unchanged), {
+		commits: 0,
+		files: 0,
+		added: 0,
+		deleted: 0,
+	});
+});
+
 await test("shell interpretation is restricted to a standalone supported refspec", () => {
 	for (const cmd of [
 		"git push -f",
