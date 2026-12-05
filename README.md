@@ -16,7 +16,9 @@ Restart Pi or `/reload`. For local development, from the checkout use `npm ci` a
 
 ## Configure once
 
-Run **`/peer-review-settings`**. Pick an exact provider, its model ID, one of that model's supported thinking levels, review/debate limits (1–10), continuation threshold, pre-push toggle and trusted read-only tool names. Use `/login` or configure a Pi custom provider as usual. It is valid for both agents to use the same model. There is no fallback to the primary model or another provider. Without configuration, automatic review is **on** and pushes are **blocked**, not passed through.
+Run **`/peer-review-settings`**. The reviewer picker starts with models from connected providers. Type to filter by provider, model ID, or display name. Press **Tab** to switch between **Connected** and **All** without clearing the search. All labels unavailable models; use `/login` or configure a Pi custom provider to connect. RPC clients get separate scope, search, and model dialogs.
+
+After choosing a model, pick its thinking level, review/debate limits (1–10), continuation threshold, pre-push toggle, and trusted read-only tool names. It is valid for both agents to use the same model. There is no fallback to the primary model or another provider. Without configuration, automatic review is **on** and pushes are **blocked**, not passed through.
 
 The user-level file is `<Pi agent directory>/peer-review.json` (normally `~/.pi/agent/peer-review.json`). Save using the picker; the following is the shape, **not** a model recommendation:
 

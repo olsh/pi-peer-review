@@ -4,6 +4,7 @@ import {
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { defaults, load, save, validate, modelFor } from "./config.ts";
+import { pickReviewerModel } from "./model-picker.ts";
 import { priorities, check } from "./protocol.ts";
 export async function settings(ctx: ExtensionContext, toolNames: string[]) {
 	check(ctx.hasUI, "Settings picker requires interactive Pi");
@@ -33,19 +34,9 @@ export async function settings(ctx: ExtensionContext, toolNames: string[]) {
 		check(v, "Settings unchanged");
 		return v;
 	};
-	const all = ctx.modelRegistry.getAll();
-	const provider = await pick(
-		"Reviewer provider",
-		all.map((m) => m.provider),
-		old?.reviewer.provider,
-	);
-	const id = await pick(
-		"Reviewer model",
-		all.filter((m) => m.provider === provider).map((m) => m.id),
-		old?.reviewer.model,
-	);
-	const model = ctx.modelRegistry.find(provider, id);
-	check(model, "Model disappeared");
+	const model = await pickReviewerModel(ctx, old?.reviewer);
+	check(model, "Settings unchanged");
+	const { provider, id } = model;
 	const thinkingLevel = await pick(
 		"Reviewer thinking level",
 		getSupportedThinkingLevels(model),
