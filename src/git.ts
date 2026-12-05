@@ -1,0 +1,49 @@
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {mkdir,rmdir,realpath} from 'node:fs/promises';
+import {resolve} from 'node:path';
+import {createHash} from 'node:crypto';
+import {check} from './protocol.ts';
+const exec=promisify(execFile);
+export async function git(cwd:string,args:string[],signal?:AbortSignal,absent=false){try{return (await exec('git',['--no-replace-objects','--no-pager',...args],{cwd,signal,windowsHide:true,timeout:90000,maxBuffer:32*1024*1024,env:{...process.env,GIT_TERMINAL_PROMPT:'0',GIT_NO_LAZY_FETCH:'1'}})).stdout.trimEnd();}catch(e){if(absent&&(e as {code:unknown}).code===1)return '';throw new Error(`Git ${args[0]} failed (cancelled, missing object, permissions, size limit, or changed refs); inspect repository privately`);}}
+export async function lock(cwd:string){const common=await realpath(resolve(cwd,await git(cwd,['rev-parse','--git-common-dir'])));const path=resolve(common,'pi-peer-review.lock');try{await mkdir(path);}catch{throw new Error('Repository review lock unavailable; check other sessions before removing a stale pi-peer-review.lock');}return ()=>rmdir(path);}
+export interface Intent {remote?:string;src?:string;dst?:string;upstream:boolean}
+const simple=/^[A-Za-z0-9_][A-Za-z0-9_./-]*$/;
+/** Recognize only a standalone push. Visible shell compositions are denied, never partially replayed. */
+export function intercept(command:string):Intent|'unsupported'|undefined {
+ const normalized=command.trim().replace(/(['"])([\w./:-]+)\1/g,'$2');
+ if(!/\bgit(?:\.exe)?\b/i.test(normalized)||!/(?:^|[^\w])push\b/i.test(normalized))return;
+ const m=/^git(?:\.exe)?\s+push(?:\s+([\w./: -]+))?$/i.exec(normalized);if(!m)return 'unsupported';
+ const args=m[1]?.trim().split(/\s+/)??[];const upstream=args.includes('-u')||args.includes('--set-upstream');const pos=args.filter(a=>a!=='-u'&&a!=='--set-upstream');if(pos.length>2||pos[0]&&!simple.test(pos[0]))return 'unsupported';const refs=pos[1]?.split(':');if(refs&&(refs.length>2||refs.some(s=>!simple.test(s))))return 'unsupported';return {remote:pos[0],src:refs?.[0],dst:refs?.[1],upstream};
+}
+export interface Scope {root:string;source:string;tip:string;base:string;remote:string;dest:string;old:string;endpoint:string;upstream:boolean}
+const config=(root:string,key:string,s?:AbortSignal)=>git(root,['config','--get-all',key],s,true);
+const branch=(v:string)=>v.replace(/^refs\/heads\//,'');
+async function emptyTree(cwd:string){return (await git(cwd,['rev-parse','--show-object-format']))==='sha256'?'6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321':'4b825dc642cb6eb9a060e54bf8d69288fbee4904';}
+export async function scope(cwd:string,i:Intent|undefined,signal?:AbortSignal,manualBase?:string):Promise<Scope>{
+ const root=await realpath(await git(cwd,['rev-parse','--show-toplevel'],signal));const g=(a:string[])=>git(root,a,signal),conf=(k:string)=>config(root,k,signal);
+ const source=await g(['symbolic-ref','HEAD']);check(source.startsWith('refs/heads/'),'A checked-out branch is required');const name=branch(source),tip=await g(['rev-parse','--verify',source]);
+ check(!(await g(['status','--porcelain','--untracked-files=normal'])),'Commit or stash changes before review');
+ check(await g(['rev-parse','--is-shallow-repository'])==='false','Shallow history is unsupported');
+ const common={root,source,tip,remote:'',dest:'',old:'',endpoint:'',upstream:false};
+ if(!i){if(manualBase)check(simple.test(manualBase),'Invalid base ref');const upstream=await g(['for-each-ref','--format=%(upstream)',source]);return {...common,base:manualBase||upstream?await g(['merge-base',tip,manualBase||upstream]):await emptyTree(root)};}
+ check(!i.src||i.src===source||i.src===name||i.src==='HEAD','Only the checked-out branch can be remediated');
+ const tracked=await conf(`branch.${name}.remote`);const remote=i.remote||await conf(`branch.${name}.pushRemote`)||await conf('remote.pushDefault')||tracked||'origin';
+ check(simple.test(remote)&&(await g(['remote'])).split(/\r?\n/).includes(remote),'Unknown or ambiguous named remote');
+ const endpoint=await g(['remote','get-url','--push','--all',remote]);check(endpoint&&!/[\r\n]/.test(endpoint),'Multiple push URLs unsupported');
+ check(!await conf(`remote.${remote}.push`)&&!await conf('push.pushOption')&&!await conf('remote.pushOption'),'Configured push refspecs/options unsupported');
+ for(const k of [`remote.${remote}.mirror`,'push.followTags','push.recurseSubmodules','submodule.recurse']){const v=await conf(k);check(!v||['no','false','off','0'].includes(v),`Unsupported ${k}`);}
+ const merge=await conf(`branch.${name}.merge`);let dest=i.dst?`refs/heads/${branch(i.dst)}`:source;
+ check(!i.dst?.startsWith('refs/')||i.dst.startsWith('refs/heads/'),'Only branch destinations supported');
+ if(!i.src){const mode=await conf('push.default')||'simple';check(['current','upstream','simple'].includes(mode),'Unsupported push.default');if(mode==='upstream'||(mode==='simple'&&(!tracked||tracked===remote))){check(tracked===remote&&merge.startsWith('refs/heads/')&&!merge.includes('\n'),'Specify remote and branch explicitly for a new or triangular push');check(mode!=='simple'||source===merge,'Upstream name mismatch');dest=merge;}}
+ await g(['check-ref-format',dest]);const query=await g(['ls-remote','--refs','--',endpoint,dest]);const old=query.split(/\s/)[0];check(!query||query.split('\t')[1]===dest,'Ambiguous remote result');
+ if(old)await g(['merge-base','--is-ancestor',old,tip]);
+ return {...common,remote,dest,old,base:old||await emptyTree(root),endpoint:createHash('sha256').update(endpoint).digest('hex'),upstream:i.upstream};
+}
+export const same=(a:Scope,b:Scope,allowTip=false)=>Object.keys(a).every(k=>(allowTip&&k==='tip')||a[k as keyof Scope]===b[k as keyof Scope]);
+export async function diff(s:Scope,signal?:AbortSignal){return git(s.root,['diff','--no-ext-diff','--no-textconv','--no-color','--submodule=short',s.base,s.tip,'--'],signal);}
+export async function replay(s:Scope,i:Intent,signal:AbortSignal){check(same(s,await scope(s.root,i,signal)),'Outgoing state changed before push');signal.throwIfAborted();
+ // The explicit lease is a compare-and-swap, NOT permission to overwrite history: scope() proved old <= tip.
+ // An immutable source OID also prevents a concurrent local commit from hitching a ride.
+ await git(s.root,['push','--no-follow-tags','--recurse-submodules=no',`--force-with-lease=${s.dest}:${s.old}`,s.remote,`${s.tip}:${s.dest}`],signal);
+ if(i.upstream){try{await git(s.root,['config',`branch.${branch(s.source)}.remote`,s.remote]);await git(s.root,['config',`branch.${branch(s.source)}.merge`,s.dest]);}catch{return 'pushed; local upstream configuration failed';}}return 'pushed';}
