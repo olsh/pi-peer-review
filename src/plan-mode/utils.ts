@@ -9,19 +9,25 @@ export interface TodoItem {
 const planHeading =
 	/^[ \t]{0,3}(?:#{1,6}[ \t]+)?(?:\*\*)?Plan:(?:\*\*)?[ \t]*$/i;
 const stepLine = /^([ \t]*)(\d{1,9})[.)]([ \t]+)(\S.*)$/;
-const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const fence = /^([ \t]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?)(`{3,}|~{3,})(.*)$/;
 const metadata = /^ {0,3}(?:Goal|Constraints):[ \t]+\S/i;
 const sectionHeading =
 	/^ {0,3}(?:#{1,6}[ \t]+\S|(?:\*\*)?[a-z][\w /-]{0,50}:(?:\*\*)?[ \t]*$)/i;
-const otherBlock = /^ {0,3}(?:[-+*][ \t]+|>|`{3,}|~{3,}|---[ \t]*$)/;
+const thematicBreak =
+	/^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const otherBlock = /^ {0,3}(?:[-+*][ \t]+|>|`{3,}|~{3,}|<\w|<!|<\/)/;
 
 function* proseLines(lines: readonly string[]) {
 	let delimiter: string | undefined;
 	for (let i = 0; i < lines.length; i++) {
 		const marker = fence.exec(lines[i]);
 		if (marker) {
-			if (!delimiter) delimiter = marker[1];
-			else if (marker[1].startsWith(delimiter) && !marker[2].trim())
+			if (!delimiter) delimiter = marker[2];
+			else if (
+				!marker[1].trim() &&
+				marker[2].startsWith(delimiter) &&
+				!marker[3].trim()
+			)
 				delimiter = undefined;
 		} else if (!delimiter) yield i;
 	}
@@ -31,19 +37,21 @@ export function extractPlan(
 	message: string,
 ): { text: string; steps: TodoItem[] } | undefined {
 	const lines = message.split(/\r?\n/);
+	const prose = new Set(proseLines(lines));
 	let heading = -1;
-	for (const i of proseLines(lines))
-		if (planHeading.test(lines[i])) heading = i;
+	for (const i of prose) if (planHeading.test(lines[i])) heading = i;
 	if (heading < 0) return;
 
 	let i = heading + 1;
 	while (i < lines.length && (!lines[i].trim() || metadata.test(lines[i]))) i++;
 	const first = stepLine.exec(lines[i] ?? "");
-	if (!first || first[1].length > 3 || first[1].includes("\t")) return;
+	if (!first || !prose.has(i) || first[1].length > 3 || first[1].includes("\t"))
+		return;
 	const baseIndent = first[1].length;
 	const steps: TodoItem[] = [];
 	const seen = new Set<number>();
 	let bodyIndent = baseIndent;
+	let nestedIndent: number | undefined;
 	let separated = false;
 	for (; i < lines.length; i++) {
 		const line = lines[i];
@@ -52,19 +60,36 @@ export function extractPlan(
 			continue;
 		}
 		const indent = /^[ \t]*/.exec(line)?.[0] ?? "";
+		const item = steps.at(-1);
 		if (indent.length >= bodyIndent && indent.length > baseIndent) {
+			const paragraph = line.trim();
+			if (
+				!prose.has(i) ||
+				stepLine.test(paragraph) ||
+				otherBlock.test(paragraph) ||
+				sectionHeading.test(paragraph) ||
+				thematicBreak.test(paragraph)
+			) {
+				nestedIndent = indent.length;
+			} else if (
+				item &&
+				(nestedIndent === undefined || indent.length <= nestedIndent)
+			) {
+				item.text += ` ${paragraph}`;
+				nestedIndent = undefined;
+			}
 			separated = false;
-			continue; // continuation or nested list
+			continue;
 		}
 		const match = stepLine.exec(line);
-		if (!match || indent.length !== baseIndent) {
-			if (sectionHeading.test(line)) break;
-			const item = steps.at(-1);
+		if (!match || !prose.has(i) || indent.length !== baseIndent) {
+			if (sectionHeading.test(line) || thematicBreak.test(line)) break;
 			// Markdown permits an unindented paragraph continuation without a blank line.
 			if (
 				item &&
 				!separated &&
 				!match &&
+				prose.has(i) &&
 				!otherBlock.test(line) &&
 				indent.length >= baseIndent
 			) {
@@ -73,14 +98,17 @@ export function extractPlan(
 			}
 			// If more numbered items follow before another section, this boundary
 			// is ambiguous. Do not offer the prefix as an executable plan.
-			for (const later of lines.slice(i)) {
-				if (sectionHeading.test(later)) break;
-				const next = stepLine.exec(later);
+			for (let j = i; j < lines.length; j++) {
+				if (!prose.has(j)) continue;
+				if (sectionHeading.test(lines[j]) || thematicBreak.test(lines[j]))
+					break;
+				const next = stepLine.exec(lines[j]);
 				if (next && next[1].length <= baseIndent) return;
 			}
 			break;
 		}
 		separated = false;
+		nestedIndent = undefined;
 		const step = Number(match[2]);
 		if (step === 0 || seen.has(step)) return;
 		seen.add(step);

@@ -226,13 +226,24 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 						(message) => customType(message) === "plan-advisor-feedback",
 					)
 				: -1;
+		const selection = executionMode
+			? event.messages.findLastIndex(
+					(message) => customType(message) === "plan-mode-execute",
+				)
+			: -1;
+		const executionContext = executionMode
+			? event.messages.findLastIndex(
+					(message) => customType(message) === "plan-execution-context",
+				)
+			: -1;
 		return {
 			messages: event.messages.filter((msg, index) => {
 				const type = customType(msg);
 				if (type === "plan-advisor-feedback") return index === latestFeedback;
 				if (type === "plan-mode-context") return planModeEnabled;
-				if (type === "plan-execution-context" || type === "plan-mode-execute")
-					return !planModeEnabled;
+				if (type === "plan-mode-execute") return index === selection;
+				if (type === "plan-execution-context")
+					return executionContext > selection && index === executionContext;
 				return true;
 			}),
 		};
@@ -524,9 +535,11 @@ After completing a step, put its [DONE:n] tag on a separate line.`;
 		}
 		updateStatus(ctx);
 	}
-	pi.on("session_start", (_event, ctx) =>
-		restoreState(ctx, pi.getFlag("plan") === true),
-	);
+	pi.on("session_start", (_event, ctx) => {
+		const forcePlan = pi.getFlag("plan") === true;
+		restoreState(ctx, forcePlan);
+		if (forcePlan) persistState();
+	});
 	pi.on("session_tree", (_event, ctx) => restoreState(ctx));
 	pi.on("session_shutdown", clearPlanning);
 }

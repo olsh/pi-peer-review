@@ -284,7 +284,7 @@ await test("automatic advisor sees only the draft and scoped user request, then 
 		reply([
 			fauxThinking("HIDDEN_DRAFT\nPlan:\n1. Do not show this."),
 			fauxText(
-				`PRIVATE_DIAGNOSTIC_BEFORE\n\n${plan}\n\nOpen questions:\n1. PRIVATE_NOTE_AFTER`,
+				`PRIVATE_DIAGNOSTIC_BEFORE\n\n${plan}\n***\nInternal diagnostic: PRIVATE_NOTE_AFTER`,
 			),
 		]),
 		(ctx) => {
@@ -532,6 +532,46 @@ await test("--plan on resume overrides a saved execution state", async (t) => {
 	]);
 	await f.session.prompt("Assess the alternatives without changes");
 	assert.ok(checked);
+	const draft = f.session.sessionManager
+		.getBranch()
+		.findLast(
+			(entry) => entry.type === "message" && entry.message.role === "assistant",
+		)?.id;
+	assert.ok(draft);
+	assert.equal((await f.session.navigateTree(draft)).cancelled, false);
+	assert.match(f.status.get("plan-mode") ?? "", /plan/);
+	await f.resume();
+	assert.match(f.status.get("plan-mode") ?? "", /plan/);
+});
+
+await test("turning off planning after abandoning an execution does not restore old execution directives", async (t) => {
+	const f = await setup(t);
+	await f.session.prompt("/plan");
+	f.executeNext();
+	f.primary.setResponses([
+		reply(plan),
+		reply("Not finished."),
+		reply("Still pending."),
+	]);
+	await f.session.prompt(goal);
+	await f.session.prompt("How far did you get?");
+	assert.match(f.status.get("plan-mode") ?? "", /0\/2/);
+	await f.session.prompt("/plan");
+	await f.session.prompt("/plan");
+	assert.equal(f.status.get("plan-mode"), undefined);
+	let sent: string | undefined;
+	f.primary.setResponses([
+		(ctx) => {
+			sent = JSON.stringify(ctx.messages);
+			return reply("Ready for something else.");
+		},
+	]);
+	await f.session.prompt("Start a different task");
+	assert.ok(sent);
+	assert.doesNotMatch(
+		sent,
+		/Execute the plan that the user selected|EXECUTING PLAN/,
+	);
 });
 
 await test("normal user messages quoting the Plan Mode marker are still delivered", async (t) => {
@@ -564,6 +604,31 @@ await test("plan parsing preserves short steps, exact action text and identifier
 		undefined,
 	);
 	assert.equal(extractPlan("Plan:\n1. Build")?.steps[0].text, "Build");
+	for (const separator of ["***", "* * *", "___", "---"]) {
+		assert.equal(
+			extractPlan(
+				`Plan:\n1. Build\n${separator}\nInternal diagnostic: do not share`,
+			)?.text,
+			"Plan:\n1. Build",
+		);
+	}
+	assert.equal(
+		extractPlan("- ~~~text\n  Plan:\n  1. Example only\n  ~~~"),
+		undefined,
+	);
+	const indented =
+		"Plan:\n1. Switch traffic\n   only after the replica is healthy.\n   1. Internal note\n      not another executable action.\n2. Verify rollout";
+	assert.deepEqual(extractPlan(indented), {
+		text: indented,
+		steps: [
+			{
+				step: 1,
+				text: "Switch traffic only after the replica is healthy.",
+				completed: false,
+			},
+			{ step: 2, text: "Verify rollout", completed: false },
+		],
+	});
 	const wrapped =
 		"Plan:\nGoal: Cut over\nConstraints: Zero downtime\n1. Switch traffic\nonly after the replica is healthy.\n2. Verify the rollout";
 	assert.deepEqual(extractPlan(wrapped), {
@@ -603,7 +668,7 @@ await test("only explicit visible completion markers advance progress, including
 			return reply([
 				fauxThinking("[DONE:3]\n[DONE:7]"),
 				fauxText(
-					"    [DONE:3]\n\n\t[DONE:7]\n\n```text\n[DONE:3]\n```\n\nNot all steps completed; tests failed.",
+					"    [DONE:3]\n\n\t[DONE:7]\n\n```text\n[DONE:3]\n```\n\n- ~~~text\n  [DONE:7]\n  ~~~\n\nNot all steps completed; tests failed.",
 				),
 			]);
 		},
