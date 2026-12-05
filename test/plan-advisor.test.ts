@@ -16,6 +16,7 @@ import { test, type TestContext } from "node:test";
 import {
 	createAgentSession,
 	DefaultResourceLoader,
+	type ExtensionContext,
 	type ExtensionUIContext,
 	ModelRuntime,
 	SessionManager,
@@ -30,7 +31,11 @@ import {
 } from "@earendil-works/pi-ai/providers/faux";
 import { Type } from "typebox";
 import { localGit } from "../src/git.ts";
-import { loadAdvisor, saveAdvisor } from "../src/plan-mode/advisor.ts";
+import {
+	consultAdvisor,
+	loadAdvisor,
+	saveAdvisor,
+} from "../src/plan-mode/advisor.ts";
 import { gitTool, handoffTool } from "../src/plan-mode/project-tools.ts";
 import { extractPlan } from "../src/plan-mode/utils.ts";
 
@@ -102,6 +107,7 @@ async function setup(t: TestContext, withPlan = true) {
 		retry: { enabled: false },
 	});
 	let toolRuns = 0;
+	let context: ExtensionContext | undefined;
 	const loader = new DefaultResourceLoader({
 		cwd,
 		agentDir: home,
@@ -112,6 +118,9 @@ async function setup(t: TestContext, withPlan = true) {
 			: [root],
 		extensionFactories: [
 			(pi) => {
+				pi.on("before_agent_start", (_event, ctx) => {
+					context = ctx;
+				});
 				pi.on("tool_call", (event) => {
 					if (
 						event.toolName === "read" &&
@@ -224,6 +233,10 @@ async function setup(t: TestContext, withPlan = true) {
 			dispose?.();
 			await loader.reload();
 			session = await open(activeTools, forcePlan);
+		},
+		get context() {
+			assert.ok(context);
+			return context;
 		},
 		status,
 		primary,
@@ -585,6 +598,86 @@ await test("a missing project handoff is unreviewed and implementation still req
 	assert.equal(f.menuCount(), 2);
 	assert.equal(f.primary.state.callCount, 6);
 });
+
+await test("unresolved planning policy blocks custom tool dispatch and surfaces the failure", async (t) => {
+	const f = await setup(t);
+	await f.configureProject(true);
+	await writeFile(join(f.home, "plan-advisor.json"), "invalid settings");
+	await f.session.prompt("/plan");
+	f.primary.setResponses([
+		(ctx) => {
+			assert.deepEqual(getCurrentTools(ctx.messages), []);
+			return call("test_data");
+		},
+	]);
+	await f.session.prompt(goal);
+	assert.equal(f.toolRuns(), 0);
+	assert.equal(f.advisor.state.callCount, 0);
+	assert.match(
+		f.notifications.at(-1) ?? "",
+		/Could not resolve Plan Mode tool policy/,
+	);
+});
+
+await test("diagnostics show the inactive handoff and keep the draft unreviewed", async (t) => {
+	const f = await setup(t);
+	await f.configureProject(true);
+	f.session.setActiveToolsByName(["read"]);
+	await f.session.prompt("/plan-advisor-tools");
+	assert.match(
+		f.notifications.at(-1) ?? "",
+		/Required handoff \(plan_advisor_inspect\): inactive/,
+	);
+	await f.session.prompt("/plan");
+	f.primary.setResponses([reply(plan)]);
+	await f.session.prompt(goal);
+	assert.equal(f.advisor.state.callCount, 0);
+	assert.match(
+		f.events.at(-1) ?? "",
+		/unreviewed \(advisor handoff inactive\)/,
+	);
+});
+
+await test(
+	"project guidance collection cannot outlast the advisor deadline",
+	{ timeout: 10_000 },
+	async (t) => {
+		const f = await setup(t);
+		await f.configureProject(true);
+		const project = (await loadAdvisor(f.home))?.project;
+		assert.ok(project);
+		f.primary.setResponses([reply("ready")]);
+		await f.session.prompt("Capture fixture context");
+		const timer = new AbortController();
+		const realTimeout = AbortSignal.timeout;
+		t.mock.method(AbortSignal, "timeout", (ms: number) =>
+			ms === 60_000 ? timer.signal : realTimeout(ms),
+		);
+		let finish: () => void = () => {};
+		try {
+			const advice = await consultAdvisor(
+				f.context,
+				{ draft: plan },
+				undefined,
+				undefined,
+				{
+					consent: project,
+					tools: [],
+					guidance: (signal) =>
+						new Promise((resolve) => {
+							finish = () => resolve("late guidance");
+							timer.abort();
+							assert.ok(signal.aborted);
+						}),
+				},
+			);
+			assert.deepEqual(advice, { kind: "timeout" });
+			assert.equal(f.advisor.state.callCount, 0);
+		} finally {
+			finish();
+		}
+	},
+);
 
 await test("staying in Plan Mode neither re-reviews identical drafts nor executes stale/hidden drafts", async (t) => {
 	const f = await setup(t);

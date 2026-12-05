@@ -27,7 +27,7 @@ type AdvisorSettings = {
 type ProjectInput = {
 	consent: ProjectConsent;
 	tools: AgentTool[];
-	guidance: unknown;
+	guidance: (signal: AbortSignal) => Promise<unknown>;
 };
 export type DraftInput = { goal?: string; refinement?: string; draft: string };
 export type Advice =
@@ -199,7 +199,8 @@ async function inspect(
 			});
 		},
 	});
-	const prompt = JSON.stringify({ ...input, project: project.guidance });
+	const guidance = await within(() => project.guidance(signal), signal);
+	const prompt = JSON.stringify({ ...input, project: guidance });
 	check(prompt.length <= 75_000, "Project Advisor input is too large");
 	try {
 		await within(() => agent.prompt(prompt), signal);

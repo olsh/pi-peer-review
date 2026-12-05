@@ -1,10 +1,128 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import {
+	mkdir,
+	mkdtemp,
+	readFile,
+	realpath,
+	rm,
+	writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import type { ToolInfo } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { localGit } from "../src/git.ts";
-import { inspectGit, scopePath } from "../src/plan-mode/project-tools.ts";
+import {
+	eligibleTool,
+	gitExecutable,
+	gitTool,
+	handoffAvailability,
+	handoffTool,
+	inspectGit,
+	projectGuidance,
+	scopePath,
+} from "../src/plan-mode/project-tools.ts";
+
+await test("inspection and advisor handoff reject registrations from a different extension", () => {
+	const ownPath = fileURLToPath(
+		new URL("../src/plan-mode/index.ts", import.meta.url),
+	);
+	const registration = (
+		name: string,
+		exposure: ToolInfo["exposure"],
+		path: string,
+	): ToolInfo => ({
+		name,
+		exposure,
+		description: "fixture",
+		parameters: Type.Object({}),
+		sourceInfo: { path, source: "test", scope: "project", origin: "top-level" },
+	});
+	assert.equal(eligibleTool(registration(gitTool, "direct", ownPath)), true);
+	assert.equal(
+		eligibleTool(
+			registration(gitTool, "direct", fileURLToPath(import.meta.url)),
+		),
+		false,
+	);
+	assert.equal(
+		handoffAvailability(
+			[registration(handoffTool, "model-only", fileURLToPath(import.meta.url))],
+			[handoffTool],
+		),
+		"missing or conflicting registration",
+	);
+	assert.equal(
+		handoffAvailability([registration(handoffTool, "model-only", ownPath)], []),
+		"inactive",
+	);
+});
+
+await test("project guidance reads verified live content, not Pi's cached text", async (t) => {
+	const temp = await mkdtemp(join(tmpdir(), "plan-guidance-"));
+	t.after(() => rm(temp, { recursive: true, force: true, maxRetries: 3 }));
+	const home = await realpath(temp);
+	const root = join(home, "repo");
+	await mkdir(root);
+	const path = join(root, "AGENTS.md");
+	const outside = join(home, "outside.md");
+	await writeFile(path, "live guidance");
+	await writeFile(outside, "outside content");
+	const guidance = await projectGuidance(
+		root,
+		{
+			contextFiles: [
+				{ path, content: "old outside content" },
+				{ path: outside, content: "external" },
+			],
+		},
+		new AbortController().signal,
+	);
+	assert.deepEqual(guidance, {
+		instructions: [{ path: "AGENTS.md", content: "live guidance" }],
+		skills: [],
+	});
+});
+
+await test("Git executable lookup ignores relative and workspace PATH entries", async (t) => {
+	const temp = await mkdtemp(join(tmpdir(), "plan-git-path-"));
+	t.after(() => rm(temp, { recursive: true, force: true, maxRetries: 3 }));
+	const trusted = await realpath(temp);
+	const root = join(trusted, "workspace");
+	await mkdir(root);
+	const name = process.platform === "win32" ? "git.exe" : "git";
+	await writeFile(join(root, name), "workspace fixture", { mode: 0o755 });
+	await writeFile(join(trusted, name), "external fixture", { mode: 0o755 });
+	await assert.rejects(
+		gitExecutable(root, ["", ".", root].join(delimiter)),
+		/No Git executable/,
+	);
+	assert.equal(
+		await gitExecutable(root, ["", ".", root, trusted].join(delimiter)),
+		join(trusted, name),
+	);
+});
+
+await test("Git staged diff includes pointer-only changes without a nested submodule checkout", async (t) => {
+	const temp = await mkdtemp(join(tmpdir(), "plan-gitlink-"));
+	t.after(() => rm(temp, { recursive: true, force: true, maxRetries: 3 }));
+	const root = await realpath(temp);
+	const git = (args: string[]) => localGit(root, args);
+	await git(["init", "-b", "test"]);
+	await git(["config", "user.name", "Fixture"]);
+	await git(["config", "user.email", "fixture@example.invalid"]);
+	await git(["commit", "--allow-empty", "-m", "first"]);
+	const from = await git(["rev-parse", "HEAD"]);
+	await git(["update-index", "--add", "--cacheinfo", `160000,${from},module`]);
+	await git(["commit", "-m", "record initial pointer"]);
+	const to = await git(["rev-parse", "HEAD"]);
+	await git(["update-index", "--cacheinfo", `160000,${to},module`]);
+	const staged = await inspectGit(root, "staged");
+	assert.ok(staged.includes(`-Subproject commit ${from}`));
+	assert.ok(staged.includes(`+Subproject commit ${to}`));
+});
 
 await test("Git planning inspection reads live changes without running configured helpers or writing the index", async (t) => {
 	const temp = await mkdtemp(join(tmpdir(), "plan-git-"));

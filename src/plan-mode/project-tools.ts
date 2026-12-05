@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
-import { realpath, stat } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { constants, realpathSync } from "node:fs";
+import { access, open, realpath, stat } from "node:fs/promises";
+import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type {
@@ -16,6 +18,27 @@ export const gitTool = "plan_git";
 export const handoffTool = "plan_advisor_inspect";
 const fileTools = new Set(["read", "grep", "find", "ls"]);
 export const inspectionNames = [...fileTools, gitTool];
+const ownSource = realpathSync(
+	fileURLToPath(new URL("./index.ts", import.meta.url)),
+);
+
+function fromPlanMode(tool: ToolInfo) {
+	try {
+		return realpathSync(tool.sourceInfo.path) === ownSource;
+	} catch {
+		return false;
+	}
+}
+
+export function handoffAvailability(
+	catalog: readonly ToolInfo[],
+	active: readonly string[],
+) {
+	const tool = catalog.find(({ name }) => name === handoffTool);
+	if (!tool || tool.exposure !== "model-only" || !fromPlanMode(tool))
+		return "missing or conflicting registration";
+	return active.includes(handoffTool) ? "available" : "inactive";
+}
 
 export function eligibleTool(tool: ToolInfo) {
 	// An MCP annotation describes intent, not workspace confinement. Do not trust
@@ -23,7 +46,7 @@ export function eligibleTool(tool: ToolInfo) {
 	return (
 		tool.exposure === "direct" &&
 		!tool.reachesTools &&
-		(tool.name === gitTool ||
+		((tool.name === gitTool && fromPlanMode(tool)) ||
 			(fileTools.has(tool.name) &&
 				tool.sourceInfo.path === `builtin:${tool.name}`))
 	);
@@ -103,25 +126,53 @@ function realPathInProject(root: string, actual: string) {
 }
 
 type Resources = Pick<BuildSystemPromptOptions, "contextFiles" | "skills">;
-export async function projectGuidance(root: string, resources?: Resources) {
-	const pathInProject = async (path: string) => {
-		const actual = await realpath(resolve(root, path)).catch(() => undefined);
-		return actual && realPathInProject(root, actual);
-	};
+export async function projectGuidance(
+	root: string,
+	resources: Resources | undefined,
+	signal: AbortSignal,
+) {
 	let remaining = 16_000;
 	const instructions: { path: string; content: string }[] = [];
 	for (const file of (resources?.contextFiles ?? []).slice(0, 50)) {
-		const path = await pathInProject(file.path);
-		if (!path || !remaining) continue;
-		const content = file.content.slice(0, remaining);
-		remaining -= content.length;
-		instructions.push({ path, content });
+		if (!remaining) break;
+		signal.throwIfAborted();
+		const input = { path: file.path };
+		try {
+			await scopePath(root, "read", input);
+			signal.throwIfAborted();
+			// Pi's cached content might be from a previous symlink target or branch.
+			const handle = await open(
+				input.path,
+				constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+			);
+			try {
+				signal.throwIfAborted();
+				if (!(await handle.stat()).isFile()) continue;
+				const buffer = Buffer.alloc(remaining);
+				const { bytesRead } = await handle.read(buffer, 0, remaining, 0);
+				remaining -= bytesRead;
+				instructions.push({
+					path: relative(root, input.path),
+					content: buffer.toString("utf8", 0, bytesRead),
+				});
+			} finally {
+				await handle.close();
+			}
+		} catch {
+			signal.throwIfAborted();
+			// Missing, inaccessible, or out-of-scope guidance is not shared.
+		}
 	}
 	const skills: { name: string; path: string }[] = [];
 	for (const skill of (resources?.skills ?? []).slice(0, 50)) {
-		const path = await pathInProject(skill.filePath);
+		signal.throwIfAborted();
+		const actual = await realpath(resolve(root, skill.filePath)).catch(
+			() => undefined,
+		);
+		const path = actual && realPathInProject(root, actual);
 		if (path) skills.push({ name: skill.name, path });
 	}
+	signal.throwIfAborted();
 	return { instructions, skills };
 }
 
@@ -182,6 +233,36 @@ export const gitParameters = Type.Object({
 });
 const run = promisify(execFile);
 
+export async function gitExecutable(
+	root: string,
+	path = process.env.PATH ?? "",
+) {
+	const outside = (candidate: string) => {
+		const rel = relative(root, candidate);
+		return isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`);
+	};
+	for (const raw of path.split(delimiter)) {
+		const dir = raw.replace(/^"(.*)"$/, "$1");
+		if (!isAbsolute(dir)) continue;
+		const candidate = join(
+			dir,
+			process.platform === "win32" ? "git.exe" : "git",
+		);
+		if (!outside(candidate)) continue;
+		try {
+			const actual = await realpath(candidate);
+			if (!outside(actual) || !(await stat(actual)).isFile()) continue;
+			await access(actual, constants.X_OK);
+			return actual;
+		} catch {
+			// Continue inspecting absolute PATH entries only.
+		}
+	}
+	throw new Error(
+		"No Git executable found on PATH outside the approved workspace",
+	);
+}
+
 export async function inspectGit(
 	root: string,
 	operation: (typeof operations)[number],
@@ -200,12 +281,13 @@ export async function inspectGit(
 		GIT_ALLOW_PROTOCOL: "",
 		GIT_NO_LAZY_FETCH: "1",
 	});
+	const executable = await gitExecutable(root);
 	const git = async (args: string[], absent = false) => {
 		signal?.throwIfAborted();
 		try {
 			return (
 				await run(
-					"git",
+					executable,
 					[
 						"--no-pager",
 						"--no-replace-objects",
@@ -296,7 +378,10 @@ export async function inspectGit(
 						"--no-ext-diff",
 						"--no-textconv",
 						"--no-renames",
-						"--ignore-submodules=all",
+						// Cached diffs can report gitlinks from the superproject alone.
+						...(operation === "staged"
+							? ["--ignore-submodules=none", "--submodule=short"]
+							: ["--ignore-submodules=all"]),
 						"--",
 					];
 	const text = await git([...prefix, ...args]);
@@ -309,6 +394,7 @@ export function showInspection(
 	ctx: ExtensionContext,
 	catalog: readonly ToolInfo[],
 	shared: ReadonlySet<string>,
+	active: readonly string[],
 ) {
 	const excluded = catalog
 		.filter((tool) => tool.name !== handoffTool && !shared.has(tool.name))
@@ -317,7 +403,7 @@ export function showInspection(
 				`${tool.name} (${eligibleTool(tool) ? "inactive" : "not a scoped inspection tool"})`,
 		);
 	ctx.ui.notify(
-		`Project Advisor tools: ${[...shared].join(", ") || "none"}. Excluded: ${excluded.join(", ") || "none"}.`,
+		`Project Advisor tools: ${[...shared].join(", ") || "none"}. Excluded: ${excluded.join(", ") || "none"}. Required handoff (${handoffTool}): ${handoffAvailability(catalog, active)}.`,
 		"info",
 	);
 }

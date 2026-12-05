@@ -34,6 +34,7 @@ import {
 	eligibleTool,
 	gitParameters,
 	gitTool,
+	handoffAvailability,
 	handoffTool,
 	inspectGit,
 	inspectionNames,
@@ -92,6 +93,8 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	let planning: Planning | undefined;
 	let pendingRefinement: string | undefined;
 	let project: ProjectConsent | undefined;
+	let policyResolved = false;
+	let policyGeneration = 0;
 	let resources:
 		| Pick<BuildSystemPromptOptions, "contextFiles" | "skills">
 		| undefined;
@@ -103,6 +106,8 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		planning = undefined;
 		pendingRefinement = undefined;
 		project = undefined;
+		policyResolved = false;
+		policyGeneration++;
 		resources = undefined;
 		declared.clear();
 		recentAdvice = undefined;
@@ -117,8 +122,15 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				.map((tool) => tool.name),
 		);
 	};
+	const handoffStatus = () =>
+		handoffAvailability(pi.getAllTools(), pi.getActiveTools());
 	const displayInspection = (ctx: ExtensionContext) =>
-		showInspection(ctx, pi.getAllTools(), activeInspection());
+		showInspection(
+			ctx,
+			pi.getAllTools(),
+			activeInspection(),
+			pi.getActiveTools(),
+		);
 
 	pi.registerTool({
 		name: gitTool,
@@ -168,7 +180,8 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 					? await consultAdvisor(ctx, h.input, turn, undefined, {
 							consent: h.consent,
 							tools,
-							guidance: await projectGuidance(h.consent.root, resources),
+							guidance: (signal) =>
+								projectGuidance(h.consent.root, resources, signal),
 						})
 					: { kind: "failed" };
 			} catch {
@@ -315,8 +328,10 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		const active = project && activeInspection();
 		const allows = (name: string) => {
 			if (!planModeEnabled) return name !== handoffTool && name !== gitTool;
-			if (planning?.revision || planning?.finish) return false;
-			if (planning?.handoff) return name === handoffTool;
+			if (!policyResolved || planning?.revision || planning?.finish)
+				return false;
+			if (planning?.handoff)
+				return name === handoffTool && handoffStatus() === "available";
 			if (active) return active.has(name);
 			return (
 				!disabledTools.has(name) && name !== handoffTool && name !== gitTool
@@ -344,13 +359,24 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			reason,
 		});
 		if (name === handoffTool) {
-			if (!planModeEnabled || !h || h.callId || event.parentToolCallId)
+			if (
+				!planModeEnabled ||
+				!policyResolved ||
+				!h ||
+				h.callId ||
+				event.parentToolCallId ||
+				handoffStatus() !== "available"
+			)
 				return block("No pending Plan Advisor handoff");
 			return;
 		}
 		if (name === gitTool && (!planModeEnabled || !project))
 			return block("Git inspection requires approved Project-aware Plan Mode");
 		if (!planModeEnabled) return;
+		if (!policyResolved)
+			return block(
+				"Plan Mode inspection policy is not resolved; tools are blocked",
+			);
 		if (planning?.revision || planning?.finish)
 			return {
 				block: true,
@@ -429,9 +455,23 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	// conversation, and adding it again on every notification would only repeat it.
 	pi.on("before_agent_start", async (event, ctx) => {
 		if (planModeEnabled) {
-			project = await currentProject(ctx).catch(() => undefined);
-			const { contextFiles, skills } = event.systemPromptOptions;
-			resources = { contextFiles, skills };
+			const generation = policyGeneration;
+			project = undefined;
+			policyResolved = false;
+			try {
+				const approved = await currentProject(ctx);
+				if (planModeEnabled && policyGeneration === generation) {
+					project = approved;
+					policyResolved = true;
+					const { contextFiles, skills } = event.systemPromptOptions;
+					resources = { contextFiles, skills };
+				}
+			} catch {
+				ctx.ui.notify(
+					"Could not resolve Plan Mode tool policy. Planning tools are blocked; check /plan-advisor-settings.",
+					"warning",
+				);
+			}
 		}
 		if (event.messageType !== "user") return;
 
@@ -591,9 +631,17 @@ After completing a step, put its [DONE:n] tag on a separate line.`,
 			refinement: flow.refinement,
 			draft: candidate.text,
 		};
+		if (!policyResolved) {
+			flow.candidate = candidate;
+			candidate.status =
+				"Plan mode — unreviewed (inspection policy unresolved)";
+			return;
+		}
 		if (project) {
-			if (!pi.getActiveTools().includes(handoffTool) || !declared.size) {
-				applyAdvice(flow, candidate, { kind: "failed" });
+			const availability = handoffStatus();
+			if (availability !== "available" || !declared.size) {
+				flow.candidate = candidate;
+				candidate.status = `Plan mode — unreviewed (${availability === "available" ? "no active inspection tools" : `advisor handoff ${availability}`})`;
 				return;
 			}
 			flow.handoff = {
