@@ -5,7 +5,11 @@ This optional extension is adapted from Pi 1.8.0’s [`packages/coding-agent/exa
 ## Usage
 
 1. Run `/plan` (or press Ctrl+Alt+P, or start Pi with `--plan`). You can supply separate advisor context with `/plan <goal>`. Ask Pi for a plan: it should put a numbered list under a visible `Plan:` header, with optional `Goal:` and `Constraints:` lines before the steps.
-2. Optionally turn on automatic feedback and choose a model with `/plan-advisor-settings`. When enabled, the Execute menu waits for the advisor and any one-pass revision. The advisor itself has no tools.
+2. Optionally turn on automatic feedback and choose a model with `/plan-advisor-settings`. **On** sends the draft with no tools. **Project-aware** asks you to approve sending workspace data to the selected provider/model. The Execute menu waits for the advisor and any one-pass revision.
 3. Choose Execute, Stay, or Refine. During execution, each completed step needs an explicit visible `[DONE:n]` on its own line. `/todos` shows progress. Mode and progress follow the active session branch.
 
-Plan Mode omits Bash, PowerShell, edit and write from model requests and blocks model calls to them. It never enables or restores tools on your behalf: use dedicated inspection tools from your Pi tool selection. Other active extension tools can still be present during exploration, but no tools are advertised in the advisor-driven drafting follow-up. These restrictions are a workflow guard, not a security sandbox.
+Plan Mode omits Bash, PowerShell, edit and write from model requests and blocks model calls to them. It never overrides your active tool selection. In draft-only Plan Mode, other active extension tools can still be present during exploration.
+
+In approved Project-aware Plan Mode, the primary and advisor share scoped native `read`, `grep`, `find`, and `ls` if active. `plan_git` is registered by Plan Mode and reads status/branch, staged and unstaged diffs, or recent history; it needs the working directory to be the repository root. Custom tools, MCP, shells, writes and tool runners are excluded from both planners. Use `/plan-advisor-tools` to see the current inspection tools and exclusions. Uncommitted or ignored files and Git history may contain sensitive data; approve only workspaces and providers you trust.
+
+Pi's permission hooks run for the advisor's tool calls. Plan Mode checks file paths and symlink targets at dispatch but is not an OS sandbox or a defense against concurrent filesystem/config changes, hard links, or malicious extensions. No inspection tools are available in the drafting-only follow-up.

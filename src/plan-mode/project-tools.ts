@@ -1,0 +1,323 @@
+import { execFile } from "node:child_process";
+import { realpath, stat } from "node:fs/promises";
+import { isAbsolute, relative, resolve, sep } from "node:path";
+import { promisify } from "node:util";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
+import type {
+	BuildSystemPromptOptions,
+	ExtensionContext,
+	ExtensionToolContext,
+	ToolInfo,
+} from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { check } from "../protocol.ts";
+
+export const gitTool = "plan_git";
+export const handoffTool = "plan_advisor_inspect";
+const fileTools = new Set(["read", "grep", "find", "ls"]);
+export const inspectionNames = [...fileTools, gitTool];
+
+export function eligibleTool(tool: ToolInfo) {
+	// An MCP annotation describes intent, not workspace confinement. Do not trust
+	// name collisions with native tools, or tools that can reach arbitrary tools.
+	return (
+		tool.exposure === "direct" &&
+		!tool.reachesTools &&
+		(tool.name === gitTool ||
+			(fileTools.has(tool.name) &&
+				tool.sourceInfo.path === `builtin:${tool.name}`))
+	);
+}
+
+function relativePath(root: string, path: string) {
+	const rel = relative(root, path);
+	return !isAbsolute(rel) &&
+		!rel.split(sep).some((p) => p === ".." || p.toLowerCase() === ".git")
+		? rel || "."
+		: undefined;
+}
+
+// Match the native tools' route to the target without their @, tilde, file URL,
+// shell-drive and Unicode-space aliases. Only pass back a canonical native path.
+const ambiguous = /[\u00a0\u2000-\u200a\u202f\u205f\u3000]/u;
+function nativePath(path: string) {
+	return (
+		!path.includes("\0") &&
+		!ambiguous.test(path) &&
+		!/^(?:[@~]|file:)/i.test(path) &&
+		(process.platform !== "win32" ||
+			!(
+				path.startsWith("/") ||
+				/^\\\\[?.]\\/.test(path) ||
+				path.replace(/^[a-z]:/i, "").includes(":")
+			)) &&
+		!path
+			.split(process.platform === "win32" ? /[\\/]/ : /\//)
+			.some((part) => part.toLowerCase() === ".git")
+	);
+}
+
+export async function scopePath(
+	root: string,
+	name: string,
+	input: Record<string, unknown>,
+) {
+	if (!fileTools.has(name)) return;
+	const path = input.path ?? (name === "read" ? undefined : ".");
+	check(
+		typeof path === "string" && nativePath(path),
+		"Use a native workspace path",
+	);
+	const requested = resolve(root, path);
+	check(
+		relativePath(root, requested),
+		"Path is outside the approved workspace",
+	);
+	let actual: string;
+	try {
+		actual = await realpath(requested);
+	} catch {
+		throw new Error("Path does not exist in the approved workspace");
+	}
+	check(
+		realPathInProject(root, actual) && nativePath(actual),
+		"Resolved path is outside the approved workspace",
+	);
+	const entry = await stat(actual);
+	check(
+		name === "read"
+			? entry.isFile()
+			: entry.isDirectory() || (name === "grep" && entry.isFile()),
+		"Inspection requires a regular file or directory",
+	);
+	input.path = actual;
+}
+
+function realPathInProject(root: string, actual: string) {
+	// Canonical casing matters for Windows directories with per-directory case sensitivity.
+	return (
+		(actual === root ||
+			actual.startsWith(root.endsWith(sep) ? root : `${root}${sep}`)) &&
+		relativePath(root, actual)
+	);
+}
+
+type Resources = Pick<BuildSystemPromptOptions, "contextFiles" | "skills">;
+export async function projectGuidance(root: string, resources?: Resources) {
+	const pathInProject = async (path: string) => {
+		const actual = await realpath(resolve(root, path)).catch(() => undefined);
+		return actual && realPathInProject(root, actual);
+	};
+	let remaining = 16_000;
+	const instructions: { path: string; content: string }[] = [];
+	for (const file of (resources?.contextFiles ?? []).slice(0, 50)) {
+		const path = await pathInProject(file.path);
+		if (!path || !remaining) continue;
+		const content = file.content.slice(0, remaining);
+		remaining -= content.length;
+		instructions.push({ path, content });
+	}
+	const skills: { name: string; path: string }[] = [];
+	for (const skill of (resources?.skills ?? []).slice(0, 50)) {
+		const path = await pathInProject(skill.filePath);
+		if (path) skills.push({ name: skill.name, path });
+	}
+	return { instructions, skills };
+}
+
+export function inspectionTools(
+	ctx: ExtensionToolContext,
+	shared: ReadonlySet<string>,
+	allowed: (name: string) => boolean,
+) {
+	let calls = 0;
+	let remaining = 32_000;
+	return ctx.tools
+		.filter((tool) => shared.has(tool.name) && allowed(tool.name))
+		.map(
+			(tool): AgentTool => ({
+				name: tool.name,
+				label: tool.name,
+				description: tool.description,
+				parameters: tool.parameters,
+				execute: async (_id, args, signal) => {
+					check(
+						++calls <= 12 && remaining > 0,
+						"Advisor tool budget exhausted",
+					);
+					signal?.throwIfAborted();
+					check(
+						allowed(tool.name),
+						"Tool is no longer available for project inspection",
+					);
+					const outcome = await ctx.executeTool(tool.name, args, { signal });
+					signal?.throwIfAborted();
+					// Hook rejection/details can contain unrelated data; never forward them,
+					// images, metadata, or structured results to the advisor.
+					check(
+						!outcome.isError,
+						"Inspection failed or was blocked by Pi permissions",
+					);
+					const full = outcome.result.content
+						.flatMap((block) => (block.type === "text" ? [block.text] : []))
+						.join("\n");
+					const limit = Math.min(8_000, remaining);
+					const text =
+						full.length > limit
+							? `${full.slice(0, Math.max(0, limit - 20))}\n[Output clipped]`.slice(
+									0,
+									limit,
+								)
+							: full;
+					remaining -= text.length;
+					return { content: [{ type: "text", text }], details: undefined };
+				},
+			}),
+		);
+}
+
+const operations = ["status", "staged", "unstaged", "history"] as const;
+export const gitParameters = Type.Object({
+	operation: Type.Union(operations.map((operation) => Type.Literal(operation))),
+});
+const run = promisify(execFile);
+
+export async function inspectGit(
+	root: string,
+	operation: (typeof operations)[number],
+	signal?: AbortSignal,
+) {
+	// Ignore inherited routing, transport, config and index overrides. Keep local
+	// repository config for ordinary and linked worktrees and disable its helpers.
+	const env = Object.fromEntries(
+		Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)),
+	);
+	Object.assign(env, {
+		GIT_CONFIG_NOSYSTEM: "1",
+		GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+		GIT_OPTIONAL_LOCKS: "0",
+		GIT_TERMINAL_PROMPT: "0",
+		GIT_ALLOW_PROTOCOL: "",
+		GIT_NO_LAZY_FETCH: "1",
+	});
+	const git = async (args: string[], absent = false) => {
+		signal?.throwIfAborted();
+		try {
+			return (
+				await run(
+					"git",
+					[
+						"--no-pager",
+						"--no-replace-objects",
+						"-c",
+						"core.fsmonitor=false",
+						"-c",
+						"core.untrackedCache=false",
+						...args,
+					],
+					{
+						cwd: root,
+						env,
+						signal,
+						windowsHide: true,
+						timeout: 8_000,
+						maxBuffer: 1_048_576,
+					},
+				)
+			).stdout;
+		} catch (error) {
+			if (absent && (error as { code?: unknown }).code === 1) return "";
+			throw new Error(
+				"Git inspection unavailable (not a repository, missing objects, cancellation, or output limit)",
+			);
+		}
+	};
+	check(operations.includes(operation), "Unknown Git inspection operation");
+	const top = (await git(["rev-parse", "--show-toplevel"])).replace(
+		/\r?\n$/,
+		"",
+	);
+	check(
+		(await realpath(top)) === root,
+		"Git inspection requires the approved workspace to be the repository root",
+	);
+	const prefix = [`--work-tree=${root}`];
+	if (operation === "status" || operation === "unstaged") {
+		// Even --no-ext-diff/--no-textconv does not suppress clean filters on
+		// worktree files. Override all locally defined filters before inspecting.
+		const keys = await git(
+			[
+				...prefix,
+				"config",
+				"--includes",
+				"--null",
+				"--name-only",
+				"--get-regexp",
+				"^filter\\..*\\.(clean|process|required)$",
+			],
+			true,
+		);
+		check(keys.length < 4_000, "Too many Git filters for safe inspection");
+		for (const key of new Set(keys.split("\0").filter(Boolean))) {
+			check(
+				/^filter\.[^=\r\n]+\.(?:clean|process|required)$/.test(key),
+				"Unsupported Git filter key",
+			);
+			prefix.push("-c", `${key}=${key.endsWith(".required") ? "false" : ""}`);
+		}
+	}
+	const args =
+		operation === "status"
+			? [
+					"status",
+					"--porcelain=v1",
+					"--branch",
+					"--no-ahead-behind",
+					"--ignore-submodules=all",
+					"--untracked-files=normal",
+				]
+			: operation === "history"
+				? [
+						"log",
+						"-12",
+						"--format=%h %s",
+						"--no-color",
+						"--no-notes",
+						"--no-show-signature",
+						"--no-decorate",
+						"--no-patch",
+						"HEAD",
+						"--",
+					]
+				: [
+						"diff",
+						...(operation === "staged" ? ["--cached"] : []),
+						"--no-color",
+						"--no-ext-diff",
+						"--no-textconv",
+						"--no-renames",
+						"--ignore-submodules=all",
+						"--",
+					];
+	const text = await git([...prefix, ...args]);
+	return text.length > 12_000
+		? `${text.slice(0, 12_000)}\n[Git output clipped]`
+		: text || "(no changes)";
+}
+
+export function showInspection(
+	ctx: ExtensionContext,
+	catalog: readonly ToolInfo[],
+	shared: ReadonlySet<string>,
+) {
+	const excluded = catalog
+		.filter((tool) => tool.name !== handoffTool && !shared.has(tool.name))
+		.map(
+			(tool) =>
+				`${tool.name} (${eligibleTool(tool) ? "inactive" : "not a scoped inspection tool"})`,
+		);
+	ctx.ui.notify(
+		`Project Advisor tools: ${[...shared].join(", ") || "none"}. Excluded: ${excluded.join(", ") || "none"}.`,
+		"info",
+	);
+}

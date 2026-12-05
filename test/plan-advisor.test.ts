@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import {
+	mkdir,
+	mkdtemp,
+	realpath,
+	rm,
+	stat,
+	symlink,
+	writeFile,
+} from "node:fs/promises";
 import { getCurrentTools, type TranscriptContext } from "@earendil-works/pi-ai";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,7 +29,9 @@ import {
 	fauxToolCall,
 } from "@earendil-works/pi-ai/providers/faux";
 import { Type } from "typebox";
+import { localGit } from "../src/git.ts";
 import { loadAdvisor, saveAdvisor } from "../src/plan-mode/advisor.ts";
+import { gitTool, handoffTool } from "../src/plan-mode/project-tools.ts";
 import { extractPlan } from "../src/plan-mode/utils.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -43,6 +53,8 @@ async function setup(t: TestContext, withPlan = true) {
 	const cwd = join(dir, "workspace");
 	const home = join(dir, "agent");
 	await Promise.all([mkdir(cwd), mkdir(home)]);
+	await writeFile(join(cwd, "AGENTS.md"), "WORKSPACE_PLAN_GUIDANCE\n");
+	await writeFile(join(dir, "outside.txt"), "OUTSIDE_WORKSPACE_EVIDENCE");
 	const skillDir = join(home, "skills", "private-plan");
 	await mkdir(skillDir, { recursive: true });
 	await writeFile(
@@ -69,7 +81,7 @@ async function setup(t: TestContext, withPlan = true) {
 	});
 	const advisor = fauxProvider({
 		provider: "plan-advisor",
-		models: [{ id: "test" }],
+		models: [{ id: "test" }, { id: "other" }],
 	});
 	const model = {
 		provider: advisor.getModel().provider,
@@ -100,10 +112,18 @@ async function setup(t: TestContext, withPlan = true) {
 			: [root],
 		extensionFactories: [
 			(pi) => {
+				pi.on("tool_call", (event) => {
+					if (
+						event.toolName === "read" &&
+						String(event.input.path).endsWith("protected.txt")
+					)
+						return { block: true, reason: "Fixture permission denial" };
+				});
 				pi.registerTool({
 					name: "test_data",
 					label: "Fixture",
 					description: "Return fixture evidence",
+					annotations: { readOnlyHint: true },
 					parameters: Type.Object({}),
 					async execute() {
 						toolRuns++;
@@ -123,12 +143,16 @@ async function setup(t: TestContext, withPlan = true) {
 	const commands: string[] = [];
 	let nextMenu = stay;
 	let settingsChoice = "On";
+	let confirmProject = false;
+	const consents: string[] = [];
+	const notifications: string[] = [];
 	let refinement: string | undefined;
 	let menuCount = 0;
 	const ui: Pick<
 		ExtensionUIContext,
 		| "select"
 		| "input"
+		| "confirm"
 		| "editor"
 		| "notify"
 		| "setStatus"
@@ -153,10 +177,16 @@ async function setup(t: TestContext, withPlan = true) {
 		async input() {
 			return "plan-advisor";
 		},
+		async confirm(title, message) {
+			consents.push(`${title}\n${message}`);
+			return confirmProject;
+		},
 		async editor() {
 			return refinement;
 		},
-		notify() {},
+		notify(message) {
+			notifications.push(message);
+		},
 		setStatus(key, text) {
 			status.set(key, text);
 		},
@@ -199,8 +229,16 @@ async function setup(t: TestContext, withPlan = true) {
 		primary,
 		advisor,
 		home,
+		cwd,
 		events,
 		commands,
+		consents,
+		notifications,
+		async configureProject(approve: boolean) {
+			settingsChoice = "Project-aware";
+			confirmProject = approve;
+			await session.prompt("/plan-advisor-settings");
+		},
 		enable: () => saveAdvisor(home, { enabled: true, model }),
 		toolRuns: () => toolRuns,
 		menuCount: () => menuCount,
@@ -318,6 +356,234 @@ await test("automatic advisor sees only the draft and scoped user request, then 
 	]);
 	assert.equal(f.advisor.state.callCount, 1);
 	assert.equal(f.toolRuns(), 1);
+});
+
+const call = (name: string, args: Parameters<typeof fauxToolCall>[1] = {}) =>
+	reply(fauxToolCall(name, args), { stopReason: "toolUse" });
+
+await test("Project-aware consent is explicit and tied to the model, workspace and scope version", async (t) => {
+	const f = await setup(t);
+	await f.enable();
+	await f.configureProject(false);
+	assert.equal((await loadAdvisor(f.home))?.project, undefined);
+	assert.match(f.consents.at(-1) ?? "", /staged\/unstaged diffs/);
+	await f.configureProject(true);
+	const cfg = await loadAdvisor(f.home);
+	assert.ok(cfg?.project);
+	assert.equal(cfg.project.root, await realpath(f.cwd));
+	assert.match(
+		f.notifications.at(-1) ?? "",
+		/test_data \(not a scoped inspection tool\)/,
+	);
+	await f.session.prompt("/plan");
+	for (const [i, changed] of [
+		{ ...cfg, model: { provider: "plan-advisor", model: "other" } },
+		{ ...cfg, project: { ...cfg.project, root: f.home } },
+		{ ...cfg, project: { ...cfg.project, version: -1 } },
+	].entries()) {
+		await saveAdvisor(f.home, changed);
+		f.primary.setResponses([reply(`${plan}\n3. Check scope ${i}.`)]);
+		f.advisor.setResponses([
+			(ctx) => {
+				assert.deepEqual(getCurrentTools(ctx.messages), []);
+				assert.doesNotMatch(
+					JSON.stringify(ctx.messages),
+					/WORKSPACE_PLAN_GUIDANCE/,
+				);
+				return verdict();
+			},
+		]);
+		await f.session.prompt("Check consent boundaries");
+		assert.equal(f.advisor.state.callCount, i + 1);
+	}
+});
+
+await test("both project planners can inspect the live checkout through the same permissions, without sharing history", async (t) => {
+	const f = await setup(t);
+	const git = (args: string[]) => localGit(f.cwd, args);
+	await git(["init", "-b", "plan-topic"]);
+	await git(["config", "user.name", "Fixture"]);
+	await git(["config", "user.email", "fixture@example.invalid"]);
+	await writeFile(join(f.cwd, "live.txt"), "committed\n");
+	await git(["add", "live.txt"]);
+	await git(["commit", "-m", "fixture commit"]);
+	await writeFile(join(f.cwd, "live.txt"), "STAGED_PROJECT_EVIDENCE\n");
+	await git(["add", "live.txt"]);
+	await writeFile(join(f.cwd, "live.txt"), "UNSTAGED_PROJECT_EVIDENCE\n");
+	await writeFile(join(f.cwd, "protected.txt"), "DENIED_FILE_EVIDENCE");
+	await symlink(f.home, join(f.cwd, "escape"), "junction");
+	await f.configureProject(true);
+	f.primary.setResponses([reply("Old response")]);
+	await f.session.prompt("PRIVATE_PRIMARY_TRANSCRIPT");
+	await f.session.prompt(`/plan ${goal}`);
+	const names = (ctx: TranscriptContext) =>
+		getCurrentTools(ctx.messages)
+			.map(({ name }) => name)
+			.sort();
+	const expectation = [gitTool, "read"].sort();
+	const handoff = (ctx: TranscriptContext) => {
+		assert.deepEqual(names(ctx), [handoffTool]);
+		return call(handoffTool);
+	};
+	f.primary.setResponses([
+		(ctx) => {
+			assert.deepEqual(names(ctx), expectation);
+			return call("read", { path: "live.txt" });
+		},
+		(ctx) => {
+			assert.match(
+				JSON.stringify(ctx.messages.at(-1)),
+				/UNSTAGED_PROJECT_EVIDENCE/,
+			);
+			return call("read", { path: "escape/skills/private-plan/SKILL.md" });
+		},
+		(ctx) => {
+			assert.match(
+				JSON.stringify(ctx.messages.at(-1)),
+				/outside the approved workspace/,
+			);
+			return reply(plan);
+		},
+		handoff,
+		(ctx) => {
+			assert.equal(f.menuCount(), 0);
+			assert.deepEqual(names(ctx), []);
+			assert.match(JSON.stringify(ctx.messages.at(-1)), /compatible migration/);
+			return reply(revised);
+		},
+	]);
+	f.advisor.setResponses([
+		(ctx) => {
+			assert.deepEqual(names(ctx), expectation);
+			assert.deepEqual(
+				ctx.messages.map(({ role }) => role),
+				["system", "user"],
+			);
+			const payload = JSON.stringify(ctx);
+			assert.match(payload, /WORKSPACE_PLAN_GUIDANCE/);
+			assert.doesNotMatch(
+				payload,
+				/PRIVATE_PRIMARY_TRANSCRIPT|UNSTAGED_PROJECT_EVIDENCE|PRIVATE_SKILL_BODY/,
+			);
+			return call(gitTool, { operation: "unstaged" });
+		},
+		(ctx) => {
+			assert.match(
+				JSON.stringify(ctx.messages.at(-1)),
+				/UNSTAGED_PROJECT_EVIDENCE/,
+			);
+			return call("read", { path: "live.txt" });
+		},
+		(ctx) => {
+			assert.match(
+				JSON.stringify(ctx.messages.at(-1)),
+				/UNSTAGED_PROJECT_EVIDENCE/,
+			);
+			return call("read", { path: "protected.txt" });
+		},
+		(ctx) => {
+			assert.match(
+				JSON.stringify(ctx.messages.at(-1)),
+				/blocked by Pi permissions/,
+			);
+			assert.doesNotMatch(JSON.stringify(ctx), /DENIED_FILE_EVIDENCE/);
+			return call("test_data");
+		},
+		(ctx) => {
+			assert.doesNotMatch(JSON.stringify(ctx), /RAW_TOOL_RESULT/);
+			return verdict(concern);
+		},
+	]);
+	await f.session.prompt("Draft an implementation plan");
+	assert.equal(f.advisor.state.callCount, 5);
+	assert.equal(f.toolRuns(), 0);
+	assert.deepEqual(f.events, [
+		"Plan mode — revised after advisor feedback (not re-reviewed)",
+	]);
+	await writeFile(join(f.cwd, "live.txt"), "NEW_WORKTREE_EVIDENCE\n");
+	f.primary.setResponses([
+		reply(plan),
+		handoff,
+		reply("Keeping the original draft."),
+	]);
+	f.advisor.setResponses([
+		call("read", { path: "live.txt" }),
+		(ctx) => {
+			assert.match(
+				JSON.stringify(ctx.messages.at(-1)),
+				/NEW_WORKTREE_EVIDENCE/,
+			);
+			return verdict();
+		},
+	]);
+	await f.session.prompt("Revisit without changing the draft");
+	assert.equal(f.advisor.state.callCount, 7);
+	assert.equal(f.events.at(-1), "Plan mode — advisor found no material gaps");
+});
+
+await test(
+	"cancelling a project-aware handoff suppresses the plan menu",
+	{ timeout: 10_000 },
+	async (t) => {
+		const f = await setup(t);
+		await f.configureProject(true);
+		await f.session.prompt("/plan");
+		f.primary.setResponses([reply(plan), call(handoffTool)]);
+		let markStarted: (signal: AbortSignal) => void = () => {};
+		const started = new Promise<AbortSignal>((resolve) => {
+			markStarted = resolve;
+		});
+		let finish: () => void = () => {};
+		const pending = new Promise<ReturnType<typeof verdict>>((resolve) => {
+			finish = () => resolve(verdict());
+		});
+		f.advisor.setResponses([
+			(_ctx, options) => {
+				assert.ok(options?.signal);
+				markStarted(options.signal);
+				return pending;
+			},
+		]);
+		try {
+			const run = f.session.prompt(goal);
+			const signal = await started;
+			await Promise.all([run, f.session.abort()]);
+			assert.equal(signal.aborted, true);
+			assert.equal(f.menuCount(), 0);
+		} finally {
+			finish();
+		}
+	},
+);
+
+await test("a missing project handoff is unreviewed and implementation still requires Execute", async (t) => {
+	const f = await setup(t);
+	await f.configureProject(true);
+	await f.session.prompt("/plan");
+	f.primary.setResponses([reply(plan), reply("I did not call the advisor")]);
+	await f.session.prompt(goal);
+	assert.equal(f.advisor.state.callCount, 0);
+	assert.match(f.events.at(-1) ?? "", /unreviewed/);
+	f.executeNext();
+	f.primary.setResponses([
+		reply(plan),
+		call(handoffTool),
+		reply("Keeping the original draft."),
+		(ctx) => {
+			assert.match(JSON.stringify(ctx.messages.at(-1)), /Selected plan:/);
+			assert.doesNotMatch(
+				JSON.stringify(ctx.messages.at(-1)),
+				/Plan Advisor handoff/,
+			);
+			return reply("[DONE:1]\n[DONE:2]");
+		},
+	]);
+	f.advisor.setResponses([verdict()]);
+	await f.session.prompt(goal);
+	await f.session.waitForIdle();
+	assert.equal(f.advisor.state.callCount, 1);
+	assert.equal(f.menuCount(), 2);
+	assert.equal(f.primary.state.callCount, 6);
 });
 
 await test("staying in Plan Mode neither re-reviews identical drafts nor executes stale/hidden drafts", async (t) => {
