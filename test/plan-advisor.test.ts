@@ -107,6 +107,7 @@ async function setup(t: TestContext, withPlan = true) {
 		retry: { enabled: false },
 	});
 	let toolRuns = 0;
+	const deniedReads = new Set(["protected.txt"]);
 	let context: ExtensionContext | undefined;
 	const loader = new DefaultResourceLoader({
 		cwd,
@@ -124,7 +125,9 @@ async function setup(t: TestContext, withPlan = true) {
 				pi.on("tool_call", (event) => {
 					if (
 						event.toolName === "read" &&
-						String(event.input.path).endsWith("protected.txt")
+						[...deniedReads].some((name) =>
+							String(event.input.path).endsWith(name),
+						)
 					)
 						return { block: true, reason: "Fixture permission denial" };
 				});
@@ -241,6 +244,7 @@ async function setup(t: TestContext, withPlan = true) {
 		status,
 		primary,
 		advisor,
+		deniedReads,
 		home,
 		cwd,
 		events,
@@ -597,6 +601,49 @@ await test("a missing project handoff is unreviewed and implementation still req
 	assert.equal(f.advisor.state.callCount, 1);
 	assert.equal(f.menuCount(), 2);
 	assert.equal(f.primary.state.callCount, 6);
+});
+
+await test("guidance is not sent when native read is denied or inactive", async (t) => {
+	const f = await setup(t);
+	await f.configureProject(true);
+	await f.session.prompt("/plan");
+	f.deniedReads.add("AGENTS.md");
+	for (const inspect of [
+		["read", gitTool, handoffTool],
+		[gitTool, handoffTool],
+	]) {
+		f.session.setActiveToolsByName(inspect);
+		f.primary.setResponses([
+			reply(plan),
+			call(handoffTool),
+			reply("Keep the draft"),
+		]);
+		f.advisor.setResponses([
+			(ctx) => {
+				assert.doesNotMatch(
+					JSON.stringify(ctx.messages),
+					/WORKSPACE_PLAN_GUIDANCE|Fixture permission denial/,
+				);
+				const user = ctx.messages.at(-1);
+				assert.ok(user?.role === "user");
+				const text =
+					typeof user.content === "string"
+						? user.content
+						: user.content
+								.flatMap((part) => (part.type === "text" ? [part.text] : []))
+								.join("");
+				assert.match(text, /"instructions":\[\]/);
+				return verdict();
+			},
+		]);
+		await f.session.prompt(goal);
+		f.deniedReads.delete("AGENTS.md");
+	}
+	assert.equal(f.advisor.state.callCount, 2);
+	assert.deepEqual(f.events, [
+		"Plan mode — advisor found no material gaps",
+		"Plan mode — advisor found no material gaps",
+	]);
 });
 
 await test("unresolved planning policy blocks custom tool dispatch and surfaces the failure", async (t) => {

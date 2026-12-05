@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { constants, realpathSync } from "node:fs";
-import { access, open, realpath, stat } from "node:fs/promises";
+import { access, realpath, stat } from "node:fs/promises";
 import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -80,20 +80,16 @@ function nativePath(path: string) {
 	);
 }
 
-export async function scopePath(
-	root: string,
-	name: string,
-	input: Record<string, unknown>,
-) {
-	if (!fileTools.has(name)) return;
-	const path = input.path ?? (name === "read" ? undefined : ".");
+async function resolveInspectionPath(root: string, cwd: string, path: unknown) {
 	check(
 		typeof path === "string" && nativePath(path),
 		"Use a native workspace path",
 	);
 	const requested = resolve(root, path);
+	// Accept Pi's known checkout alias as a lexical path, but verify where it
+	// actually leads before dispatch, just as for links within the workspace.
 	check(
-		relativePath(root, requested),
+		relativePath(root, requested) || relativePath(cwd, requested),
 		"Path is outside the approved workspace",
 	);
 	let actual: string;
@@ -106,6 +102,18 @@ export async function scopePath(
 		realPathInProject(root, actual) && nativePath(actual),
 		"Resolved path is outside the approved workspace",
 	);
+	return actual;
+}
+
+export async function scopePath(
+	root: string,
+	name: string,
+	input: Record<string, unknown>,
+	cwd = root,
+) {
+	if (!fileTools.has(name)) return;
+	const path = input.path ?? (name === "read" ? undefined : ".");
+	const actual = await resolveInspectionPath(root, cwd, path);
 	const entry = await stat(actual);
 	check(
 		name === "read"
@@ -128,49 +136,45 @@ function realPathInProject(root: string, actual: string) {
 type Resources = Pick<BuildSystemPromptOptions, "contextFiles" | "skills">;
 export async function projectGuidance(
 	root: string,
+	cwd: string,
 	resources: Resources | undefined,
 	signal: AbortSignal,
+	read?: AgentTool,
 ) {
 	let remaining = 16_000;
 	const instructions: { path: string; content: string }[] = [];
-	for (const file of (resources?.contextFiles ?? []).slice(0, 50)) {
-		if (!remaining) break;
+	for (const file of (resources?.contextFiles ?? []).slice(0, 8)) {
+		if (!read || !remaining) break;
 		signal.throwIfAborted();
-		const input = { path: file.path };
 		try {
-			await scopePath(root, "read", input);
+			const path = await resolveInspectionPath(root, cwd, file.path);
 			signal.throwIfAborted();
-			// Pi's cached content might be from a previous symlink target or branch.
-			const handle = await open(
-				input.path,
-				constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+			// Use the same native dispatch and Pi permission hooks as model calls.
+			// Never send Pi's cached content from an earlier branch/link target.
+			const result = await read.execute(
+				"plan-guidance",
+				{ path, limit: 120 },
+				signal,
 			);
-			try {
-				signal.throwIfAborted();
-				if (!(await handle.stat()).isFile()) continue;
-				const buffer = Buffer.alloc(remaining);
-				const { bytesRead } = await handle.read(buffer, 0, remaining, 0);
-				remaining -= bytesRead;
-				instructions.push({
-					path: relative(root, input.path),
-					content: buffer.toString("utf8", 0, bytesRead),
-				});
-			} finally {
-				await handle.close();
-			}
+			signal.throwIfAborted();
+			const content = result.content
+				.flatMap((part) => (part.type === "text" ? [part.text] : []))
+				.join("\n")
+				.slice(0, remaining);
+			if (content) instructions.push({ path: relative(root, path), content });
+			remaining -= content.length;
 		} catch {
 			signal.throwIfAborted();
-			// Missing, inaccessible, or out-of-scope guidance is not shared.
+			// Missing, denied, or out-of-scope guidance is not shared.
 		}
 	}
 	const skills: { name: string; path: string }[] = [];
 	for (const skill of (resources?.skills ?? []).slice(0, 50)) {
 		signal.throwIfAborted();
-		const actual = await realpath(resolve(root, skill.filePath)).catch(
+		const path = await resolveInspectionPath(root, cwd, skill.filePath).catch(
 			() => undefined,
 		);
-		const path = actual && realPathInProject(root, actual);
-		if (path) skills.push({ name: skill.name, path });
+		if (path) skills.push({ name: skill.name, path: relative(root, path) });
 	}
 	signal.throwIfAborted();
 	return { instructions, skills };
@@ -385,9 +389,14 @@ export async function inspectGit(
 						"--",
 					];
 	const text = await git([...prefix, ...args]);
-	return text.length > 12_000
-		? `${text.slice(0, 12_000)}\n[Git output clipped]`
-		: text || "(no changes)";
+	const excluded = operation === "unstaged" || operation === "status";
+	const report =
+		text.length > 12_000
+			? `${text.slice(0, 12_000)}\n[Git output clipped]`
+			: text || (excluded ? "(no changes outside submodules)" : "(no changes)");
+	return excluded
+		? `[Submodule state excluded; use staged inspection for staged pointer changes.]\n${report}`
+		: report;
 }
 
 export function showInspection(

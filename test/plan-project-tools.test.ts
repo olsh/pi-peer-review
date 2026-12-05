@@ -5,6 +5,7 @@ import {
 	readFile,
 	realpath,
 	rm,
+	symlink,
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -68,17 +69,38 @@ await test("project guidance reads verified live content, not Pi's cached text",
 	await mkdir(root);
 	const path = join(root, "AGENTS.md");
 	const outside = join(home, "outside.md");
+	const alias = join(home, "alias");
+	await symlink(root, alias, "junction");
+	await symlink(home, join(root, "escape"), "junction");
 	await writeFile(path, "live guidance");
 	await writeFile(outside, "outside content");
 	const guidance = await projectGuidance(
 		root,
+		alias,
 		{
 			contextFiles: [
-				{ path, content: "old outside content" },
+				{ path: join(alias, "AGENTS.md"), content: "old outside content" },
 				{ path: outside, content: "external" },
+				{
+					path: join(alias, "escape", "outside.md"),
+					content: "external symlink",
+				},
 			],
 		},
 		new AbortController().signal,
+		{
+			name: "read",
+			label: "Fixture reader",
+			description: "Read fixture guidance",
+			parameters: Type.Object({}),
+			async execute(_id, args) {
+				assert.deepEqual(args, { path, limit: 120 });
+				return {
+					content: [{ type: "text", text: await readFile(path, "utf8") }],
+					details: undefined,
+				};
+			},
+		},
 	);
 	assert.deepEqual(guidance, {
 		instructions: [{ path: "AGENTS.md", content: "live guidance" }],
@@ -122,6 +144,11 @@ await test("Git staged diff includes pointer-only changes without a nested submo
 	const staged = await inspectGit(root, "staged");
 	assert.ok(staged.includes(`-Subproject commit ${from}`));
 	assert.ok(staged.includes(`+Subproject commit ${to}`));
+	assert.match(await inspectGit(root, "status"), /Submodule state excluded/);
+	assert.match(
+		await inspectGit(root, "unstaged"),
+		/Submodule state excluded[\s\S]*no changes outside submodules/,
+	);
 });
 
 await test("Git planning inspection reads live changes without running configured helpers or writing the index", async (t) => {

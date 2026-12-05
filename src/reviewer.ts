@@ -33,9 +33,9 @@ export const result = (text: string) => ({
 	content: [{ type: "text" as const, text }],
 	details: undefined,
 });
-// Use the reviewer's scoped Git readers instead of the primary's filesystem tools.
+// Use the reviewer's committed-tree readers, not the primary's live-workspace tools.
 const forbidden =
-	/^(?:peer_review(?:_|$)|subagent|agent_|multi_tool_use|(?:bash|powershell|edit|write|read|grep|find|ls|codemode|tool_search|files|inspect|history)$)/i;
+	/^(?:peer_review(?:_|$)|subagent|agent_|multi_tool_use|(?:bash|powershell|edit|write|read|grep|find|ls|codemode|tool_search|files|inspect|history|plan_git)$)/i;
 type ToolMetadata = Pick<
 	ToolInfo,
 	"name" | "annotations" | "exposure" | "reachesTools"

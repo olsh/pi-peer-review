@@ -104,6 +104,7 @@ await test("inherits only callable read-only tools and rechecks permissions at e
 		"write",
 		"read",
 		"codemode",
+		"plan_git",
 		"peer_review_exchange",
 	];
 	const readOnly = { readOnlyHint: true };

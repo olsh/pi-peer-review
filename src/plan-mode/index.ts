@@ -175,13 +175,20 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				planning?.handoff === h &&
 				activeInspection().has(name);
 			const tools = inspectionTools(ctx, h.shared, allowed);
+			const read = tools.find(({ name }) => name === "read");
 			try {
 				h.advice = tools.length
 					? await consultAdvisor(ctx, h.input, turn, undefined, {
 							consent: h.consent,
 							tools,
 							guidance: (signal) =>
-								projectGuidance(h.consent.root, resources, signal),
+								projectGuidance(
+									h.consent.root,
+									ctx.cwd,
+									resources,
+									signal,
+									read,
+								),
 						})
 					: { kind: "failed" };
 			} catch {
@@ -350,7 +357,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	});
 
 	// Apply the same restrictions to dispatch, including nested calls.
-	pi.on("tool_call", async (event) => {
+	pi.on("tool_call", async (event, ctx) => {
 		const name = event.toolName;
 		const h = planning?.handoff;
 		const block = (reason: string) => ({
@@ -397,7 +404,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 					`Plan mode: ${name} is not approved for workspace inspection`,
 				);
 			try {
-				await scopePath(project.root, name, event.input);
+				await scopePath(project.root, name, event.input, ctx.cwd);
 			} catch (error) {
 				return {
 					block: true,
