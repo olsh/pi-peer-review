@@ -16,7 +16,7 @@ import {
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { defaults, load } from "../src/config.ts";
-import { pickReviewerModel } from "../src/model-picker.ts";
+import { pickModel } from "../src/model-picker.ts";
 import { settings } from "../src/ui.ts";
 
 const [alpha] = fauxProvider({
@@ -67,10 +67,7 @@ async function openPicker(models = registry, bindings = getKeybindings()) {
 		input: unexpected,
 		select: unexpected,
 	};
-	const picked = pickReviewerModel(
-		{ mode: "tui", ui, modelRegistry: models },
-		saved,
-	);
+	const picked = pickModel({ mode: "tui", ui, modelRegistry: models }, saved);
 	await Promise.resolve();
 	const component = dialog;
 	assert.ok(component && isFocusable(component));
@@ -188,10 +185,7 @@ await test("RPC uses standard dialogs and returns the exact selected model", asy
 		},
 	};
 	assert.equal(
-		await pickReviewerModel(
-			{ mode: "rpc", ui, modelRegistry: registry },
-			saved,
-		),
+		await pickModel({ mode: "rpc", ui, modelRegistry: registry }, saved),
 		offline,
 	);
 });

@@ -4,7 +4,7 @@ import {
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { defaults, load, save, validate, modelFor } from "./config.ts";
-import { pickReviewerModel } from "./model-picker.ts";
+import { pickModel } from "./model-picker.ts";
 import { priorities, check } from "./protocol.ts";
 export async function settings(ctx: ExtensionContext) {
 	check(ctx.hasUI, "Settings picker requires interactive Pi");
@@ -34,7 +34,7 @@ export async function settings(ctx: ExtensionContext) {
 		check(v, "Settings unchanged");
 		return v;
 	};
-	const model = await pickReviewerModel(ctx, old?.reviewer);
+	const model = await pickModel(ctx, old?.reviewer);
 	check(model, "Settings unchanged");
 	const { provider, id } = model;
 	const thinkingLevel = await pick(

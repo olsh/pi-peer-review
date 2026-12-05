@@ -22,16 +22,16 @@ type PickerContext = Pick<ExtensionContext, "mode"> & {
 		"getAvailable" | "getAll"
 	>;
 };
-const title = "Reviewer model";
 const pageSize = 8;
 const modelKey = (provider: string, id: string) =>
 	JSON.stringify([provider, id]);
 const nextScope = (scope: Scope) =>
 	scope === "Connected" ? "All" : "Connected";
 
-export async function pickReviewerModel(
+export async function pickModel(
 	ctx: PickerContext,
 	current?: { provider: string; model: string },
+	title = "Reviewer model",
 ) {
 	const connected = ctx.modelRegistry.getAvailable();
 	const availableKeys = new Set(
@@ -69,9 +69,7 @@ export async function pickReviewerModel(
 	if (ctx.mode !== "tui") {
 		// RPC clients support standard dialogs, not custom terminal components.
 		const scope = await ctx.ui.select(
-			catalog.Connected.length
-				? "Reviewer model scope"
-				: emptyMessage("Connected"),
+			catalog.Connected.length ? `${title} scope` : emptyMessage("Connected"),
 			["Connected", "All"],
 		);
 		if (scope !== "Connected" && scope !== "All") return;

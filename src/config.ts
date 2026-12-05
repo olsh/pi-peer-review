@@ -1,6 +1,4 @@
-import { mkdir, readFile, rename, writeFile, rm } from "node:fs/promises";
-import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { readSettings, writeSettings } from "./settings-file.ts";
 import {
 	getSupportedThinkingLevels,
 	type ModelThinkingLevel,
@@ -96,26 +94,10 @@ export function validate(value: unknown): Config {
 	};
 }
 export async function load(dir: string) {
-	try {
-		return validate(
-			JSON.parse(await readFile(join(dir, "peer-review.json"), "utf8")),
-		);
-	} catch (e) {
-		if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-		throw e;
-	}
+	return readSettings(dir, "peer-review.json", validate);
 }
 export async function save(dir: string, config: Config) {
-	const data = JSON.stringify(validate(config), null, 2);
-	await mkdir(dir, { recursive: true });
-	const dest = join(dir, "peer-review.json"),
-		tmp = dest + randomUUID();
-	try {
-		await writeFile(tmp, `${data}\n`, { mode: 0o600 });
-		await rename(tmp, dest);
-	} finally {
-		await rm(tmp, { force: true });
-	}
+	await writeSettings(dir, "peer-review.json", validate(config));
 }
 export async function modelFor(
 	ctx: Pick<ExtensionContext, "modelRegistry">,

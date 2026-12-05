@@ -15,6 +15,13 @@
 
 `vendor/rubric.md` is copied unchanged from `codex-rs/prompts/templates/review/rubric.md` at Codex commit **3ce8141ab3590a1afb0e5845e2e1e90647f36910**, under Apache-2.0. The upstream LICENSE is at the repository root; upstream NOTICE is in `vendor/NOTICE`. The first reviewer response uses the original Codex JSON schema, with the extension requiring an explicit numeric priority. We wrap validated results in the versioned protocol ourselves and assign IDs. Debate and remediation use separate prompts.
 
+## Automatic Plan Advisor
+
+- `src/plan-mode/` adapts Pi's MIT-licensed `packages/coding-agent/examples/extensions/plan-mode` at **800bd82733d8ef7bbface0d9dc687b9bb857af19** (1.8.0). Its entry point is deliberately excluded from the default package manifest so existing `/plan` installs are not replaced or double-loaded. It can also run by itself.
+- `/plan-advisor-settings` reuses the same picker and active model registry, but its user-level file is independent of the code-review settings. The advisor uses a fresh, one-request `streamSimple` context with no tools or project resources. It has a 60-second budget and accepts up to three validated concerns. There is no Codex rubric, Git state, or push authorization in this path.
+- The bundled Plan Mode checks for a visible numbered `Plan:` in a successful `turn_end` without tool calls or queued work. This boundary still exposes the primary's abort signal. For material feedback, Plan Mode appends one visible critique and requests a drafting continuation; revision tool calls are blocked. `agent_settled` offers the Execute menu only after the run finishes without cancellation. A failed advisor leaves an explicitly unreviewed draft; a failed revision leaves the original draft with a warning. No review result switches to execution.
+- SDK tests load the real package and optional entry point, exercise the picker and menu, and script both providers. They verify the isolated request, ordering, reuse of advice for an identical draft, revision, explicit execution, errors/timeouts, and cancellation. They are not live-provider tests.
+
 ## Implementation sequence
 
 1. Establish private repository, package, prompt provenance, and CI contract.

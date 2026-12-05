@@ -34,6 +34,16 @@ The user-level file is `<Pi agent directory>/peer-review.json` (normally `~/.pi/
 
 New settings automatically share callable tools marked read-only by Pi, subject to the exclusions below. Older settings keep their `readOnlyTools` list as an additional limit (no tools if omitted or empty). If a listed tool is unavailable or no longer eligible, review stops and `/peer-review permissions` names it. To switch to automatic sharing, run `/peer-review-settings` and confirm the one-time migration. Declining leaves settings unchanged. To restrict what the reviewer can access, hide tools or disable untrusted MCP servers in Pi. Do not put credentials in this file. A repository cannot opt itself out via a project-local settings file.
 
+## Optional: automatic Plan Advisor
+
+The package includes a separately loadable [Plan Mode](src/plan-mode/README.md). It is **not loaded by default**. To switch, first disable your existing Plan Mode (for an auto-discovered copy, move its folder out of `~/.pi/agent/extensions/`). Do not load both copies: they register the same `/plan` command and shortcut.
+
+From this checkout, try it for one invocation with `pi -e ./src/plan-mode/index.ts`. To load it every time, add the absolute path to the checkout's `src/plan-mode/index.ts` to the `extensions` array in your Pi agent directory's `settings.json`, then restart or `/reload`. This also works with the copy in an installed package checkout. You can load it with or without the main peer-review extension.
+
+Run **`/plan-advisor-settings`**, select **On**, and pick a model from your Pi registry. The default is **Off**. Settings are saved separately in `plan-advisor.json`; no code reviewer setup is required. After that, use **`/plan`** normally. In interactive Pi, a new numbered `Plan:` draft is automatically reviewed before the Execute menu. If the advisor raises concerns, the primary gets one drafting follow-up to revise or explain disagreements. The revision is not re-reviewed. Only choosing **Execute** starts implementation. If the advisor times out or fails, the menu marks the draft **unreviewed**; cancelling the run closes it without an execution prompt.
+
+The advisor has no tools. It receives the visible draft, the first user request in the current planning run, and the latest refinement, if any. It does not receive Pi's hidden reasoning, images, tool results, or full conversation. Visible plan text can itself contain sensitive information: enable this only for a provider you trust. Advisor feedback is shown in the primary conversation and follows Pi's normal session storage. Plan Mode is a workflow guard, not a sandbox for arbitrary shell or extension tools.
+
 ## Use it
 
 | Command | Action |
