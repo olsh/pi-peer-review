@@ -232,6 +232,10 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 	});
 	let panel: (Component & { dispose?(): void }) | undefined;
 	const renderPanel = () => panel?.render(85).join("\n") ?? "";
+	const pressPanel = (key: string) => panel?.handleInput?.(key);
+	const notifications: string[] = [];
+	const permissionNotices = () =>
+		notifications.filter((text) => text.includes("/peer-review permissions"));
 	let openings = 0;
 	let sawPartial = false;
 	let cancelOnPreview = false;
@@ -289,7 +293,9 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			permissions = prefill ?? "";
 			return undefined;
 		},
-		notify() {},
+		notify(text) {
+			notifications.push(text);
+		},
 		setStatus(key, text) {
 			if (key === "peer-review") footerStatus = text;
 		},
@@ -302,6 +308,11 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		await session.prompt("PRIMARY_ONLY push committed work");
 		assert.equal(footerStatus, "PR (test) 2/3: P0 1, P1 1");
 		assert.equal(sawPartial, true);
+		assert.equal(
+			permissionNotices().length,
+			1,
+			"permission cue is shown once across both rounds",
+		);
 		assert.equal(
 			openings,
 			1,
@@ -368,15 +379,35 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 				triggers: defaults.triggers,
 			}),
 		);
+		notifications.length = 0;
 		let followUpAnswered = false;
 		const followUp = "Queued follow-up after review";
 		primary.setResponses([
 			call("peer_review", { base: initial }),
 			exchange({}),
+			exchange(
+				message("AUTHOR_RESPONSE", 1, {
+					items: [{ id, decision: "accept", evidence }],
+				}),
+			),
+			call("bash", {
+				command:
+					"echo better > value && git add value && git commit -m 'manual fix'",
+			}),
+			call("peer_review_validate", { command: "grep -q better value" }),
+			async () =>
+				exchange(
+					message("FIX_RESULT", 1, {
+						head: await g("rev-parse", "HEAD"),
+						passed: true,
+						validation: "grep returned zero",
+						items: [{ id, status: "fixed", evidence }],
+					}),
+				),
 			async () => {
-				assert.equal(footerStatus, "PR (test) 1/3");
+				assert.equal(footerStatus, "PR (test) 1/3: P2 1");
 				await session.prompt(followUp, { streamingBehavior: "followUp" });
-				assert.equal(footerStatus, "PR (test) 1/3");
+				assert.equal(footerStatus, "PR (test) 1/3: P2 1");
 				return reply("Finished manual review.");
 			},
 			(ctx) => {
@@ -386,23 +417,48 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 				return reply("Answered follow-up.");
 			},
 		]);
-		peer.setResponses([call("files", { contains: "value" }), verdict()]);
+		peer.setResponses([
+			call("files", { contains: "value" }),
+			verdict({ ...body, title: "[P2] Update the test fixture", priority: 2 }),
+			reply(
+				JSON.stringify(
+					message("REVIEWER_RESPONSE", 1, {
+						items: [{ id, decision: "confirm", evidence }],
+					}),
+				),
+			),
+		]);
 		await session.prompt("Review using settings without a UI section");
 		assert.equal(followUpAnswered, true, "queued user turn clears the footer");
 		assert.equal(openings, 3, "existing settings do not auto-open the overlay");
+		assert.equal(
+			permissionNotices().length,
+			1,
+			"permissions cue is visible without an open transcript",
+		);
+		assert.match(
+			notifications.join("\n"),
+			/completed[\s\S]+final fixes have not had another independent full review/,
+		);
+		assert.equal(
+			await git(remote, ["rev-parse", "refs/heads/reviewed"]),
+			final,
+		);
 		await session.prompt("/peer-review permissions");
 		assert.match(
 			permissions,
 			/Nested tools shared: mcp__docs__lookup[\s\S]+Excluded:[\s\S]+mcp__docs__update/,
 		);
 		await session.prompt("/peer-review transcript");
+		pressPanel("\x1b[H");
 		const info = renderPanel();
 		assert.match(info, /Scope · Round 1[\s\S]+1 commit, 1 file, \+1\/-1/);
 		assert.match(
 			info,
 			/Reviewer \(reviewer\/test\)[\s\S]+Verified the contract/,
 		);
-		assert.match(info, /Completed[\s\S]+manual; no push requested/);
+		pressPanel("\x1b[F");
+		assert.match(renderPanel(), /Completed[\s\S]+manual; no push requested/);
 		assert.doesNotMatch(
 			info,
 			/Listing committed files|Tool permissions|Git scope|Independent investigation|"overall_explanation"/,

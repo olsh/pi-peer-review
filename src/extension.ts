@@ -27,6 +27,7 @@ import { transcriptShortcut, transcriptView } from "./transcript-view.ts";
 const error = (e: unknown) =>
 	e instanceof Error ? e.message : "Peer review failed";
 const statusKey = "peer-review";
+const scopeStatsBudgetMs = 2_000;
 const modelLabel = (model: ExtensionContext["model"]) =>
 	model ? `${model.provider}/${model.id}` : undefined;
 const count = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
@@ -85,7 +86,7 @@ export default function extension(pi: ExtensionAPI) {
 			const summary = latch
 				? `Peer review failed · ${latch}`
 				: result
-					? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed · Push: ${result.push}`
+					? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed · Push: ${result.push}\n${result.stopReason}`
 					: "Review ended";
 			ctx.ui.notify(summary, latch ? "warning" : "info");
 		}
@@ -105,7 +106,7 @@ export default function extension(pi: ExtensionAPI) {
 			!latch,
 			"Automatic review paused after failure; inspect /peer-review transcript, then use /peer-review retry",
 		);
-		transcript.reset();
+		transcript.reset(true);
 		ctx.ui.setStatus(statusKey, undefined);
 		const r: Run = {
 			controller: new AbortController(),
@@ -182,7 +183,11 @@ export default function extension(pi: ExtensionAPI) {
 						signal,
 						(text) => {
 							if (r.transcriptRun !== transcript.runId) return;
-							transcript.setPermissions(text);
+							if (transcript.setPermissions(text))
+								ctx.ui.notify(
+									"See shared and excluded reviewer tools in /peer-review permissions",
+									"info",
+								);
 						},
 						() => pi.getAllTools(),
 						(event) => {
@@ -196,7 +201,14 @@ export default function extension(pi: ExtensionAPI) {
 				async patch(s, round) {
 					const [patch, stats] = await Promise.all([
 						diff(s, signal),
-						scopeStats(s, signal).catch(() => undefined),
+						// Display-only statistics must not hold the reviewer for Git’s full timeout.
+						scopeStats(
+							s,
+							AbortSignal.any([
+								signal,
+								AbortSignal.timeout(scopeStatsBudgetMs),
+							]),
+						).catch(() => undefined),
 					]);
 					signal.throwIfAborted();
 					record(

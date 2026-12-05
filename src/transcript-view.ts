@@ -160,7 +160,9 @@ export function transcriptView(transcript: Transcript) {
 											).map(dim),
 										});
 									if (!blocks.length)
-										blocks.push({ lines: [dim("No review")] });
+										blocks.push({
+											lines: wrap(transcript.emptyMessage).map(dim),
+										});
 									let total = 0;
 									const layout = blocks.map(({ entry, lines }, index) => {
 										const start = total;

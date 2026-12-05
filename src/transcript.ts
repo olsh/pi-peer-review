@@ -47,6 +47,7 @@ export class Transcript {
 	private listeners = new Set<() => void>();
 	private generation = 0;
 	private removed = 0;
+	private preparing = false;
 	private permissions = "";
 	private logLevel: TranscriptLogLevel = "info";
 	private reviewerModel?: string;
@@ -59,6 +60,9 @@ export class Transcript {
 	}
 	get runId() {
 		return this.generation;
+	}
+	get emptyMessage() {
+		return this.preparing ? "Preparing review scope…" : "No review";
 	}
 	get preview(): TranscriptEntry | undefined {
 		if (!this.raw) return undefined;
@@ -83,8 +87,9 @@ export class Transcript {
 			this.listeners.delete(listener);
 		};
 	}
-	reset() {
+	reset(preparing = false) {
 		this.generation++;
+		this.preparing = preparing;
 		this.entries = [];
 		this.raw = "";
 		this.truncated = false;
@@ -100,12 +105,14 @@ export class Transcript {
 	}
 	setPermissions(text: string) {
 		// One report from the current Pi tool catalog, outside the streamed history cap.
+		const firstReport = !this.permissions;
 		this.permissions = clean(text);
 		this.add(
 			"Tool permissions",
 			"Inspect the latest round’s complete tool permissions with /peer-review permissions.",
 			{ level: "debug" },
 		);
+		return firstReport;
 	}
 	permissionSnapshot() {
 		return this.permissions || "No reviewer tool permissions recorded.";
@@ -264,7 +271,7 @@ export class Transcript {
 					? [`${this.dropped} older transcript entries omitted.`]
 					: []),
 				...entries.map((entry) => `${entry.label}\n${entry.text}`),
-			].join("\n\n") || "No review"
+			].join("\n\n") || this.emptyMessage
 		);
 	}
 }

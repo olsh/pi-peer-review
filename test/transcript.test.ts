@@ -77,9 +77,12 @@ await test("transcript replaces provisional text with validated evidence, saniti
 
 await test("info keeps discussion and disputes without tool activity or raw replies", () => {
 	const transcript = new Transcript();
+	transcript.reset(true);
 	transcript.configure("info", "provider/reviewer-model");
+	assert.equal(transcript.snapshot(), "Preparing review scope…");
 	transcript.add("Scope · Round 1", "3 commits, 5 files, +756/-123");
-	transcript.setPermissions("Excluded: bash");
+	assert.equal(transcript.setPermissions("Excluded: bash"), true);
+	assert.equal(transcript.setPermissions("Excluded: write, bash"), false);
 	transcript.workflow({ type: "status", text: "Preparing the round" });
 	transcript.workflow({ type: "reviewer-retry", round: 1 });
 	for (let i = 0; i < 250; i++) {
@@ -89,7 +92,7 @@ await test("info keeps discussion and disputes without tool activity or raw repl
 	transcript.activity({ type: "text", delta: "RAW REVIEWER JSON" });
 	assert.equal(transcript.preview, undefined);
 	assert.equal(transcript.dropped, 0);
-	assert.equal(transcript.permissionSnapshot(), "Excluded: bash");
+	assert.equal(transcript.permissionSnapshot(), "Excluded: write, bash");
 
 	transcript.workflow(
 		{
@@ -123,7 +126,6 @@ await test("info keeps discussion and disputes without tool activity or raw repl
 for (const Tui of [TuiMainScreen, TuiAltScreen]) {
 	await test(`${Tui.name}: scripted live overlay redraws, pauses, follows, and restores focus`, async () => {
 		const transcript = new Transcript();
-		transcript.configure("debug", "test/reviewer");
 		const view = transcriptView(transcript);
 		const peer = fauxProvider({
 			tokensPerSecond: 200,
@@ -250,11 +252,14 @@ for (const Tui of [TuiMainScreen, TuiAltScreen]) {
 			input(data);
 		};
 		try {
+			transcript.reset(true);
+			await view.toggle(ctx);
+			assert.match(screen(), /Preparing review scope…/);
 			for (let i = 0; i < 10; i++)
 				transcript.add("Author (test/author)", `Word ${i} 界😀`, {
 					role: "author",
 				});
-			await view.toggle(ctx);
+			transcript.configure("debug", "test/reviewer");
 			assert.match(screen(), /Word 9/);
 			assert.ok(output.includes("\x1b[32mAuthor (test/author)"));
 			assert.doesNotMatch(output, /Word 0/);
