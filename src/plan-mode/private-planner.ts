@@ -1,5 +1,10 @@
 import { Agent, type AgentTool } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
+import type {
+	AssistantMessage,
+	ImageContent,
+	Message,
+	TextContent,
+} from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { check } from "../protocol.ts";
 
@@ -32,12 +37,13 @@ export async function privateReply(
 	model: NonNullable<ExtensionContext["model"]>,
 	systemPrompt: string,
 	history: Message[],
-	prompt: string,
+	prompt: string | (TextContent | ImageContent)[],
 	tools: AgentTool[],
 	signal: AbortSignal,
 	record: RecordUsage,
-	advisor = false,
+	options: { advisor?: boolean; verify?: () => void | Promise<void> } = {},
 ) {
+	const { advisor, verify } = options;
 	let requests = 0;
 	let tooLarge = false;
 	const maxTokens = Math.min(advisor ? 2048 : 8192, model.maxTokens);
@@ -50,7 +56,8 @@ export async function privateReply(
 			thinkingLevel: advisor ? undefined : ctx.thinkingLevel,
 		},
 		toolExecution: "sequential",
-		streamFn: (m, c, o) => {
+		streamFn: async (m, c, o) => {
+			if (verify) await within(async () => verify(), signal);
 			signal.throwIfAborted();
 			check(
 				++requests <= (tools.length ? 8 : 1),
@@ -84,7 +91,11 @@ export async function privateReply(
 			record(event.message);
 	});
 	try {
-		await within(() => agent.prompt(prompt), signal);
+		await within(
+			() =>
+				agent.prompt({ role: "user", content: prompt, timestamp: Date.now() }),
+			signal,
+		);
 		signal.throwIfAborted();
 		if (tooLarge) throw new PlanningInputLimit();
 		const last = agent.state.messages.at(-1);
@@ -102,7 +113,19 @@ export async function privateReply(
 				"Planning reply contains control characters",
 			);
 		}
-		return text;
+		const evidence = advisor
+			? []
+			: agent.state.messages.slice(history.length + 1).flatMap((message) => {
+					if (message.role !== "toolResult" || message.isError) return [];
+					return [
+						{
+							type: "text" as const,
+							text: `Private drafting evidence (${message.toolName}):`,
+						},
+						...message.content,
+					];
+				});
+		return { text, evidence };
 	} finally {
 		unsubscribe();
 		agent.abort();

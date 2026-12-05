@@ -195,10 +195,12 @@ export function clipInspection(text: string, limit: number) {
 export function inspectionTools(
 	ctx: ExtensionToolContext,
 	shared: ReadonlySet<string>,
-	verify: () => Promise<void>,
+	verify: (name: string) => void,
+	allowImages = false,
 ) {
 	let calls = 0;
 	let remaining = 32_000;
+	let imageBudget = 4_000_000;
 	return ctx.tools
 		.filter((tool) => shared.has(tool.name))
 		.map(
@@ -213,10 +215,10 @@ export function inspectionTools(
 						"Advisor tool budget exhausted",
 					);
 					signal?.throwIfAborted();
-					await verify();
+					verify(tool.name);
 					const outcome = await ctx.executeTool(tool.name, args, { signal });
 					signal?.throwIfAborted();
-					await verify();
+					verify(tool.name);
 					// Hook rejection/details can contain unrelated data; never forward them,
 					// images, metadata, or structured results to the advisor.
 					check(
@@ -229,7 +231,24 @@ export function inspectionTools(
 					const limit = Math.min(8_000, remaining);
 					const text = clipInspection(full, limit);
 					remaining -= text.length;
-					return { content: [{ type: "text", text }], details: undefined };
+					const images =
+						allowImages && tool.name === "read"
+							? outcome.result.content.filter((block) => {
+									if (block.type !== "image" || block.data.length > imageBudget)
+										return false;
+									imageBudget -= block.data.length;
+									return true;
+								})
+							: [];
+					return {
+						content: [
+							...(text || !images.length
+								? [{ type: "text" as const, text }]
+								: []),
+							...images,
+						],
+						details: undefined,
+					};
 				},
 			}),
 		);

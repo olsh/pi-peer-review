@@ -57,16 +57,38 @@ export function planMessage(text: string, before?: string) {
 		customType: finalPlanType,
 		display: true,
 		content: changes ? changes.map(displayLine).join("\n") : text,
-		details: changes,
+		details: { changes, clean: text },
 	};
 }
 
-export const renderPlan: MessageRenderer<Change[]> = (
-	message,
-	{ outputPad },
-	theme,
-) => {
-	if (!message.details)
+export function cleanPlanMessage(
+	content: unknown,
+	details: unknown,
+): string | undefined {
+	if (
+		details &&
+		typeof details === "object" &&
+		"clean" in details &&
+		typeof details.clean === "string"
+	)
+		return details.clean;
+	if (Array.isArray(details)) {
+		const changes = details as Change[];
+		return changes
+			.filter(({ kind }) => kind !== "remove")
+			.map(({ line }) => line)
+			.join("\n");
+	}
+	return typeof content === "string" ? content : undefined;
+}
+
+export const renderPlan: MessageRenderer<
+	{ changes?: Change[]; clean: string } | Change[]
+> = (message, { outputPad }, theme) => {
+	const changes = Array.isArray(message.details)
+		? message.details
+		: message.details?.changes;
+	if (!changes)
 		return new Markdown(
 			typeof message.content === "string" ? message.content : "",
 			outputPad,
@@ -74,7 +96,7 @@ export const renderPlan: MessageRenderer<Change[]> = (
 			getMarkdownTheme(),
 		);
 	return new Text(
-		message.details
+		changes
 			.map((item) => {
 				const line = displayLine(item);
 				if (item.kind === "remove")

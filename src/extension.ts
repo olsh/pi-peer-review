@@ -549,6 +549,24 @@ export default function extension(pi: ExtensionAPI) {
 					}
 					return;
 				}
+				const planState = ctx.sessionManager
+					.getBranch()
+					.findLast(
+						(entry) =>
+							entry.type === "custom" && entry.customType === "plan-mode",
+					);
+				if (
+					pi.getCommands().some(({ name }) => name === "plan") &&
+					planState?.type === "custom" &&
+					(planState.data as { enabled?: boolean } | undefined)?.enabled ===
+						true
+				) {
+					ctx.ui.notify(
+						"Exit Plan Mode before starting peer review.",
+						"warning",
+					);
+					return;
+				}
 				resources = ctx.getSystemPromptOptions();
 				const text = await start(
 					ctx,

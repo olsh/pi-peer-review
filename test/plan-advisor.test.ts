@@ -70,7 +70,7 @@ async function setup(t: TestContext, withPlan = true, advisorWindow?: number) {
 	process.env.PI_CODING_AGENT_DIR = home;
 	const primary = fauxProvider({
 		provider: "plan-author",
-		models: [{ id: "test" }],
+		models: [{ id: "test", input: ["text", "image"] }],
 	});
 	const advisor = fauxProvider({
 		provider: "plan-advisor",
@@ -88,6 +88,7 @@ async function setup(t: TestContext, withPlan = true, advisorWindow?: number) {
 	let session: Awaited<ReturnType<typeof createAgentSession>>["session"];
 	const calls: { name: string; parent?: string; path: unknown }[] = [];
 	let extensionRuns = 0;
+	let onInspectionResult: ((name: string) => void | Promise<void>) | undefined;
 	let turn = stay;
 	let refinementText: string | undefined;
 	let setting = "Model:";
@@ -118,6 +119,9 @@ async function setup(t: TestContext, withPlan = true, advisorWindow?: number) {
 						String(event.input.path).endsWith("protected.txt")
 					)
 						return { block: true, reason: "Fixture permission denial" };
+				});
+				pi.on("tool_result", async ({ toolName, parentToolCallId }) => {
+					if (parentToolCallId) await onInspectionResult?.(toolName);
 				});
 				for (const [name, exposure] of [
 					["unverified_reader", "direct"],
@@ -255,6 +259,9 @@ async function setup(t: TestContext, withPlan = true, advisorWindow?: number) {
 		async resume(active?: string[], forcePlan = false) {
 			session.dispose();
 			await open(active, forcePlan);
+		},
+		onInspectionResult(fn: typeof onInspectionResult) {
+			onInspectionResult = fn;
 		},
 		async enable() {
 			await writeFile(
@@ -598,6 +605,10 @@ await test("native inspection is automatic with or without review, and batch sub
 		assert.ok(!names(ctx).includes("read"));
 		return reply(draft);
 	});
+	assert.match(
+		f.status.get("plan-inspection") ?? "",
+		/read inactive or unavailable/,
+	);
 });
 
 await test("failed advisor or invalid revision leaves nothing to execute or replay", async (t) => {
@@ -651,6 +662,187 @@ await test("cancelling a private review never falls back to its draft", async (t
 	} finally {
 		release();
 	}
+});
+
+await test("advisor settings are checked after guidance and before subsequent requests", async (t) => {
+	const f = await setup(t);
+	const file = join(f.home, "plan-advisor.json");
+	const disable = () =>
+		writeFile(
+			file,
+			JSON.stringify({ version: 2, enabled: false, model: f.model }),
+		);
+	await f.enable();
+	await f.session.prompt("/plan");
+	f.onInspectionResult((name) => (name === "read" ? disable() : undefined));
+	await f.plan(reply(draft));
+	assert.equal(f.advisor.state.callCount, 0);
+	assert.equal(f.menus, 0);
+	await f.enable();
+	f.onInspectionResult(undefined);
+	f.advisor.setResponses([
+		async () => {
+			await writeFile(
+				file,
+				JSON.stringify({
+					version: 2,
+					enabled: true,
+					model: { ...f.model, model: "other" },
+				}),
+			);
+			return useTool("read", { path: "AGENTS.md" });
+		},
+	]);
+	await f.plan(reply(draft));
+	assert.equal(f.advisor.state.callCount, 1);
+	assert.equal(f.menus, 0);
+});
+
+await test("toggling Plan Mode off aborts a draft before it can reach the advisor", async (t) => {
+	const f = await setup(t);
+	await f.enable();
+	await f.session.prompt("/plan");
+	let started = () => {};
+	const ready = new Promise<void>((resolve) => {
+		started = resolve;
+	});
+	let release = () => {};
+	const wait = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	try {
+		const run = f.plan(async () => {
+			started();
+			await wait;
+			return reply(draft);
+		});
+		await ready;
+		const runner = f.session.extensionRunner;
+		const toggle = runner.getShortcuts({}).get("ctrl+alt+p");
+		assert.ok(toggle);
+		await toggle.handler(runner.createContext());
+		await run;
+		assert.equal(f.advisor.state.callCount, 0);
+		assert.equal(f.menus, 0);
+	} finally {
+		release();
+	}
+});
+
+await test("revoked inspection evidence stays out of advisor requests, including earlier batch entries", async (t) => {
+	const f = await setup(t);
+	await f.enable();
+	await localGit(f.cwd, ["init", "-b", "fixture"]);
+	await f.session.prompt("/plan");
+	const original = f.session.getActiveToolNames();
+	const disableRead = () =>
+		f.session.setActiveToolsByName(original.filter((name) => name !== "read"));
+	f.onInspectionResult((name) => {
+		if (name === "read") disableRead();
+	});
+	await f.plan(reply(draft));
+	assert.equal(f.advisor.state.callCount, 0);
+	f.session.setActiveToolsByName(original);
+	f.onInspectionResult((name) => {
+		if (name === gitTool) disableRead();
+	});
+	f.advisor.setResponses([
+		useTool(batchTool, {
+			calls: [
+				{ name: "read", args: { path: "AGENTS.md" } },
+				{ name: gitTool, args: { operation: "status" } },
+			],
+		}),
+	]);
+	await f.plan(reply(draft));
+	assert.equal(f.advisor.state.callCount, 1);
+	assert.equal(f.menus, 0);
+});
+
+await test("ordinary and custom follow-ups keep clean plan context and do not start an empty handoff", async (t) => {
+	const f = await setup(t);
+	await f.enable();
+	await f.session.prompt("/plan");
+	f.advisor.setResponses([approve(concern)]);
+	await f.plan(reply(draft), reply(revised));
+	f.primary.setResponses([
+		(ctx) => {
+			assert.deepEqual(names(ctx), []);
+			assert.match(
+				JSON.stringify(ctx.messages),
+				/BACKGROUND_FIXTURE|Roll out gradually/,
+			);
+			assert.doesNotMatch(
+				JSON.stringify(ctx.messages),
+				/Switch all callers|SECRET_CRITIQUE/,
+			);
+			return reply("Background acknowledged");
+		},
+	]);
+	await f.session.sendCustomMessage(
+		{ customType: "fixture", content: "BACKGROUND_FIXTURE", display: false },
+		{ triggerTurn: true },
+	);
+	assert.match(f.publicEvents.join("\n"), /Background acknowledged/);
+	await f.session.prompt("/plan");
+	f.primary.setResponses([
+		(ctx) => {
+			assert.match(JSON.stringify(ctx.messages), /Roll out gradually/);
+			assert.doesNotMatch(
+				JSON.stringify(ctx.messages),
+				/Switch all callers|− |\+ 2\./,
+			);
+			return reply("That is why.");
+		},
+	]);
+	await f.session.prompt("Why step two?");
+	assert.match(f.publicEvents.join("\n"), /That is why/);
+});
+
+await test("only the primary gets native images and private evidence survives into revision", async (t) => {
+	const f = await setup(t);
+	await f.enable();
+	await f.session.prompt("/plan");
+	await writeFile(join(f.cwd, "evidence.txt"), "PRIMARY_EVIDENCE_FIXTURE");
+	await writeFile(
+		join(f.cwd, "image.png"),
+		Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+			"base64",
+		),
+	);
+	f.advisor.setResponses([
+		useTool("read", { path: "image.png" }),
+		(ctx) => {
+			assert.doesNotMatch(
+				JSON.stringify(ctx.messages),
+				/PRIMARY_EVIDENCE_FIXTURE|"type":"image"/,
+			);
+			return approve(concern);
+		},
+	]);
+	let authorEvidence = "";
+	await f.plan(
+		useTool("read", { path: "evidence.txt" }),
+		useTool("read", { path: "image.png" }),
+		(ctx) => {
+			authorEvidence = JSON.stringify(
+				ctx.messages.filter((msg) => msg.role === "toolResult"),
+			);
+			return reply(draft);
+		},
+		(ctx) => {
+			assert.match(JSON.stringify(ctx.messages), /PRIMARY_EVIDENCE_FIXTURE/);
+			assert.deepEqual(names(ctx), []);
+			return reply(revised);
+		},
+	);
+	assert.deepEqual(f.presentedPlans, [diff]);
+	assert.match(authorEvidence, /"type":"image"/);
+	assert.doesNotMatch(
+		JSON.stringify(f.session.sessionManager.getBranch()),
+		/PRIMARY_EVIDENCE_FIXTURE/,
+	);
 });
 
 await test("a timed-out advisor publishes a short status instead of its draft", async (t) => {

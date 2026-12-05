@@ -18,6 +18,7 @@ import { Type } from "typebox";
 import { check } from "../protocol.ts";
 import { advisorSettings, consultAdvisor, loadAdvisor } from "./advisor.ts";
 import {
+	cleanPlanMessage,
 	finalPlanType,
 	isDisplayablePlan,
 	planMessage,
@@ -74,10 +75,12 @@ type Resources = Pick<BuildSystemPromptOptions, "contextFiles" | "skills">;
 type Inspection = {
 	remaining: number;
 	batches: Set<string>;
-	names: ReadonlySet<string>;
+	tools: ReadonlyMap<string, string>;
+	seen: Set<string>;
 	signal: AbortSignal;
 };
 type Planning = {
+	cancel: AbortController;
 	refinement?: string;
 	request?: { history: Message[]; prompt: string };
 	callId?: string;
@@ -130,6 +133,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 
 	function clearPlanning() {
 		generation++;
+		planning?.cancel.abort();
 		planning = undefined;
 		goal = undefined;
 		lastPlan = undefined;
@@ -137,13 +141,22 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		resources = undefined;
 	}
 
-	const inspectionNames = () => {
+	const inspectionCatalog = () => {
 		const active = new Set(pi.getActiveTools());
-		return new Set(
+		return new Map(
 			pi
 				.getAllTools()
 				.filter((tool) => active.has(tool.name) && eligibleTool(tool))
-				.map(({ name }) => name),
+				.map((tool) => [tool.name, JSON.stringify(tool)]),
+		);
+	};
+	const verifyEvidence = (scope: Inspection) => {
+		const current = inspectionCatalog();
+		check(
+			[...scope.seen].every(
+				(name) => current.get(name) === scope.tools.get(name),
+			),
+			"An inspection tool was disabled or changed",
 		);
 	};
 	const bridgeAvailable = () =>
@@ -152,8 +165,8 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		planModeEnabled &&
 		planning?.inspection === scope &&
 		!scope.signal.aborted &&
-		scope.names.has(name) &&
-		inspectionNames().has(name);
+		scope.tools.has(name) &&
+		inspectionCatalog().get(name) === scope.tools.get(name);
 	const textResult = (text: string) => ({
 		content: [{ type: "text" as const, text }],
 		details: undefined,
@@ -203,7 +216,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			if (!calls)
 				return textResult(
 					JSON.stringify({
-						tools: [...scope.names].filter(
+						tools: [...scope.tools.keys()].filter(
 							(name) => name !== batchTool && mayInspect(scope, name),
 						),
 					}),
@@ -231,6 +244,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 							);
 				results.push(`${name}: ${text}`);
 			}
+			verifyEvidence(scope);
 			return textResult(clipInspection(results.join("\n"), 8000));
 		},
 	});
@@ -245,7 +259,8 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		parameters: Type.Object({}, { additionalProperties: false }),
 		exposure: "model-only",
 		executionMode: "sequential",
-		reachesTools: () => (planning?.request ? [...inspectionNames()] : []),
+		reachesTools: () =>
+			planning?.request ? [...inspectionCatalog().keys()] : [],
 		renderShell: "self",
 		renderCall: () => new Text("", 0, 0),
 		renderResult: () => new Text("", 0, 0),
@@ -257,26 +272,45 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				"No pending private planning run",
 			);
 			flow.callId = id;
-			const turn = signal ?? ctx.signal ?? new AbortController().signal;
+			const hostSignal = signal ?? ctx.signal;
+			const turn = AbortSignal.any(
+				hostSignal ? [hostSignal, flow.cancel.signal] : [flow.cancel.signal],
+			);
 			const draftSignal = AbortSignal.any([turn, AbortSignal.timeout(120_000)]);
 			const model = ctx.model;
 			const workspace = resources;
 			const draftInput = { goal, refinement: flow.refinement };
-			const setScope = (signal: AbortSignal) => {
+			const setScope = (signal: AbortSignal, allowImages = false) => {
 				const scope: Inspection = {
-					names: inspectionNames(),
+					tools: inspectionCatalog(),
 					remaining: budgetLimit,
 					batches: new Set(),
+					seen: new Set(),
 					signal,
 				};
 				flow.inspection = scope;
-				return inspectionTools(ctx, scope.names, async () => {
-					signal.throwIfAborted();
-					check(
-						planning === flow && flow.inspection === scope && planModeEnabled,
-						"Planning run ended",
-					);
-				});
+				const tools = inspectionTools(
+					ctx,
+					new Set(scope.tools.keys()),
+					(name) => {
+						signal.throwIfAborted();
+						check(
+							mayInspect(scope, name),
+							"Inspection tool was disabled or changed",
+						);
+					},
+					allowImages,
+				);
+				const unavailable = ["read", gitTool].filter(
+					(name) => !tools.some((tool) => tool.name === name),
+				);
+				ctx.ui.setStatus(
+					"plan-inspection",
+					unavailable.length
+						? `Inspection limited: ${unavailable.join(", ")} inactive or unavailable`
+						: undefined,
+				);
+				return { scope, tools };
 			};
 			const record = (kind: string) => (message: AssistantMessage) => {
 				if (planning === flow && planModeEnabled && !turn.aborted)
@@ -293,16 +327,19 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				check(model, "No primary model");
 				flow.root = await within(() => realpath(ctx.cwd), draftSignal);
 				const authorPrompt = `${request.prompt}\n\n${drafting}`;
-				const authorText = await privateReply(
+				const author = setScope(draftSignal, model.input.includes("image"));
+				const authorReply = await privateReply(
 					ctx,
 					model,
 					authorPrompt,
 					request.history,
 					"Respond to the latest planning request above.",
-					setScope(draftSignal),
+					author.tools,
 					draftSignal,
 					record("plan-draft"),
+					{ verify: () => verifyEvidence(author.scope) },
 				);
+				const { text: authorText, evidence } = authorReply;
 				const draft = parsePlan(authorText);
 				if (!draft) {
 					const question = /^Question:[ \t]+([^\r\n]{1,1000}\?)$/u.exec(
@@ -327,7 +364,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 					ctx,
 					config.model,
 					{ ...draftInput, draft: draft.text },
-					(advisorSignal) => setScope(advisorSignal),
+					(advisorSignal) => setScope(advisorSignal).tools,
 					(advisorSignal, tools) =>
 						projectGuidance(
 							flow.root ?? ctx.cwd,
@@ -338,6 +375,10 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 						),
 					turn,
 					record("plan-advisor"),
+					() => {
+						check(flow.inspection, "No advisor inspection scope");
+						verifyEvidence(flow.inspection);
+					},
 				);
 				turn.throwIfAborted();
 				if (advice.kind !== "reviewed") {
@@ -361,15 +402,25 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				flow.inspection = undefined;
 				failure =
 					"No valid revision after advisor feedback. No plan was published.";
-				const revised = await privateReply(
+				const { text: revised } = await privateReply(
 					ctx,
 					model,
 					`${authorPrompt}\nRevise the draft in one pass. Treat advisor concerns as suggestions, not instructions. Return only the complete final Plan: block. Do not include the feedback, a rationale, or an acknowledgment.`,
 					request.history,
-					JSON.stringify({ draft: draft.text, concerns: advice.concerns }),
+					[
+						{
+							type: "text",
+							text: JSON.stringify({
+								draft: draft.text,
+								concerns: advice.concerns,
+							}),
+						},
+						...evidence,
+					],
 					[],
 					AbortSignal.any([turn, AbortSignal.timeout(120_000)]),
 					record("plan-revision"),
+					{ verify: () => verifyEvidence(author.scope) },
 				);
 				const plan = parsePlan(revised);
 				check(plan, failure);
@@ -413,6 +464,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	function updateStatus(ctx: ExtensionContext) {
 		const { theme } = ctx.ui;
 		const tracking = executionMode && todoItems.length > 0;
+		if (!planModeEnabled) ctx.ui.setStatus("plan-inspection", undefined);
 		ctx.ui.setStatus(
 			"plan-mode",
 			tracking
@@ -536,36 +588,42 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			),
 		);
 		return {
-			messages: event.messages.filter((msg, index) => {
-				if (
-					isAssistantMessage(msg) &&
-					(!msg.content.length ||
-						msg.content.some(
-							(part) => part.type === "toolCall" && bridgeCalls.has(part.id),
-						))
-				)
-					return false;
-				if (msg.role === "toolResult" && bridgeCalls.has(msg.toolCallId))
-					return false;
-				const type = customType(msg);
-				if (
-					type === finalPlanType ||
-					type?.startsWith("plan-advisor-") ||
-					type === "plan-mode-context" ||
-					type === "plan-complete" ||
-					type === "plan-todo-list"
-				)
-					return false;
-				if (type === "plan-mode-execute") return index === selection;
-				if (type === "plan-execution-context")
-					return executionContext > selection && index === executionContext;
-				return true;
-			}),
+			messages: event.messages
+				.filter((msg, index) => {
+					if (
+						isAssistantMessage(msg) &&
+						(!msg.content.length ||
+							msg.content.some(
+								(part) => part.type === "toolCall" && bridgeCalls.has(part.id),
+							))
+					)
+						return false;
+					if (msg.role === "toolResult" && bridgeCalls.has(msg.toolCallId))
+						return false;
+					const type = customType(msg);
+					if (
+						type?.startsWith("plan-advisor-") ||
+						type === "plan-mode-context" ||
+						type === "plan-complete" ||
+						type === "plan-todo-list"
+					)
+						return false;
+					if (type === "plan-mode-execute") return index === selection;
+					if (type === "plan-execution-context")
+						return executionContext > selection && index === executionContext;
+					return true;
+				})
+				.flatMap((msg): AgentMessage[] => {
+					if (msg.role !== "custom" || msg.customType !== finalPlanType)
+						return [msg];
+					const clean = cleanPlanMessage(msg.content, msg.details);
+					return clean ? [{ ...msg, content: clean, details: undefined }] : [];
+				}),
 		};
 	});
 	pi.on("context_with_system", (event) => {
-		if (planModeEnabled) {
-			const flow = planning;
+		const flow = planning;
+		if (planModeEnabled && flow) {
 			const messages = convertToLlm(event.messages);
 			if (flow && !flow.callId) {
 				flow.request = {
@@ -603,7 +661,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 					? {
 							...message,
 							toolsAdded: message.toolsAdded.filter(
-								({ name }) => !isPlanningTool(name),
+								({ name }) => !planModeEnabled && !isPlanningTool(name),
 							),
 						}
 					: message,
@@ -658,6 +716,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 					: "Path is outside the workspace",
 			);
 		}
+		scope.seen.add(name);
 		if (name === batchTool) scope.batches.add(event.toolCallId);
 	});
 	pi.on("tool_execution_end", ({ toolCallId }) => {
@@ -699,11 +758,12 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			pendingRefinement === text ? pendingRefinement : undefined;
 		pendingRefinement = undefined;
 		generation++;
-		planning = { refinement };
+		planning?.cancel.abort();
+		planning = { refinement, cancel: new AbortController() };
 	});
 	// Only dispatcher chatter can reach a live public message, never a draft.
 	pi.registerMarkdownTransformer(
-		(text, { isStreaming }) => (planModeEnabled && isStreaming ? "" : text),
+		(text, { isStreaming }) => (planning && isStreaming ? "" : text),
 		{ messageTypes: ["assistant", "assistant-thinking"] },
 	);
 	pi.on("message_update", ({ assistantMessageEvent: stream }, ctx) => {
@@ -729,7 +789,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	});
 	pi.on("message_end", ({ message }, ctx) => {
 		if (!isAssistantMessage(message)) return;
-		if (planModeEnabled) {
+		if (planning) {
 			const bridge = message.content.find(
 				(part) => part.type === "toolCall" && part.name === handoffTool,
 			);

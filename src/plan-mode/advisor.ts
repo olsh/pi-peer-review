@@ -144,6 +144,7 @@ export async function consultAdvisor(
 	guidance: (signal: AbortSignal, tools: AgentTool[]) => Promise<unknown>,
 	turn: AbortSignal,
 	record: RecordUsage,
+	verifyEvidence: () => void,
 ): Promise<Advice> {
 	const timeout = AbortSignal.timeout(60_000);
 	const signal = AbortSignal.any([turn, timeout]);
@@ -162,7 +163,7 @@ export async function consultAdvisor(
 		const project = await within(() => guidance(signal, tools), signal);
 		const prompt = JSON.stringify({ ...input, project });
 		if (Buffer.byteLength(prompt) > 75_000) throw new PlanningInputLimit();
-		const text = await privateReply(
+		const { text } = await privateReply(
 			ctx,
 			model,
 			systemPrompt,
@@ -171,7 +172,19 @@ export async function consultAdvisor(
 			tools,
 			signal,
 			record,
-			true,
+			{
+				advisor: true,
+				verify: async () => {
+					const current = await loadAdvisor();
+					check(
+						current?.enabled &&
+							current.model?.provider === choice.provider &&
+							current.model.model === choice.model,
+						"Plan Advisor settings changed",
+					);
+					verifyEvidence();
+				},
+			},
 		);
 		const { concerns } = obj(JSON.parse(text));
 		check(
