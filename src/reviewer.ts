@@ -158,7 +158,9 @@ export function reviewer(
 	signal: AbortSignal,
 	notice: (text: string) => void,
 	catalog: ToolCatalog,
-	activity?: (event: ReviewerActivity) => void,
+	observe?: (
+		event: ReviewerActivity | { type: "reply-cost"; cost: number },
+	) => void,
 ) {
 	let live: ExtensionToolContext | undefined;
 	const { tools, excluded, unavailable } = inherited(
@@ -310,27 +312,30 @@ export function reviewer(
 		},
 	});
 	const unsubscribe = agent.subscribe((event) => {
-		if (signal.aborted) return;
 		if (event.type === "message_end" && event.message.role === "assistant") {
+			// Count any finalized usage, even if cancellation stopped the exchange.
+			observe?.({ type: "reply-cost", cost: event.message.usage.cost.total });
+			if (signal.aborted) return;
 			const { provider, model: id } = event.message;
 			const window = ctx.modelRegistry.find(provider, id)?.contextWindow;
 			if (isContextOverflow(event.message, window)) {
 				contextFailure ??= `Reviewer provider reported a context overflow for ${provider}/${id}. ${contextHint}`;
 				agent.abort();
 			}
+			return;
 		}
-		if (!activity) return;
+		if (signal.aborted || !observe) return;
 		if (event.type === "message_start" && event.message.role === "assistant")
-			activity({ type: "reply-start" });
+			observe({ type: "reply-start" });
 		else if (
 			event.type === "message_update" &&
 			event.assistantMessageEvent.type === "text_delta"
 		)
-			activity({ type: "text", delta: event.assistantMessageEvent.delta });
+			observe({ type: "text", delta: event.assistantMessageEvent.delta });
 		else if (event.type === "tool_execution_start")
-			activity({ type: "tool-start", name: event.toolName });
+			observe({ type: "tool-start", name: event.toolName });
 		else if (event.type === "tool_execution_end")
-			activity({
+			observe({
 				type: "tool-end",
 				name: event.toolName,
 				failed: event.isError,

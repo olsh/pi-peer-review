@@ -33,6 +33,8 @@ const scopeStatsBudgetMs = 2_000;
 const modelLabel = (model: ExtensionContext["model"]) =>
 	model ? `${model.provider}/${model.id}` : undefined;
 const count = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
+const costLabel = (cost: number) =>
+	cost > 0 ? `~$${cost.toFixed(3)}` : undefined;
 type Run = {
 	controller: AbortController;
 	busy: boolean;
@@ -41,6 +43,7 @@ type Run = {
 	live?: ExtensionToolContext;
 	agent?: ReturnType<typeof reviewer>;
 	reminders: number;
+	reviewerCost: number;
 	transcriptRun: number;
 };
 export default function extension(pi: ExtensionAPI) {
@@ -58,14 +61,17 @@ export default function extension(pi: ExtensionAPI) {
 		if (r.transcriptRun === transcript.runId)
 			transcript.add(label, text, { level });
 	};
-	const status = (ctx: ExtensionContext, w: Workflow) => {
+	const status = (ctx: ExtensionContext, r: Run) => {
+		const w = r.wf;
+		if (!w) return;
+		const cost = costLabel(r.reviewerCost);
 		const counts = Object.entries(w.summary().byPriority)
 			.filter(([, count]) => count > 0)
 			.map(([priority, count]) => `${priority} ${count}`)
 			.join(", ");
 		ctx.ui.setStatus(
 			statusKey,
-			`PR (${w.cfg.reviewer.model}) ${w.round}/${w.cfg.review.maxRounds}${counts ? `: ${counts}` : ""}`,
+			`PR (${w.cfg.reviewer.model}${cost ? ` ${cost}` : ""}) ${w.round}/${w.cfg.review.maxRounds}${counts ? `: ${counts}` : ""}`,
 		);
 	};
 	async function close(ctx: ExtensionContext, r: Run, reason?: string) {
@@ -84,7 +90,9 @@ export default function extension(pi: ExtensionAPI) {
 			await r.release?.();
 		} finally {
 			run = undefined;
-			if (r.wf && r.transcriptRun === transcript.runId) status(ctx, r.wf);
+			if (r.transcriptRun === transcript.runId) status(ctx, r);
+			const cost = costLabel(r.reviewerCost);
+			const costText = cost ? ` · Reviewer ${cost}` : "";
 			const result = r.wf?.summary();
 			const advisory = result?.simplification;
 			const advisoryText =
@@ -94,9 +102,9 @@ export default function extension(pi: ExtensionAPI) {
 						? " · Simplification review unavailable"
 						: "";
 			const summary = failure
-				? `Peer review failed · ${failure}`
+				? `Peer review failed · ${failure}${costText}`
 				: result
-					? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed${advisoryText} · Push: ${result.push}\n${result.stopReason}`
+					? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed${advisoryText}${costText} · Push: ${result.push}\n${result.stopReason}`
 					: "Review ended";
 			ctx.ui.notify(summary, failure ? "warning" : "info");
 		}
@@ -140,6 +148,7 @@ export default function extension(pi: ExtensionAPI) {
 			controller: new AbortController(),
 			busy: true,
 			reminders: 0,
+			reviewerCost: 0,
 			transcriptRun: transcript.runId,
 		};
 		run = r;
@@ -252,8 +261,18 @@ export default function extension(pi: ExtensionAPI) {
 						},
 						() => pi.getAllTools(),
 						(event) => {
-							if (r.transcriptRun === transcript.runId)
+							if (run !== r || r.transcriptRun !== transcript.runId) return;
+							if (event.type !== "reply-cost") {
 								transcript.activity(event);
+								return;
+							}
+							if (!Number.isFinite(event.cost) || event.cost <= 0) return;
+							r.reviewerCost += event.cost;
+							try {
+								status(ctx, r);
+							} catch {
+								// A live display refresh must not break the review.
+							}
 						},
 					);
 					r.agent.bind(live);
@@ -302,7 +321,7 @@ export default function extension(pi: ExtensionAPI) {
 						transcript.workflow(event, modelLabel(r.live?.model));
 				},
 			});
-			status(ctx, r.wf);
+			status(ctx, r);
 			r.busy = false;
 			return r.wf.last;
 		} catch (e) {
@@ -465,7 +484,7 @@ export default function extension(pi: ExtensionAPI) {
 			r.controller.signal.throwIfAborted();
 			r.reminders = 0;
 			if (w.phase === "complete" || w.phase === "failed") await close(ctx, r);
-			else status(ctx, w);
+			else status(ctx, r);
 			return result(out);
 		} catch (e) {
 			await close(ctx, r, error(e));

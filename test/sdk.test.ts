@@ -79,6 +79,30 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 	const modelRuntime = await ModelRuntime.create({ refreshOnCreate: false });
 	modelRuntime.registerNativeProvider(primary.provider);
 	modelRuntime.registerNativeProvider(peer.provider);
+	// Faux streams have zero pricing. Attach deterministic costs to their final
+	// messages, including a distinct primary cost that must not enter the footer.
+	const streamSimple = modelRuntime.streamSimple.bind(modelRuntime);
+	let reviewerReplyCost = 0.006;
+	t.mock.method(
+		modelRuntime,
+		"streamSimple",
+		(...args: Parameters<typeof streamSimple>) => {
+			const cost = args[0].provider === "reviewer" ? reviewerReplyCost : 0.1;
+			const stream = streamSimple(...args);
+			const result = stream.result.bind(stream);
+			stream.result = async () => {
+				const msg = await result();
+				return {
+					...msg,
+					usage: {
+						...msg.usage,
+						cost: { ...msg.usage.cost, output: cost, total: cost },
+					},
+				};
+			};
+			return stream;
+		},
+	);
 	await save(home, {
 		...defaults,
 		ui: { autoShowTranscript: true, logLevel: "debug" },
@@ -137,6 +161,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		},
 		(ctx) => {
 			assert.ok(JSON.stringify(ctx).includes("SKILL_EVIDENCE"));
+			assert.equal(footerStatus, "PR (test ~$0.006) 1/3");
 			checks.push("skill");
 			return call("mcp__docs__lookup", {});
 		},
@@ -164,7 +189,11 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 					text.includes("+right"),
 			);
 			checks.push("fresh");
-			assert.equal(footerStatus, "PR (test) 2/3: P1 1");
+			assert.equal(footerStatus, "PR (test ~$0.024) 2/3: P1 1");
+			return reply("Not a structured verdict");
+		},
+		() => {
+			assert.equal(footerStatus, "PR (test ~$0.030) 2/3: P1 1");
 			return verdict({
 				...body,
 				title: "[P0] Restore the required value",
@@ -219,7 +248,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			),
 		exchange({}),
 		() => {
-			assert.equal(footerStatus, "PR (test) 2/3: P0 1, P1 1");
+			assert.equal(footerStatus, "PR (test ~$0.036) 2/3: P0 1, P1 1");
 			return exchange(
 				message("AUTHOR_RESPONSE", 2, {
 					items: [
@@ -234,7 +263,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		},
 		(ctx) => {
 			assert.ok(JSON.stringify(ctx).includes("PRIMARY_ONLY"));
-			assert.equal(footerStatus, "PR (test) 2/3: P0 1, P1 1");
+			assert.equal(footerStatus, "PR (test ~$0.048) 2/3: P0 1, P1 1");
 			checks.push("primary retained");
 			return reply("Finished.");
 		},
@@ -334,7 +363,8 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			mode: "tui",
 		});
 		await session.prompt("PRIMARY_ONLY push committed work");
-		assert.equal(footerStatus, "PR (test) 2/3: P0 1, P1 1");
+		assert.equal(footerStatus, "PR (test ~$0.048) 2/3: P0 1, P1 1");
+		assert.match(notifications.join("\n"), /Reviewer ~\$0\.048 · Push:/);
 		assert.equal(sawPartial, true);
 		assert.equal(
 			permissionNotices().length,
@@ -384,7 +414,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 
 		await session.prompt("/peer-review transcript");
 		assert.equal(renderPanel(), "");
-		assert.equal(footerStatus, "PR (test) 2/3: P0 1, P1 1");
+		assert.equal(footerStatus, "PR (test ~$0.048) 2/3: P0 1, P1 1");
 
 		await g("switch", "-c", "behind", initial);
 		let attemptedReview = false;
@@ -420,6 +450,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			exchange({}),
 			reply("Stopped."),
 		]);
+		reviewerReplyCost = 0.002;
 		peer.setResponses([verdict()]);
 		cancelOnPreview = true;
 		await session.prompt("Start manual review and cancel during streaming");
@@ -427,7 +458,11 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		await stopRequest;
 		assert.equal(openings, 3, "manual review also auto-opens");
 		assert.match(renderPanel(), /Failed · Cancelled by operator/);
-		assert.equal(footerStatus, "PR (test) 1/3");
+		assert.equal(footerStatus, "PR (test ~$0.002) 1/3");
+		assert.match(
+			notifications.join("\n"),
+			/Peer review failed · Cancelled by operator · Reviewer ~\$0\.002/,
+		);
 		assert.doesNotMatch(
 			renderPanel(),
 			/streaming \(unvalidated\)|Verified the contract/,
@@ -448,6 +483,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			}),
 		);
 		notifications.length = 0;
+		reviewerReplyCost = 0;
 		let followUpAnswered = false;
 		const followUp = "Queued follow-up after review";
 		primary.setResponses([
