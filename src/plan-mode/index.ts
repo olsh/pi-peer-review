@@ -71,7 +71,8 @@ const questionType = "plan-question";
 const bridgeResult = "Planning run ended.";
 const timedOut = "Planning timed out. No plan was published.";
 const cancelled = "Planning cancelled. No plan was published.";
-const refinementSource = Symbol("plan-refinement-source");
+// A string key survives filters that make a deep copy of the transcript.
+const refinementSource = "pi-peer-review-refinement-source";
 const batchLimit = 4;
 const batchParameters = Type.Object({
 	calls: Type.Optional(
@@ -102,7 +103,7 @@ type Planning = {
 	turn: AbortSignal;
 	deadline: AbortSignal;
 	root?: string;
-	refinement?: { text: string; timestamp: number };
+	refinement?: { text: string; timestamp: number; token: string };
 	print: boolean;
 	routed: boolean;
 	authorScope?: Inspection;
@@ -414,15 +415,15 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 					const { [refinementSource]: _source, ...user } = message;
 					return user;
 				});
-			if (flow.refinement && !revising) {
+			const refinement = flow.refinement;
+			if (refinement && !revising) {
 				const sources = context.messages.filter(
 					(message): message is UserMessage =>
-						message.role === "user" && refinementSource in message,
+						message.role === "user" &&
+						refinementSource in message &&
+						message[refinementSource] === refinement.token,
 				);
-				if (
-					sources.length !== 1 ||
-					userText(sources[0]) !== flow.refinement.text
-				)
+				if (sources.length !== 1 || userText(sources[0]) !== refinement.text)
 					flow.refinement = undefined;
 			}
 			const input = [
@@ -956,17 +957,20 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				return clean ? [{ ...msg, content: clean, details: undefined }] : [];
 			});
 		if (planning?.routed && !planning.result) {
-			if (planning.refinement && !planning.concerns) {
-				// Mark the real user message before adding request-only messages;
-				// their timestamps may collide with the refinement's.
-				const index = messages.findLastIndex((msg) => msg.role === "user");
-				const user = messages[index];
-				if (
-					user?.role === "user" &&
-					user.timestamp === planning.refinement.timestamp &&
-					userText(user) === planning.refinement.text
-				) {
-					const marked = { ...user, [refinementSource]: true };
+			const refinement = planning.refinement;
+			if (refinement && !planning.concerns) {
+				// Find the unique input before adding request-only messages.
+				// Earlier filters can append unrelated user messages.
+				const matches = (msg: AgentMessage) =>
+					msg.role === "user" &&
+					msg.timestamp === refinement.timestamp &&
+					userText(msg) === refinement.text;
+				const index = messages.findIndex(matches);
+				if (index !== -1 && index === messages.findLastIndex(matches)) {
+					const marked = {
+						...messages[index],
+						[refinementSource]: refinement.token,
+					};
 					messages[index] = marked;
 				}
 			}
@@ -1157,7 +1161,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		const text = userText(message).trim();
 		const refinement =
 			pendingRefinement === text
-				? { text, timestamp: message.timestamp }
+				? { text, timestamp: message.timestamp, token: randomUUID() }
 				: undefined;
 		pendingRefinement = undefined;
 		generation++;

@@ -107,6 +107,16 @@ async function setup(
 	const status = new Map<string, string | undefined>();
 	let widget: string[] | undefined;
 	const publicEvents: string[] = [];
+	const inject = join(dir, "early-context-filter.ts");
+	await writeFile(
+		inject,
+		`export default function(pi) {
+		pi.on("context", ({messages}) => {
+			const refinement = messages.find((message) => message.role === "user" && JSON.stringify(message.content).includes("Add a canary"));
+			if (refinement) return { messages: [...messages, { role: "user", content: "ADDITIONAL_PRIMARY_CONTEXT", timestamp: refinement.timestamp + 1 }] };
+		});
+	}`,
+	);
 	const redact = join(dir, "late-context-filter.ts");
 	await writeFile(
 		redact,
@@ -114,7 +124,7 @@ async function setup(
 		pi.on("context_with_system", ({messages}, ctx) => {
 			if (ctx.model?.provider !== "plan-author") return;
 			const hideBash = messages.some((message) => message.role === "toolResult" && JSON.stringify(message.content).includes("HIDE_BASH_FROM_NEXT_PLAN_REQUEST"));
-			return { messages: messages.flatMap((message) => {
+			return { messages: structuredClone(messages).flatMap((message) => {
 				if (hideBash && message.role === "system") return [{ ...message, toolsAdded: message.toolsAdded?.filter(({ name }) => name !== "bash") }];
 				if (message.role !== "user" && message.role !== "toolResult") return [message];
 				const replace = (text) => text.replaceAll("REDACTION_SENTINEL", "REDACTION_APPLIED").replaceAll("PRIVATE_APPEND_TARGET", "PRIVATE_APPEND_TARGET PRIMARY_ONLY_APPEND");
@@ -133,7 +143,7 @@ async function setup(
 		noExtensions: true,
 		settingsManager: settings,
 		additionalExtensionPaths: withPlan
-			? [...(withReview ? [root] : []), entry, redact]
+			? [...(withReview ? [root] : []), inject, entry, redact]
 			: [root],
 		extensionFactories: [
 			(pi) => {
@@ -563,6 +573,10 @@ await test("refining uses only the preceding clean plan and the refinement; no s
 		(ctx) => {
 			const message = ctx.messages.at(-1);
 			assert.ok(message?.role === "user");
+			assert.doesNotMatch(
+				JSON.stringify(message),
+				/ADDITIONAL_PRIMARY_CONTEXT/,
+			);
 			const content = message.content;
 			const text =
 				typeof content === "string"
@@ -595,7 +609,11 @@ await test("refining uses only the preceding clean plan and the refinement; no s
 		const text = JSON.stringify(ctx.messages);
 		assert.match(text, /Roll out gradually/);
 		assert.match(text, /Add a canary/);
-		assert.doesNotMatch(text, /Switch all callers|SECRET_CRITIQUE/);
+		assert.match(text, /ADDITIONAL_PRIMARY_CONTEXT/);
+		assert.doesNotMatch(
+			text,
+			/Switch all callers|SECRET_CRITIQUE|pi-peer-review-refinement-source/,
+		);
 		return reply(revised);
 	});
 	assert.deepEqual(
