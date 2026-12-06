@@ -7,6 +7,7 @@ import {
 	replies,
 	findings,
 	resolve,
+	type Author,
 } from "../src/protocol.ts";
 import type { Scope } from "../src/git.ts";
 import { defaults } from "../src/config.ts";
@@ -32,6 +33,20 @@ const rows = (ps: number[], key: string, d: string) =>
 		id: `R1F${i + 1}`,
 		[key]: d,
 		evidence: "sample:1 and its caller",
+	}));
+const authorRows = (ps: number[], decision: Author["decision"]): Author[] =>
+	ps.map((_, i) => ({
+		id: `R1F${i + 1}`,
+		decision,
+		evidence: {
+			checked: "sample:1 and its caller",
+			establishes:
+				decision === "accept"
+					? "The caller receives a wrong value."
+					: "The caller shown does not pass this input.",
+			question:
+				decision === "needs_evidence" ? "Which caller passes it?" : null,
+		},
 	}));
 function rig(responses: unknown[], maxRounds = 3, maxDebateTurns = 2) {
 	const snapshots: string[][] = [];
@@ -95,9 +110,10 @@ for (const ps of [[0], [1], [2], [3], [3, 0, 2]])
 		]);
 		await r.w.step({});
 		assert.equal(r.w.history.length, ps.length);
-		await r.w.step(
-			message("AUTHOR_RESPONSE", 1, { items: rows(ps, "decision", "accept") }),
+		const request = await r.w.step(
+			message("AUTHOR_RESPONSE", 1, { items: authorRows(ps, "accept") }),
 		);
+		assert.match(request, /smallest fix supported by the evidence/);
 		assert.equal(r.w.phase, "remediate");
 		assert.equal(r.counts()[0], 0);
 		r.validate();
@@ -129,7 +145,7 @@ await test("withdrawn high severity does not continue", async () => {
 	await r.w.step({});
 	await r.w.step(
 		message("AUTHOR_RESPONSE", 1, {
-			items: rows([0], "decision", "challenge"),
+			items: authorRows([0], "challenge"),
 		}),
 	);
 	assert.equal(r.w.summary().withdrawn, 1);
@@ -148,12 +164,12 @@ await test("revision requires renewed evaluation; final severity controls contin
 	await r.w.step({});
 	await r.w.step(
 		message("AUTHOR_RESPONSE", 1, {
-			items: rows([1], "decision", "needs_evidence"),
+			items: authorRows([1], "needs_evidence"),
 		}),
 	);
 	assert.equal(r.w.current[0].priority, "P2");
 	await r.w.step(
-		message("AUTHOR_RESPONSE", 1, { items: rows([1], "decision", "accept") }),
+		message("AUTHOR_RESPONSE", 1, { items: authorRows([1], "accept") }),
 	);
 	r.validate();
 	await r.w.step(
@@ -167,6 +183,55 @@ await test("revision requires renewed evaluation; final severity controls contin
 	assert.equal(r.w.phase, "complete");
 	assert.equal(r.w.completed, 1);
 	assert.equal(r.snapshots[0].length, 3);
+});
+await test("a hypothetical city alias is not confirmed by repeating it", async () => {
+	const alias = {
+		...codex(2),
+		title: "[P2] Add a city-qualified alias",
+		body: "Falcons Bay City takes two passes to become the canonical name and could miss its fixture.",
+	};
+	const repeatClaim = message("REVIEWER_RESPONSE", 1, {
+		items: [{ id: "R1F1", decision: "confirm", evidence: alias.body }],
+	});
+	const r = rig([
+		{ ...verdict([2]), findings: [alias] },
+		repeatClaim,
+		repeatClaim,
+	]);
+	const request = await r.w.step({});
+	assert.match(request, /try to disprove it before agreeing/);
+	assert.match(
+		request,
+		/Judge the defect separately from the suggested remedy/,
+	);
+	const question =
+		"Which supported source supplies Falcons Bay City, or which requirement covers it?";
+	const response = message("AUTHOR_RESPONSE", 1, {
+		items: [
+			{
+				id: "R1F1",
+				decision: "needs_evidence",
+				evidence: {
+					checked:
+						"Traced the alias lookup and city stripping; searched source fixtures and parsing guidance.",
+					establishes:
+						"The synthetic input changes on the second pass, but I found no supported source for it.",
+					question,
+				},
+			},
+		],
+	});
+	const followup = await r.w.step(response);
+	assert.ok(r.snapshots[0][1].includes(question));
+	assert.match(r.snapshots[0][1], /Do not just repeat the original claim/);
+	assert.ok(followup.includes(alias.body));
+	assert.equal(r.w.phase, "debate");
+	assert.equal(r.w.summary().confirmed, 0);
+	await r.w.step(response);
+	assert.equal(r.w.phase, "failed");
+	assert.equal(r.w.summary().disputed, 1);
+	assert.equal(r.w.summary().confirmed, 0);
+	assert.equal(r.counts()[0], 0);
 });
 await test("dispute remains visible; still fix undisputed findings and never push", async () => {
 	const r = rig(
@@ -182,10 +247,10 @@ await test("dispute remains visible; still fix undisputed findings and never pus
 	await r.w.step({});
 	await r.w.step(
 		message("AUTHOR_RESPONSE", 1, {
-			items: rows([0, 3], "decision", "accept").map((x, i) => ({
+			items: authorRows([0, 3], "accept").map((x, i) => ({
 				...x,
 				decision: i ? "accept" : "challenge",
-				// Extra author fields survive parsing but are not validated reviewer revisions.
+				// An unexpected author revision is not part of the parsed evidence.
 				revision: { file: { toString: null, valueOf: null } },
 			})),
 		}),
@@ -209,6 +274,7 @@ await test("dispute remains visible; still fix undisputed findings and never pus
 		/Unresolved disputes: R1F1[\s\S]+Failed · Debate limit[\s\S]+Push: not authorized/,
 	);
 	assert.doesNotMatch(r.transcript.snapshot(), /Revised finding/);
+	assert.doesNotMatch(r.snapshots[0][1], /"revision"/);
 });
 await test("a failed fix stays visible in the transcript", async () => {
 	const r = rig([
@@ -219,7 +285,7 @@ await test("a failed fix stays visible in the transcript", async () => {
 	]);
 	await r.w.step({});
 	await r.w.step(
-		message("AUTHOR_RESPONSE", 1, { items: rows([1], "decision", "accept") }),
+		message("AUTHOR_RESPONSE", 1, { items: authorRows([1], "accept") }),
 	);
 	await assert.rejects(
 		r.w.step(
@@ -251,7 +317,7 @@ await test("final round still remediates and missing validation blocks completio
 		);
 		await r.w.step({});
 		await r.w.step(
-			message("AUTHOR_RESPONSE", 1, { items: rows([0], "decision", "accept") }),
+			message("AUTHOR_RESPONSE", 1, { items: authorRows([0], "accept") }),
 		);
 		if (valid) r.validate();
 		const p = r.w.step(
@@ -288,12 +354,50 @@ await test("malformed output has one recovery; aborted workflow cannot finish", 
 	await assert.rejects(stopped.w.step({}));
 	assert.equal(stopped.counts()[0], 0);
 });
+await test("an author response needs structured evidence and a decision consistent with its question", async () => {
+	const r = rig([
+		verdict([2]),
+		message("REVIEWER_RESPONSE", 1, {
+			items: rows([2], "decision", "confirm"),
+		}),
+	]);
+	await r.w.step({});
+	const [valid] = authorRows([2], "accept");
+	const parse = (item: unknown) =>
+		author(message("AUTHOR_RESPONSE", 1, { items: [item] }), 1, r.w.current);
+	for (const evidence of [
+		"I agree",
+		{ ...valid.evidence, checked: " " },
+		{ ...valid.evidence, establishes: "" },
+		{ ...valid.evidence, question: undefined },
+		{ ...valid.evidence, question: "Is this input supported?" },
+	])
+		assert.throws(() => parse({ ...valid, evidence }));
+	for (const question of [null, " "])
+		assert.throws(() =>
+			parse({
+				...valid,
+				decision: "needs_evidence",
+				evidence: { ...valid.evidence, question },
+			}),
+		);
+	const repair = await r.w.step(
+		message("AUTHOR_RESPONSE", 1, {
+			items: [{ ...valid, evidence: "I agree" }],
+		}),
+	);
+	assert.match(repair, /Invalid reply:[\s\S]+Retry once/);
+	assert.equal(r.w.turn, 0);
+	assert.equal(r.snapshots[0].length, 1);
+	await r.w.step(message("AUTHOR_RESPONSE", 1, { items: [valid] }));
+	assert.equal(r.w.phase, "remediate");
+});
 await test("IDs, revision schema and all required fields enforced", () => {
 	const fs = findings(verdict([1, 2]), 1);
 	for (const items of [
 		[],
-		rows([1], "decision", "accept"),
-		Array(2).fill(rows([1], "decision", "accept")[0]),
+		authorRows([1], "accept"),
+		Array(2).fill(authorRows([1], "accept")[0]),
 	])
 		assert.throws(() =>
 			author(message("AUTHOR_RESPONSE", 1, { items }), 1, fs),

@@ -201,32 +201,30 @@ export class Transcript {
 					this.add(label, findingText(finding), { role });
 				break;
 			}
-			case "author":
+			case "author": {
+				const label = `${speaker("author", authorModel)} · Round ${event.round}`;
+				for (const { id, decision, evidence } of event.items) {
+					const lines = [
+						`${id} · ${decision === "needs_evidence" ? "needs evidence" : decision}`,
+						`Checked: ${evidence.checked}`,
+						`Establishes: ${evidence.establishes}`,
+					];
+					if (evidence.question)
+						lines.push(`Open question: ${evidence.question}`);
+					this.add(label, lines.join("\n"), { role: "author" });
+				}
+				break;
+			}
 			case "reviewer": {
-				if (event.type === "reviewer") this.clearPreview();
-				const role = event.type;
-				const label = `${speaker(role, role === "author" ? authorModel : this.reviewerModel)} · Round ${event.round}`;
-				const addDecision = (
-					item: (typeof event.items)[number],
-					revision?: Finding,
-				) => {
-					const decision =
-						item.decision === "needs_evidence"
-							? "needs evidence"
-							: item.decision;
+				this.clearPreview();
+				const label = `${speaker("reviewer", this.reviewerModel)} · Round ${event.round}`;
+				for (const { id, decision, evidence, revision } of event.items) {
 					const revised = revision
 						? `\nRevised finding:\n${findingText(revision)}`
 						: "";
-					this.add(
-						label,
-						`${item.id} · ${decision}\n${item.evidence}${revised}`,
-						{ role },
-					);
-				};
-				if (event.type === "reviewer") {
-					for (const item of event.items) addDecision(item, item.revision);
-				} else {
-					for (const item of event.items) addDecision(item);
+					this.add(label, `${id} · ${decision}\n${evidence}${revised}`, {
+						role: "reviewer",
+					});
 				}
 				break;
 			}

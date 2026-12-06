@@ -111,6 +111,15 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			}),
 		);
 	const evidence = "Inspected value:1 against the requirement";
+	const authorEvidence = {
+		checked: evidence,
+		establishes: "The implementation disagrees with the fixture's contract.",
+		question: null,
+	};
+	const counterEvidence = {
+		...authorEvidence,
+		establishes: "The new value matches the fixture's contract.",
+	};
 	const id = "R1F1";
 	const followupId = "R2F1";
 	let footerStatus: string | undefined;
@@ -179,7 +188,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		},
 		exchange(
 			message("AUTHOR_RESPONSE", 1, {
-				items: [{ id, decision: "accept", evidence }],
+				items: [{ id, decision: "accept", evidence: authorEvidence }],
 			}),
 		),
 		call("bash", {
@@ -200,7 +209,13 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			assert.equal(footerStatus, "PR (test) 2/3: P0 1, P1 1");
 			return exchange(
 				message("AUTHOR_RESPONSE", 2, {
-					items: [{ id: followupId, decision: "challenge", evidence }],
+					items: [
+						{
+							id: followupId,
+							decision: "challenge",
+							evidence: counterEvidence,
+						},
+					],
 				}),
 			);
 		},
@@ -413,7 +428,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			exchange({}),
 			exchange(
 				message("AUTHOR_RESPONSE", 1, {
-					items: [{ id, decision: "accept", evidence }],
+					items: [{ id, decision: "accept", evidence: authorEvidence }],
 				}),
 			),
 			call("bash", {
@@ -547,7 +562,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			exchange({}),
 			exchange(
 				message("AUTHOR_RESPONSE", 1, {
-					items: [{ id, decision: "accept", evidence }],
+					items: [{ id, decision: "accept", evidence: authorEvidence }],
 				}),
 			),
 			push,

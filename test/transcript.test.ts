@@ -99,7 +99,15 @@ await test("info keeps discussion and disputes without tool activity or raw repl
 			type: "author",
 			round: 1,
 			items: [
-				{ id: "R1F1", decision: "challenge", evidence: "Read the caller." },
+				{
+					id: "R1F1",
+					decision: "needs_evidence",
+					evidence: {
+						checked: "Read the caller.",
+						establishes: "No current caller passes the input.",
+						question: "Which supported caller passes it?",
+					},
+				},
 			],
 		},
 		"provider/author-model",
@@ -116,7 +124,7 @@ await test("info keeps discussion and disputes without tool activity or raw repl
 		transcript.snapshot(),
 		[
 			"Scope · Round 1\n3 commits, 5 files, +756/-123",
-			"Author (provider/author-model) · Round 1\nR1F1 · challenge\nRead the caller.",
+			"Author (provider/author-model) · Round 1\nR1F1 · needs evidence\nChecked: Read the caller.\nEstablishes: No current caller passes the input.\nOpen question: Which supported caller passes it?",
 			"Reviewer (provider/reviewer-model) · Round 1\nR1F1 · confirm\nChecked the caller.",
 			"Dispute\nUnresolved disputes: R1F1. Push is blocked.",
 		].join("\n\n"),

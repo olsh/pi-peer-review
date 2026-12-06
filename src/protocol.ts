@@ -84,7 +84,7 @@ export function findings(value: unknown, round: number) {
 export type Author = {
 	id: string;
 	decision: "accept" | "challenge" | "needs_evidence";
-	evidence: string;
+	evidence: { checked: string; establishes: string; question: string | null };
 };
 export type Reviewer = {
 	id: string;
@@ -125,19 +125,40 @@ function rows(
 		const r = obj(item);
 		const id = string(r.id);
 		check(ids.delete(id), "Unknown or duplicate ID");
-		return { ...r, id, evidence: string(r.evidence) };
+		return { row: r, id };
 	});
 	check(ids.size === 0, "Missing IDs");
 	return { items, p };
 }
 export function author(value: unknown, r: number, open: Finding[]): Author[] {
-	return rows(value, "AUTHOR_RESPONSE", r, open).items.map((x) => {
-		const d = obj(x).decision;
+	return rows(value, "AUTHOR_RESPONSE", r, open).items.map(({ row, id }) => {
+		const decision = row.decision;
 		check(
-			d === "accept" || d === "challenge" || d === "needs_evidence",
+			decision === "accept" ||
+				decision === "challenge" ||
+				decision === "needs_evidence",
 			"Invalid author decision",
 		);
-		return { ...x, decision: d };
+		const evidence = obj(row.evidence);
+		const question =
+			evidence.question === null ? null : string(evidence.question);
+		check(
+			decision !== "accept" || question === null,
+			"accept cannot have an open evidence question",
+		);
+		check(
+			decision !== "needs_evidence" || question !== null,
+			"needs_evidence requires a specific question",
+		);
+		return {
+			id,
+			decision,
+			evidence: {
+				checked: string(evidence.checked),
+				establishes: string(evidence.establishes),
+				question,
+			},
+		};
 	});
 }
 export function replies(
@@ -145,17 +166,20 @@ export function replies(
 	r: number,
 	open: Finding[],
 ): Reviewer[] {
-	return rows(value, "REVIEWER_RESPONSE", r, open).items.map((x) => {
-		const row = obj(x),
-			d = row.decision;
+	return rows(value, "REVIEWER_RESPONSE", r, open).items.map(({ row, id }) => {
+		const decision = row.decision;
 		check(
-			d === "confirm" || d === "withdraw" || d === "revise",
+			decision === "confirm" ||
+				decision === "withdraw" ||
+				decision === "revise",
 			"Invalid reviewer decision",
 		);
 		return {
-			...x,
-			decision: d,
-			revision: d === "revise" ? codexFinding(row.revision, x.id) : undefined,
+			id,
+			decision,
+			evidence: string(row.evidence),
+			revision:
+				decision === "revise" ? codexFinding(row.revision, id) : undefined,
 		};
 	});
 }
@@ -166,10 +190,10 @@ export function fixes(value: unknown, r: number, confirmed: Finding[]) {
 		passed: p.passed,
 		validation: string(p.validation),
 		head: string(p.head),
-		items: items.map((x): Fix => {
-			const s = obj(x).status;
-			check(s === "fixed" || s === "failed", "Invalid fix status");
-			return { ...x, status: s };
+		items: items.map(({ row, id }): Fix => {
+			const status = row.status;
+			check(status === "fixed" || status === "failed", "Invalid fix status");
+			return { id, status, evidence: string(row.evidence) };
 		}),
 	};
 }

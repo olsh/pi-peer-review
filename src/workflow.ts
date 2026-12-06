@@ -257,7 +257,11 @@ export class Workflow {
 			JSON.stringify(
 				message("AUTHOR_RESPONSE", this.round, {
 					items: args,
-					task: `Reinvestigate this evidence. Return {version:1,type:"REVIEWER_RESPONSE",round:${this.round},payload:{items:[{id,decision:"confirm"|"withdraw"|"revise",evidence:"..."}]}}. For revise include revision: a full Codex finding object. Do not force agreement.`,
+					task: [
+						"Reinvestigate each finding against the author's checks. Address any counterevidence or open question directly with a specific source, reachable code path, test, or governing requirement. Do not just repeat the original claim.",
+						"If only a narrower defect is supported, revise it; if the finding is unsupported, withdraw it. Do not force agreement. Distinguish the evidence for the defect from the scope of any suggested remedy.",
+						`Return {version:1,type:"REVIEWER_RESPONSE",round:${this.round},payload:{items:[{id,decision:"confirm"|"withdraw"|"revise",evidence:"..."}]}}. For revise include revision: a full Codex finding object.`,
+					].join(" "),
 				}),
 			),
 			(v) => replies(v, this.round, open),
@@ -287,7 +291,7 @@ export class Workflow {
 				message("FIX_REQUEST", this.round, {
 					items: todo,
 					debate: answer,
-					task: `Fix every confirmed defect, regardless of priority. Commit only the fixes as new commits (no amend/rebase); leave unrelated local edits and staged changes alone. Do not push. Run peer_review_validate with appropriate tests on the clean committed fix state. Then call peer_review_exchange with reply={version:1,type:"FIX_RESULT",round:${this.round},payload:{items:[{id,status:"fixed"|"failed",evidence:"..."}],head:"<full tested commit>",passed:true|false,validation:"results"}}.`,
+					task: `Fix every confirmed defect, regardless of priority. Use the smallest fix supported by the evidence; confirming a defect does not endorse the reviewer's proposed remedy or speculative extensions. Commit only the fixes as new commits (no amend/rebase); leave unrelated local edits and staged changes alone. Do not push. Run peer_review_validate with appropriate tests on the clean committed fix state. Then call peer_review_exchange with reply={version:1,type:"FIX_RESULT",round:${this.round},payload:{items:[{id,status:"fixed"|"failed",evidence:"..."}],head:"<full tested commit>",passed:true|false,validation:"results"}}.`,
 				}),
 			),
 		);
@@ -311,7 +315,12 @@ export class Workflow {
 				message("REVIEW_FINDINGS", this.round, {
 					items: this.current.filter((f) => f.state === "open"),
 					counterarguments,
-					task: `Independently inspect implementation, requirements, call sites and tests for EVERY listed finding. Do not edit yet. Submit peer_review_exchange with reply={version:1,type:"AUTHOR_RESPONSE",round:${this.round},payload:{items:[{id,decision:"accept"|"challenge"|"needs_evidence",evidence:"specific files/lines/tests"}]}}. Accept or challenge on evidence, not authorship.`,
+					task: [
+						"Do not edit yet. For EVERY open finding, try to disprove it before agreeing: independently inspect the reviewed code, callers, requirements, and relevant tests. Check both what the code does and why it matters for a supported input, a reachable caller, or a documented invariant. A hypothetical example alone does not establish that it applies; a reported production incident is not required.",
+						"Accept only an independently supported defect. Challenge with counterevidence. If a material premise is unverified, use needs_evidence and ask a specific question. Do not accept based on reviewer confidence, and do not manufacture objections. On follow-up, check the actual reply or revision.",
+						"Judge the defect separately from the suggested remedy: note any unsupported scope in establishes, even when accepting the defect. In checked, cite specific locations, checks performed, or evidence searched for; in establishes, say what those checks do and do not show. Use question for an unresolved material premise of the finding, or null if none (required for accept).",
+						`Submit peer_review_exchange with reply={version:1,type:"AUTHOR_RESPONSE",round:${this.round},payload:{items:[{id,decision:"accept"|"challenge"|"needs_evidence",evidence:{checked:"...",establishes:"...",question:null|"specific question"}}]}}.`,
+					].join(" "),
 				}),
 			),
 		);
