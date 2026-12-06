@@ -190,9 +190,10 @@ await test("a hypothetical city alias is not confirmed by repeating it", async (
 		title: "[P2] Add a city-qualified alias",
 		body: "Falcons Bay City takes two passes to become the canonical name and could miss its fixture.",
 	};
-	const repeatClaim = message("REVIEWER_RESPONSE", 1, {
-		items: [{ id: "R1F1", decision: "confirm", evidence: alias.body }],
-	});
+	const reviewerItems = [
+		{ id: "R1F1", decision: "confirm", evidence: alias.body },
+	];
+	const repeatClaim = message("REVIEWER_RESPONSE", 1, { items: reviewerItems });
 	const r = rig([
 		{ ...verdict([2]), findings: [alias] },
 		repeatClaim,
@@ -224,7 +225,10 @@ await test("a hypothetical city alias is not confirmed by repeating it", async (
 	const followup = await r.w.step(response);
 	assert.ok(r.snapshots[0][1].includes(question));
 	assert.match(r.snapshots[0][1], /Do not just repeat the original claim/);
-	assert.ok(followup.includes(alias.body));
+	assert.deepEqual(
+		JSON.parse(followup).payload.counterarguments,
+		reviewerItems,
+	);
 	assert.equal(r.w.phase, "debate");
 	assert.equal(r.w.summary().confirmed, 0);
 	await r.w.step(response);
