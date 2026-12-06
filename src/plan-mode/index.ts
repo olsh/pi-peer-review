@@ -9,6 +9,7 @@ import {
 	type Tool,
 	type TranscriptContext,
 	type SimpleStreamOptions,
+	type UserMessage,
 } from "@earendil-works/pi-ai";
 import type {
 	BuildSystemPromptOptions,
@@ -70,6 +71,7 @@ const questionType = "plan-question";
 const bridgeResult = "Planning run ended.";
 const timedOut = "Planning timed out. No plan was published.";
 const cancelled = "Planning cancelled. No plan was published.";
+const refinementSource = Symbol("plan-refinement-source");
 const batchLimit = 4;
 const batchParameters = Type.Object({
 	calls: Type.Optional(
@@ -100,8 +102,7 @@ type Planning = {
 	turn: AbortSignal;
 	deadline: AbortSignal;
 	root?: string;
-	refinement?: string;
-	refinementTimestamp?: number;
+	refinement?: { text: string; timestamp: number };
 	print: boolean;
 	routed: boolean;
 	authorScope?: Inspection;
@@ -128,6 +129,14 @@ interface PlanModeState {
 
 const isAssistantMessage = (m: AgentMessage): m is AssistantMessage =>
 	m.role === "assistant" && Array.isArray(m.content);
+
+function userText({ content }: UserMessage) {
+	return typeof content === "string"
+		? content
+		: content
+				.flatMap((part) => (part.type === "text" ? [part.text] : []))
+				.join("\n");
+}
 
 function todoText(
 	text: string,
@@ -396,25 +405,25 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 					.concat(revising ? [...inspection.tools.keys()] : []),
 				{ expectBash: inspection.tools.has("bash") },
 			);
-			const history = context.messages.filter(
-				(message) => message.role !== "system",
-			);
-			if (flow.refinementTimestamp !== undefined) {
-				const msg = history.findLast(
-					(part) =>
-						part.role === "user" && part.timestamp === flow.refinementTimestamp,
+			const history = context.messages
+				.filter((message) => message.role !== "system")
+				.map((message) => {
+					if (message.role !== "user" || !(refinementSource in message))
+						return message;
+					// The request-only marker must not reach the provider.
+					const { [refinementSource]: _source, ...user } = message;
+					return user;
+				});
+			if (flow.refinement && !revising) {
+				const sources = context.messages.filter(
+					(message): message is UserMessage =>
+						message.role === "user" && refinementSource in message,
 				);
-				const filtered =
-					msg?.role === "user"
-						? typeof msg.content === "string"
-							? msg.content
-							: msg.content
-									.flatMap((block) =>
-										block.type === "text" ? [block.text] : [],
-									)
-									.join("\n")
-						: undefined;
-				if (filtered !== flow.refinement) flow.refinement = undefined;
+				if (
+					sources.length !== 1 ||
+					userText(sources[0]) !== flow.refinement.text
+				)
+					flow.refinement = undefined;
 			}
 			const input = [
 				{
@@ -701,7 +710,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 					const advice = await consultAdvisor(
 						ctx,
 						config.model,
-						{ goal, refinement: flow.refinement, draft: draft.text },
+						{ goal, refinement: flow.refinement?.text, draft: draft.text },
 						(signal, verifyShare) => {
 							flow.inspection = scope(signal, { verifyShare });
 							const tools = toolsFor(flow.inspection);
@@ -947,6 +956,20 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				return clean ? [{ ...msg, content: clean, details: undefined }] : [];
 			});
 		if (planning?.routed && !planning.result) {
+			if (planning.refinement && !planning.concerns) {
+				// Mark the real user message before adding request-only messages;
+				// their timestamps may collide with the refinement's.
+				const index = messages.findLastIndex((msg) => msg.role === "user");
+				const user = messages[index];
+				if (
+					user?.role === "user" &&
+					user.timestamp === planning.refinement.timestamp &&
+					userText(user) === planning.refinement.text
+				) {
+					const marked = { ...user, [refinementSource]: true };
+					messages[index] = marked;
+				}
+			}
 			if (goal && !planning.concerns)
 				messages.push({
 					role: "user",
@@ -1131,15 +1154,11 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		if (executionMode && ctx.hasUI && isAssistantMessage(message))
 			progressStream = new CompletionScanner();
 		if (!planModeEnabled || message.role !== "user") return;
-		const text = (
-			typeof message.content === "string"
-				? message.content
-				: message.content
-						.flatMap((block) => (block.type === "text" ? [block.text] : []))
-						.join("\n")
-		).trim();
+		const text = userText(message).trim();
 		const refinement =
-			pendingRefinement === text ? pendingRefinement : undefined;
+			pendingRefinement === text
+				? { text, timestamp: message.timestamp }
+				: undefined;
 		pendingRefinement = undefined;
 		generation++;
 		planning?.cancel.abort();
@@ -1155,8 +1174,6 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 					: [cancel.signal, deadline],
 			),
 			refinement,
-			refinementTimestamp:
-				refinement === undefined ? undefined : message.timestamp,
 			routed: false,
 			history: [],
 			requests: 0,

@@ -114,11 +114,15 @@ async function setup(
 		pi.on("context_with_system", ({messages}, ctx) => {
 			if (ctx.model?.provider !== "plan-author") return;
 			const hideBash = messages.some((message) => message.role === "toolResult" && JSON.stringify(message.content).includes("HIDE_BASH_FROM_NEXT_PLAN_REQUEST"));
-			return { messages: messages.map((message) => {
-				if (hideBash && message.role === "system") return { ...message, toolsAdded: message.toolsAdded?.filter(({ name }) => name !== "bash") };
-				if (message.role !== "user" && message.role !== "toolResult") return message;
+			return { messages: messages.flatMap((message) => {
+				if (hideBash && message.role === "system") return [{ ...message, toolsAdded: message.toolsAdded?.filter(({ name }) => name !== "bash") }];
+				if (message.role !== "user" && message.role !== "toolResult") return [message];
 				const replace = (text) => text.replaceAll("REDACTION_SENTINEL", "REDACTION_APPLIED").replaceAll("PRIVATE_APPEND_TARGET", "PRIVATE_APPEND_TARGET PRIMARY_ONLY_APPEND");
-				return { ...message, content: typeof message.content === "string" ? replace(message.content) : message.content.map((part) => part.type === "text" ? { ...part, text: replace(part.text) } : part) };
+				const filtered = { ...message, content: typeof message.content === "string" ? replace(message.content) : message.content.map((part) => part.type === "text" ? { ...part, text: replace(part.text) } : part) };
+				// An unrelated message with matching text and timestamp cannot authorize sharing.
+				return message.role === "user" && JSON.stringify(message.content).includes("PRIVATE_APPEND_TARGET")
+					? [filtered, { role: "user", content: "PRIVATE_APPEND_TARGET", timestamp: message.timestamp }]
+					: [filtered];
 			}) };
 		});
 	}`,
@@ -550,6 +554,9 @@ await test("clarifying questions are published without review or an execution pr
 await test("refining uses only the preceding clean plan and the refinement; no second checklist", async (t) => {
 	const f = await setup(t);
 	await f.enable();
+	// The real refinement and the request-only goal can get the same timestamp.
+	const timestamp = Date.now();
+	t.mock.method(Date, "now", () => timestamp);
 	await f.session.prompt("/plan Migrate the schema");
 	f.advisor.setResponses([
 		approve(concern),
@@ -586,7 +593,8 @@ await test("refining uses only the preceding clean plan and the refinement; no s
 	f.choose(refine, "Add a canary");
 	await f.plan(reply(draft), reply(revised), (ctx) => {
 		const text = JSON.stringify(ctx.messages);
-		assert.match(text, /Roll out gradually|Add a canary/);
+		assert.match(text, /Roll out gradually/);
+		assert.match(text, /Add a canary/);
 		assert.doesNotMatch(text, /Switch all callers|SECRET_CRITIQUE/);
 		return reply(revised);
 	});
