@@ -100,6 +100,7 @@ async function setup(
 	let toggle = "On";
 	let pick = "test";
 	let menus = 0;
+	let denyBridge = false;
 	let settingsOptions: string[] = [];
 	const notifications: string[] = [];
 	const status = new Map<string, string | undefined>();
@@ -130,6 +131,8 @@ async function setup(
 		extensionFactories: [
 			(pi) => {
 				pi.on("tool_call", (event) => {
+					if (denyBridge && event.toolName === handoffTool)
+						return { block: true, reason: "Bridge denied" };
 					calls.push({
 						name: event.toolName,
 						parent: event.parentToolCallId,
@@ -281,6 +284,9 @@ async function setup(
 			session.dispose();
 			await open(active, forcePlan);
 		},
+		denyBridge: () => {
+			denyBridge = true;
+		},
 		onInspectionResult(fn: typeof onInspectionResult) {
 			onInspectionResult = fn;
 		},
@@ -306,7 +312,9 @@ async function setup(
 		},
 		async plan(...responses: Parameters<Provider["setResponses"]>[0]) {
 			primary.setResponses(responses);
-			await session.prompt("Plan the migration PRIVATE_USER_REQUEST");
+			await session.prompt(
+				"Plan the migration PRIVATE_USER_REQUEST REDACTION_SENTINEL",
+			);
 			await session.waitForIdle();
 		},
 	};
@@ -388,6 +396,8 @@ await test("streams no draft or critique, publishes one diff, and executes only 
 				JSON.stringify(ctx.messages),
 				/OLD_USER_HISTORY|PRIVATE_USER_REQUEST/,
 			);
+			assert.match(JSON.stringify(ctx.messages), /REDACTION_APPLIED/);
+			assert.doesNotMatch(JSON.stringify(ctx.messages), /REDACTION_SENTINEL/);
 			return reply([
 				fauxThinking("HIDDEN_THINKING"),
 				fauxText(`DRAFT_PREAMBLE\n\n${draft}`),
@@ -461,32 +471,6 @@ await test("streams no draft or critique, publishes one diff, and executes only 
 			).length,
 		1,
 	);
-});
-
-await test("the local dispatcher sends only late-filtered context to the primary provider", async (t) => {
-	const f = await setup(t);
-	await f.session.prompt("/plan PRIVATE_GOAL");
-	f.primary.setResponses([
-		(ctx) => {
-			assert.doesNotMatch(JSON.stringify(ctx.messages), /REDACTION_SENTINEL/);
-			assert.match(JSON.stringify(ctx.messages), /REDACTION_APPLIED/);
-			assert.doesNotMatch(
-				JSON.stringify(ctx.messages.filter(({ role }) => role === "system")),
-				/PRIVATE_GOAL/,
-			);
-			assert.match(
-				JSON.stringify(ctx.messages.filter(({ role }) => role === "user")),
-				/PRIVATE_GOAL/,
-			);
-			assert.ok(!names(ctx).includes(handoffTool));
-			return reply(draft);
-		},
-	]);
-	await f.session.prompt("PRIVATE_REQUEST REDACTION_SENTINEL");
-	assert.deepEqual(f.presentedPlans, [draft]);
-	assert.equal(f.primary.state.callCount, 1);
-	assert.equal(f.advisor.state.callCount, 0);
-	assert.equal(f.session.model?.provider, "plan-author");
 });
 
 await test("clarifying questions are published without review or an execution prompt", async (t) => {
@@ -580,7 +564,7 @@ await test("provider-context additions to a refinement are never authorized for 
 await test("native inspection is automatic with or without review, and batch subcalls obey Pi permissions and workspace scope", async (t) => {
 	const f = await setup(t);
 	await localGit(f.cwd, ["init", "-b", "fixture"]);
-	await f.session.prompt("/plan");
+	await f.session.prompt("/plan KEEP_THE_EXPLICIT_GOAL");
 	const active = f.session.getActiveToolNames();
 	await f.plan(
 		(ctx) => {
@@ -599,9 +583,20 @@ await test("native inspection is automatic with or without review, and batch sub
 					].includes(name),
 				),
 			);
-			return useTool("read", { path: "AGENTS.md" });
+			return reply(
+				[
+					fauxThinking("PRIVATE_REASONING_FOR_CONTINUATION"),
+					fauxToolCall("read", { path: "AGENTS.md" }),
+				],
+				{ stopReason: "toolUse" },
+			);
 		},
 		(ctx) => {
+			assert.match(
+				JSON.stringify(ctx.messages),
+				/PRIVATE_REASONING_FOR_CONTINUATION/,
+			);
+			assert.match(JSON.stringify(ctx.messages), /KEEP_THE_EXPLICIT_GOAL/);
 			assert.match(JSON.stringify(ctx.messages.at(-1)), /WORKSPACE_GUIDANCE/);
 			return reply(draft);
 		},
@@ -633,6 +628,10 @@ await test("native inspection is automatic with or without review, and batch sub
 	await f.plan(reply(draft));
 	assert.equal(f.extensionRuns, 0);
 	assert.deepEqual(f.presentedPlans, [draft, draft]);
+	assert.doesNotMatch(
+		f.publicEvents.join("\n"),
+		/PRIVATE_REASONING_FOR_CONTINUATION/,
+	);
 	assert.deepEqual(f.session.getActiveToolNames(), active);
 	assert.ok(
 		f.calls.some(
@@ -963,6 +962,48 @@ await test("advisor context budget blocks the review before the provider call", 
 	assert.match(f.notifications.at(-1) ?? "", /planning budget/);
 });
 
+await test(
+	"inspections cannot continue drafting after a model switch or deadline",
+	{ timeout: 5000 },
+	async (t) => {
+		const f = await setup(t);
+		await f.session.prompt("/plan");
+		const read = useTool("read", { path: "AGENTS.md" });
+		f.onInspectionResult(async () => {
+			await f.session.setModel(f.advisor.getModel());
+		});
+		await f.plan(read);
+		assert.equal(f.session.model?.provider, f.advisor.getModel().provider);
+		assert.match(f.notifications.at(-1) ?? "", /Primary model changed/);
+		await f.session.setModel(f.primary.getModel());
+		const timeout = AbortSignal.timeout.bind(AbortSignal);
+		const clock = new AbortController();
+		t.mock.method(AbortSignal, "timeout", (ms: number) =>
+			ms === 240_000 ? clock.signal : timeout(ms),
+		);
+		f.onInspectionResult(async () => {
+			clock.abort();
+			await new Promise<void>(() => {});
+		});
+		await f.plan(read);
+		assert.match(f.notifications.at(-1) ?? "", /Planning timed out/);
+		assert.equal(f.menus, 0);
+	},
+);
+
+await test("a permission-denied bridge cannot continue drafting in public", async (t) => {
+	const f = await setup(t);
+	await f.session.prompt("/plan");
+	f.denyBridge();
+	await f.plan(
+		useTool("read", { path: "AGENTS.md" }),
+		reply("SHOULD_NOT_STREAM"),
+	);
+	assert.equal(f.primary.state.callCount, 1);
+	assert.match(f.notifications.at(-1) ?? "", /blocked by a tool permission/);
+	assert.doesNotMatch(f.publicEvents.join("\n"), /SHOULD_NOT_STREAM/);
+});
+
 await test("an inactive dispatch tool never sends the request to the public model or permits Execute", async (t) => {
 	const f = await setup(t);
 	await f.session.prompt("/plan");
@@ -973,7 +1014,7 @@ await test("an inactive dispatch tool never sends the request to the public mode
 	assert.match(f.notifications.at(-1) ?? "", /could not start/);
 });
 
-await test("replay removes bridge calls without orphaning siblings in a legacy mixed batch", async (t) => {
+await test("replay restores selection, keeps clean printed text and preserves non-bridge tool pairing", async (t) => {
 	const f = await setup(t);
 	f.primary.setResponses([reply("Initial response")]);
 	await f.session.prompt("Initial request");
@@ -981,109 +1022,40 @@ await test("replay removes bridge calls without orphaning siblings in a legacy m
 		(message) => message.role === "assistant",
 	);
 	assert.ok(assistant);
-	f.session.sessionManager.appendMessage({
-		...assistant,
-		stopReason: "toolUse",
-		content: [
-			{
-				type: "toolCall",
-				name: handoffTool,
-				id: "legacy-bridge",
-				arguments: {},
-			},
-			{
-				type: "toolCall",
-				name: "read",
-				id: "legacy-read",
-				arguments: { path: "file.txt" },
-			},
-		],
-	});
-	for (const [toolCallId, toolName] of [
-		["legacy-bridge", handoffTool],
-		["legacy-read", "read"],
-	])
-		f.session.sessionManager.appendMessage({
-			role: "toolResult",
-			toolCallId,
-			toolName,
-			content: [{ type: "text", text: "Fixture tool result" }],
-			isError: false,
-			timestamp: Date.now(),
-		});
-	await f.resume();
-	let sent: TranscriptContext | undefined;
-	f.primary.setResponses([
-		(ctx) => {
-			sent = ctx;
-			return reply("Acknowledged");
-		},
-	]);
-	await f.session.prompt("Follow up");
-	assert.ok(sent);
-	assert.doesNotMatch(JSON.stringify(sent.messages), /legacy-bridge/);
-	assert.ok(
-		sent.messages.some(
-			(message) =>
-				message.role === "assistant" &&
-				message.content.some(
-					(part) => part.type === "toolCall" && part.id === "legacy-read",
-				),
-		),
-	);
-	assert.ok(
-		sent.messages.some(
-			(message) =>
-				message.role === "toolResult" && message.toolCallId === "legacy-read",
-		),
-	);
-});
-
-await test("resuming an interrupted local dispatch restores the recorded primary selection", async (t) => {
-	const f = await setup(t);
-	f.primary.setResponses([reply("Start a persisted conversation")]);
-	await f.session.prompt("Initial request");
-	f.session.sessionManager.appendCustomEntry("plan-primary-selection", {
-		provider: f.advisor.getModel().provider,
-		modelId: f.advisor.getModel().id,
-		thinking: "off",
-	});
-	f.session.sessionManager.appendModelChange(
-		"pi-private-plan",
-		"local-dispatch",
-	);
-	await f.resume();
-	assert.equal(f.session.model?.provider, f.advisor.getModel().provider);
-	assert.equal(
-		f.session.extensionRunner
-			.createContext()
-			.modelRegistry.find("pi-private-plan", "local-dispatch"),
-		undefined,
-	);
-});
-
-await test("replayed print output contributes only the persisted clean plan", async (t) => {
-	const f = await setup(t);
-	f.primary.setResponses([reply("Seed session")]);
-	await f.session.prompt("Initial request");
-	const assistant = f.session.state.messages.findLast(
-		(message) => message.role === "assistant",
-	);
-	assert.ok(assistant);
+	const sm = f.session.sessionManager;
 	const timestamp = Date.now();
-	f.session.sessionManager.appendCustomEntry("plan-printed-clean", {
-		timestamp,
-		text: revised,
-	});
-	f.session.sessionManager.appendMessage({
+	const calls = [
+		fauxToolCall(handoffTool, {}, { id: "legacy-bridge" }),
+		fauxToolCall("read", { path: "file.txt" }, { id: "legacy-read" }),
+	];
+	sm.appendMessage({ ...assistant, stopReason: "toolUse", content: calls });
+	for (const { id, name } of calls)
+		sm.appendMessage({
+			role: "toolResult",
+			toolCallId: id,
+			toolName: name,
+			content: [{ type: "text", text: "Fixture result" }],
+			isError: false,
+			timestamp,
+		});
+	sm.appendCustomEntry("plan-printed-clean", { timestamp, text: revised });
+	sm.appendMessage({
 		...assistant,
-		timestamp,
 		provider: "pi-private-plan-prior",
+		timestamp,
 		content: [{ type: "text", text: diff }],
 	});
+	const model = f.advisor.getModel();
+	sm.appendCustomEntry("plan-primary-selection", {
+		provider: model.provider,
+		modelId: model.id,
+		thinking: "off",
+	});
+	sm.appendModelChange("pi-private-plan", "local-dispatch");
 	await f.resume();
+	assert.equal(f.session.model?.provider, model.provider);
 	let sent = "";
-	f.primary.setResponses([
+	f.advisor.setResponses([
 		(ctx) => {
 			sent = JSON.stringify(ctx.messages);
 			return reply("Acknowledged");
@@ -1091,7 +1063,9 @@ await test("replayed print output contributes only the persisted clean plan", as
 	]);
 	await f.session.prompt("Why gradual rollout?");
 	assert.match(sent, /Roll out gradually/);
-	assert.doesNotMatch(sent, /Switch all callers|− |\+ 2\./);
+	assert.doesNotMatch(sent, /legacy-bridge|Switch all callers|− |\+ 2\./);
+	assert.match(sent, /"type":"toolCall","id":"legacy-read"/);
+	assert.match(sent, /"toolCallId":"legacy-read"/);
 });
 
 await test("manual and intercepted push reviews stop at the shared Plan Mode guard", async (t) => {
@@ -1110,62 +1084,51 @@ await test("manual and intercepted push reviews stop at the shared Plan Mode gua
 	assert.equal(f.primary.state.callCount, 0);
 });
 
+async function processFixture(t: TestContext) {
+	const cwd = await mkdtemp(join(tmpdir(), "plan-output-"));
+	t.after(() => rm(cwd, { recursive: true, force: true, maxRetries: 5 }));
+	const home = join(cwd, "agent");
+	await mkdir(home);
+	await writeFile(
+		join(home, "plan-advisor.json"),
+		JSON.stringify({
+			version: 2,
+			enabled: true,
+			model: { provider: "rpc-advisor", model: "test" },
+		}),
+	);
+	return [
+		"--experimental-strip-types",
+		fileURLToPath(new URL("../fixtures/plan-rpc.mjs", import.meta.url)),
+		cwd,
+		home,
+	];
+}
 await test(
-	"real Pi print returns only the final plan with plain diff markers",
+	"real Pi print emits the final diff and exits nonzero for an invalid verdict",
 	{ timeout: 15_000 },
 	async (t) => {
-		const temp = await mkdtemp(join(tmpdir(), "plan-print-"));
-		t.after(() => rm(temp, { recursive: true, force: true, maxRetries: 5 }));
-		const home = join(temp, "agent");
-		await mkdir(home);
-		await writeFile(
-			join(home, "plan-advisor.json"),
-			JSON.stringify({
-				version: 2,
-				enabled: true,
-				model: { provider: "rpc-advisor", model: "test" },
-			}),
-		);
-		const { stdout } = await promisify(execFile)(
-			process.execPath,
-			[
-				"--experimental-strip-types",
-				fileURLToPath(new URL("../fixtures/plan-rpc.mjs", import.meta.url)),
-				temp,
-				home,
-				"print",
-			],
-			{ timeout: 12_000, windowsHide: true },
-		);
+		const args = await processFixture(t);
+		const run = (mode: string) =>
+			promisify(execFile)(process.execPath, [...args, mode], {
+				timeout: 12_000,
+				windowsHide: true,
+			});
+		const { stdout } = await run("print");
 		assert.equal(
 			stdout.trim().replace(/\r\n/g, "\n"),
 			"Plan:\n− 1. Remove this line.\n+ 1. Keep this line instead.",
 		);
-		await assert.rejects(
-			promisify(execFile)(
-				process.execPath,
-				[
-					"--experimental-strip-types",
-					fileURLToPath(new URL("../fixtures/plan-rpc.mjs", import.meta.url)),
-					temp,
-					home,
-					"print-fail",
-				],
-				{ timeout: 12_000, windowsHide: true },
-			),
-			(error: unknown) => {
-				const failed = error as {
-					code: number;
-					stdout: string;
-					stderr: string;
-				};
-				assert.equal(failed.code, 1);
-				assert.equal(failed.stdout.trim(), "");
-				assert.match(failed.stderr, /Advisor unavailable/);
-				assert.doesNotMatch(failed.stderr, /PRIVATE_RPC_|Remove this line/);
-				return true;
-			},
-		);
+		await assert.rejects(run("print-fail"), (error: unknown) => {
+			const failed = error as { code: number; stdout: string; stderr: string };
+			assert.equal(failed.code, 1);
+			assert.equal(failed.stdout.trim(), "");
+			assert.equal(
+				failed.stderr.trim(),
+				"Plan Advisor unavailable. No plan was published.",
+			);
+			return true;
+		});
 	},
 );
 
@@ -1207,32 +1170,14 @@ await test(
 	"real Pi RPC sends only the final diff and replays it once",
 	{ timeout: 15_000 },
 	async (t) => {
-		const temp = await mkdtemp(join(tmpdir(), "plan-rpc-"));
-		const home = join(temp, "agent");
-		await mkdir(home);
-		await writeFile(
-			join(home, "plan-advisor.json"),
-			JSON.stringify({
-				version: 2,
-				enabled: true,
-				model: { provider: "rpc-advisor", model: "test" },
-			}),
-		);
-		const child = spawn(
-			process.execPath,
-			[
-				"--experimental-strip-types",
-				fileURLToPath(new URL("../fixtures/plan-rpc.mjs", import.meta.url)),
-				temp,
-				home,
-			],
-			{ windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
-		);
+		const child = spawn(process.execPath, await processFixture(t), {
+			windowsHide: true,
+			stdio: ["pipe", "pipe", "pipe"],
+		});
 		const exited = once(child, "close");
 		t.after(async () => {
 			if (child.exitCode === null && !child.signalCode) child.kill();
 			await exited;
-			await rm(temp, { recursive: true, force: true, maxRetries: 5 });
 		});
 		const send = (command: object) =>
 			child.stdin.write(`${JSON.stringify(command)}\n`);

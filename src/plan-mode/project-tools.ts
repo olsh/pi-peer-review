@@ -193,15 +193,16 @@ export function clipInspection(text: string, limit: number) {
 	return `${text.slice(0, limit - marker.length)}${marker}`;
 }
 
+export const inspectionBudget = () => ({ text: 32_000, image: 4_000_000 });
+
 export function inspectionTools(
 	ctx: ExtensionToolContext,
 	shared: ReadonlySet<string>,
 	verify: (name: string) => void,
+	budget: ReturnType<typeof inspectionBudget>,
 	allowImages = false,
 ) {
 	let calls = 0;
-	let remaining = 32_000;
-	let imageBudget = 4_000_000;
 	return ctx.tools
 		.filter((tool) => shared.has(tool.name))
 		.map(
@@ -212,8 +213,8 @@ export function inspectionTools(
 				parameters: tool.parameters,
 				execute: async (_id, args, signal) => {
 					check(
-						++calls <= 12 && remaining > 0,
-						"Advisor tool budget exhausted",
+						++calls <= 12 && budget.text > 0,
+						"Planning evidence budget exhausted",
 					);
 					signal?.throwIfAborted();
 					verify(tool.name);
@@ -229,15 +230,17 @@ export function inspectionTools(
 					const full = outcome.result.content
 						.flatMap((block) => (block.type === "text" ? [block.text] : []))
 						.join("\n");
-					const limit = Math.min(8_000, remaining);
-					const text = clipInspection(full, limit);
-					remaining -= text.length;
+					const text = clipInspection(full, Math.min(8_000, budget.text));
+					budget.text -= text.length;
 					const images =
 						allowImages && tool.name === "read"
 							? outcome.result.content.filter((block) => {
-									if (block.type !== "image" || block.data.length > imageBudget)
+									if (
+										block.type !== "image" ||
+										block.data.length > budget.image
+									)
 										return false;
-									imageBudget -= block.data.length;
+									budget.image -= block.data.length;
 									return true;
 								})
 							: [];

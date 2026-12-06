@@ -38,15 +38,11 @@ New settings automatically share callable tools marked read-only by Pi, subject 
 
 ## Optional: automatic Plan Advisor
 
-The package includes a separately loadable [Plan Mode](src/plan-mode/README.md). It is **not loaded by default**. To switch, first disable your existing Plan Mode (for an auto-discovered copy, move its folder out of `~/.pi/agent/extensions/`). Do not load both copies: they register the same `/plan` command and shortcut.
+[Plan Mode](src/plan-mode/README.md) is not loaded by default. Disable other copies before trying `pi -e ./src/plan-mode/index.ts`. To load it permanently, add its absolute path to `extensions` in the Pi agent directory’s `settings.json`, then reload.
 
-From this checkout, try it for one invocation with `pi -e ./src/plan-mode/index.ts`. To load it every time, add the absolute path to the checkout's `src/plan-mode/index.ts` to the `extensions` array in your Pi agent directory's `settings.json`, then restart or `/reload`. This also works with the copy in an installed package checkout. You can load it with or without the main peer-review extension.
+`/plan-advisor-settings` has a **Model** picker and an **On/Off** switch. Legacy settings retain their model and start Off. With the advisor On, the draft and permitted workspace evidence can be sent to that provider, including uncommitted content. Native inspection is automatic; Pi permissions still apply.
 
-Use **`/plan-advisor-settings`** to pick a **Model** and turn the advisor **On** or **Off**. The default is **Off**. Existing `plan-advisor.json` files keep their saved model but start Off until you enable the new tool-enabled advisor. No code reviewer setup is required.
-
-Use **`/plan`** normally. Chat shows one final plan: deletions are struck through, additions are highlighted, and RPC clients get `−` and `+` markers. The separate draft and advisor critique aren’t posted. If the advisor finds no gaps, the plan is shown without a diff. If a review fails, times out, or doesn’t produce a valid revision, no plan is published or offered for execution. Only choosing **Execute** starts work, using the clean final plan.
-
-Both planners automatically have access to active workspace-scoped native readers and the Plan Mode Git and batch tools, subject to Pi’s existing permissions. Shells, writers, and unverified custom or MCP tools aren’t shared. Turning the advisor **On** sends the draft, any explicit Plan Mode goal or refinement, and workspace guidance and inspection results to the selected provider. These may include uncommitted or ignored content. See the [Plan Mode README](src/plan-mode/README.md) for the sharing and tool boundaries.
+`/plan` shows one final plan with deletions struck through and additions highlighted. The draft and critique stay private, and only **Execute** starts work on the clean plan. See the [Plan Mode README](src/plan-mode/README.md) for tool scope and data sharing.
 
 ## Use it
 

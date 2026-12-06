@@ -44,6 +44,7 @@ import {
 	handoffAvailability,
 	handoffTool,
 	inspectGit,
+	inspectionBudget,
 	inspectionTools,
 	projectGuidance,
 	scopePath,
@@ -85,6 +86,7 @@ type Plan = NonNullable<ReturnType<typeof extractPlan>>;
 type Resources = Pick<BuildSystemPromptOptions, "contextFiles" | "skills">;
 type Inspection = {
 	remaining: number;
+	evidence: ReturnType<typeof inspectionBudget>;
 	batches: Set<string>;
 	tools: ReadonlyMap<string, string>;
 	seen: Set<string>;
@@ -109,6 +111,7 @@ type Planning = {
 	draft?: Plan;
 	concerns?: string[];
 	readiness?: "inspect" | "advisor";
+	bridgeId?: string;
 	callId?: string;
 	result?:
 		| { plan: Plan; before?: string; status: string }
@@ -161,6 +164,10 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	const savedSelectionType = "plan-primary-selection";
 	const isLocal = (id: string) =>
 		id.startsWith(`${dispatchPrefix}-`) || id === dispatchPrefix;
+	const isPrimary = (model: ExtensionContext["model"]) =>
+		!!selection &&
+		model?.provider === selection.model.provider &&
+		model.id === selection.model.id;
 	const isRouter = (model: ExtensionContext["model"]) =>
 		model?.provider === provider && model.id === routerModel;
 	async function restoreSelection(ctx: ExtensionContext) {
@@ -278,6 +285,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		return {
 			tools: inspectionCatalog(),
 			remaining: budgetLimit,
+			evidence: inspectionBudget(),
 			batches: new Set(),
 			seen: new Set(),
 			signal,
@@ -305,12 +313,17 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	}
 	async function draftStep(
 		context: TranscriptContext,
+		bridgeId: string,
 		options?: SimpleStreamOptions,
 	): Promise<DispatchAnswer> {
 		const flow = planning;
 		const primary = selection;
 		if (!planModeEnabled || !flow || !primary || flow.turn.aborted) return;
 		if (flow.result) return localResult(flow);
+		if (!isPrimary(flow.host.model)) {
+			flow.result = { error: "Primary model changed. No plan was published." };
+			return localResult(flow);
+		}
 		const declared = getCurrentTools(context.messages);
 		if (
 			!declared.some(({ name }) => name === handoffTool) ||
@@ -429,7 +442,8 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				);
 				flow.used += calls.length;
 				flow.calls = calls;
-				flow.history.push({ ...response, content: calls });
+				flow.history.push(response);
+				flow.bridgeId = bridgeId;
 				flow.readiness = "inspect";
 				return "bridge";
 			}
@@ -453,6 +467,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				flow.result = { question };
 			} else {
 				flow.draft = plan;
+				flow.bridgeId = bridgeId;
 				flow.readiness = "advisor";
 				return "bridge";
 			}
@@ -568,6 +583,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			check(
 				planModeEnabled &&
 					flow?.readiness &&
+					flow.bridgeId === id &&
 					!flow.callId &&
 					!flow.turn.aborted,
 				"No pending private planning run",
@@ -586,6 +602,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 							"Inspection tool was disabled or changed",
 						);
 					},
+					inspection.evidence,
 					images,
 				);
 			const failure = {
@@ -606,12 +623,14 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 					for (const call of calls) {
 						turn.throwIfAborted();
 						const tool = tools.find(({ name }) => name === call.name);
-						const content = await tool
-							?.execute(call.id, call.arguments, turn)
-							.then(
-								({ content }) => content,
-								() => undefined,
-							);
+						const result =
+							tool &&
+							(await within(
+								() => tool.execute(call.id, call.arguments, turn),
+								turn,
+							).catch(() => undefined));
+						turn.throwIfAborted();
+						const content = result?.content;
 						flow.history.push({
 							role: "toolResult",
 							toolCallId: call.id,
@@ -883,6 +902,12 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				return clean ? [{ ...msg, content: clean, details: undefined }] : [];
 			});
 		if (planning?.routed && !planning.result) {
+			if (goal && !planning.concerns)
+				messages.push({
+					role: "user",
+					content: `Additional operator goal: ${goal}`,
+					timestamp: Date.now(),
+				});
 			messages.push(...planning.history);
 			if (planning.concerns)
 				messages.push({
@@ -892,12 +917,6 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 						draft: planning.draft?.text,
 						concerns: planning.concerns,
 					}),
-					timestamp: Date.now(),
-				});
-			else if (goal && !planning.history.length)
-				messages.push({
-					role: "user",
-					content: `Additional operator goal: ${goal}`,
 					timestamp: Date.now(),
 				});
 		}
@@ -920,6 +939,11 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				],
 			};
 		}
+		const catalog =
+			dispatching && !flow?.concerns && !flow?.result
+				? inspectionCatalog()
+				: undefined;
+		const hasBridge = dispatching && bridgeAvailable();
 		const messages = event.messages.map((message, i) =>
 			message.role === "system"
 				? {
@@ -931,10 +955,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 							}),
 						toolsAdded: message.toolsAdded?.filter(({ name }) =>
 							dispatching
-								? (name === handoffTool && bridgeAvailable()) ||
-									(!flow?.concerns &&
-										!flow?.result &&
-										inspectionCatalog().has(name))
+								? (name === handoffTool && hasBridge) || catalog?.has(name)
 								: !planModeEnabled && !isPlanningTool(name),
 						),
 					}
@@ -944,7 +965,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
-		const { toolName: name, parentToolCallId: parent } = event;
+		const { toolName: name, parentToolCallId: parent, toolCallId } = event;
 		const flow = planning;
 		const block = (reason: string) => ({
 			block: true,
@@ -959,6 +980,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			name === handoffTool &&
 			!parent &&
 			flow?.readiness &&
+			flow.bridgeId === toolCallId &&
 			!flow.callId &&
 			bridgeAvailable()
 		)
@@ -1122,15 +1144,16 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	pi.on("message_end", ({ message }, ctx) => {
 		if (!isAssistantMessage(message)) return;
 		if (planning && isLocal(message.provider)) {
+			const result = planning.result;
 			if (
 				planning.print &&
-				planning.result &&
-				"plan" in planning.result &&
+				result &&
+				!("error" in result) &&
 				message.content.some((part) => part.type === "text")
 			)
 				pi.appendEntry(printType, {
 					timestamp: message.timestamp,
-					text: planning.result.plan.text,
+					text: "plan" in result ? result.plan.text : result.question,
 				});
 			return;
 		}
@@ -1157,14 +1180,33 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	pi.on("turn_end", async (event, ctx) => {
 		const flow = planning;
 		if (
-			flow?.callId &&
-			!flow.turn.aborted &&
-			event.toolResults.some(({ toolCallId }) => toolCallId === flow.callId)
+			flow?.bridgeId &&
+			isAssistantMessage(event.message) &&
+			event.message.provider === provider
 		) {
-			flow.callId = undefined;
+			const bridge = event.toolResults.find(
+				({ toolCallId }) => toolCallId === flow.bridgeId,
+			);
+			const ran = flow.callId === flow.bridgeId && bridge && !bridge.isError;
 			flow.routed = false;
-			if ((!flow.result || flow.print) && (await selectRouter(ctx)))
-				return { continue: true };
+			flow.callId = flow.bridgeId = undefined;
+			if (!flow.turn.aborted) {
+				if (!ran || !isPrimary(ctx.model)) {
+					flow.result = {
+						error: !ran
+							? "Private planning was blocked by a tool permission. No plan was published."
+							: "Primary model changed. No plan was published.",
+					};
+					ctx.abort();
+				} else if (!flow.result || flow.print) {
+					if (await selectRouter(ctx)) return { continue: true };
+					flow.result = {
+						error:
+							"Private planning could not continue. No plan was published.",
+					};
+					ctx.abort();
+				}
+			}
 		}
 		if (
 			!isAssistantMessage(event.message) ||
@@ -1203,11 +1245,15 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		const flow = planning;
 		planning = undefined;
 		if (!planModeEnabled || !flow) return;
-		if (event.aborted) {
+		const result = flow.result;
+		if (event.aborted && !(result && "error" in result)) {
 			ctx.ui.notify("Planning cancelled. No plan was published.", "info");
 			return;
 		}
-		const result = flow.result;
+		if (flow.turn.aborted && !event.aborted) {
+			ctx.ui.notify("Planning timed out. No plan was published.", "warning");
+			return;
+		}
 		if (!result || "error" in result) {
 			ctx.ui.notify(
 				result?.error ??

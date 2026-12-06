@@ -32,6 +32,7 @@ export function registerDispatch(
 	limits: { contextWindow: number; maxTokens: number },
 	dispatch: (
 		context: TranscriptContext,
+		bridgeId: string,
 		options?: SimpleStreamOptions,
 	) => Promise<DispatchAnswer>,
 ) {
@@ -52,6 +53,7 @@ export function registerDispatch(
 		],
 		streamSimple(model, context, options) {
 			const stream = createAssistantMessageEventStream();
+			const bridgeId = `plan_${randomUUID()}`;
 			const finish = (answer: DispatchAnswer) => {
 				const message: AssistantMessage = {
 					role: "assistant",
@@ -63,7 +65,7 @@ export function registerDispatch(
 							? [
 									{
 										type: "toolCall",
-										id: `plan_${randomUUID()}`,
+										id: bridgeId,
 										name: handoffTool,
 										arguments: {},
 									},
@@ -87,7 +89,7 @@ export function registerDispatch(
 					});
 				stream.end();
 			};
-			void dispatch(context, options).then(finish, () =>
+			void dispatch(context, bridgeId, options).then(finish, () =>
 				finish({ error: "Private planning failed." }),
 			);
 			return stream;
