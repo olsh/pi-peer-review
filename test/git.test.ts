@@ -334,19 +334,27 @@ await test("scope statistics count commits and the net diff (including renamed a
 	await g("config", "user.name", "Fixture");
 	await g("config", "user.email", "fixture@example.invalid");
 	await g("config", "diff.renames", "true");
+	await g("config", "diff.context", "1000");
+	await g("config", "diff.interHunkContext", "1000");
+	const middle = "unchanged middle\n".repeat(30);
 	await writeFile(join(work, "original name.txt"), "one\ntwo\nthree\n");
-	await writeFile(join(work, "notes.txt"), "before\nold\n");
+	await writeFile(join(work, "notes.txt"), `before\n${middle}old\n`);
 	await g("add", ".");
 	await g("commit", "-m", "base");
 	const base = await g("rev-parse", "HEAD");
 
 	await rename(join(work, "original name.txt"), join(work, "renamed name.txt"));
-	await writeFile(join(work, "notes.txt"), "after\nold\nmore\n");
+	await writeFile(join(work, "notes.txt"), `after\n${middle}old\nmore\n`);
 	await writeFile(join(work, "binary"), Buffer.from([0, 1, 2]));
 	await g("add", "-A");
 	await g("commit", "-m", "changes");
 	await g("commit", "--allow-empty", "-m", "empty commit");
 	const changed = await scope(work, undefined, undefined, base);
+	const patch = await diff(changed);
+	assert.match(patch, /-before\n\+after/);
+	assert.match(patch, /\+more/);
+	assert.equal((patch.match(/^@@ /gm) ?? []).length, 2);
+	assert.ok(patch.split("unchanged middle").length < 10);
 	assert.deepEqual(await scopeStats(changed), {
 		commits: 2,
 		files: 3,

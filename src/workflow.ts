@@ -189,10 +189,6 @@ export class Workflow {
 			this.scope = await this.host.snapshot();
 			this.agent = await this.host.create(this.scope);
 			const patch = await this.host.patch(this.scope, this.round);
-			check(
-				patch.length <= 240000,
-				"Patch exceeds single-review input limit (240000 characters)",
-			);
 			const verdict = await structured(
 				this.agent,
 				JSON.stringify(

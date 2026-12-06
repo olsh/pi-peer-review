@@ -84,7 +84,7 @@ The primary can call `peer_review` with an optional `base`. `peer_review_exchang
 
 **Git failure:** inspect `git status`, `git branch -vv`, the intended destination and credentials privately. Fetch missing destination commits rather than rewriting history. If the destination changes, start over. There is a cross-session lock directory `pi-peer-review.lock` in the Git common directory; after a process crash remove it **only** when certain no review owns it. Do not delete a live lock.
 
-**Large change or resource unavailable:** the entire net patch must fit the selected reviewer's context and the 240,000-character transport limit. Oversize input fails; it isn't silently truncated and approved. Split oversized pushes. Binary changes may require a safe inspection tool. Connect the read-only MCP tool in the primary first and verify its exact registered name. If the primary cannot run validation, enable its Bash or PowerShell tool. Low-effort models may need a higher thinking level or better protocol-following model.
+**Large change or resource unavailable:** the complete review request—including the net patch, project guidance, tools, and any exchanges—must fit the selected reviewer's context window. Review stops if the token estimate or provider reports an overflow; it never clips the patch to make it fit. Choose a reviewer with a larger context window or split the outgoing changes. Binary changes may require a safe inspection tool. Connect the read-only MCP tool in the primary first and verify its exact registered name. If the primary cannot run validation, enable its Bash or PowerShell tool. Low-effort models may need a higher thinking level or better protocol-following model.
 
 ## Development
 

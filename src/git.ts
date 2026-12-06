@@ -388,7 +388,11 @@ const committedDiff = (s: Scope, options: string[], signal?: AbortSignal) =>
 	);
 
 export const diff = (s: Scope, signal?: AbortSignal) =>
-	committedDiff(s, [], signal);
+	committedDiff(
+		s,
+		["--patch", "--unified=3", "--inter-hunk-context=0"],
+		signal,
+	);
 
 export async function scopeStats(s: Scope, signal?: AbortSignal) {
 	const [count, numstat] = await Promise.all([
