@@ -97,7 +97,7 @@ export interface Scope {
 const config = (root: string, key: string, s?: AbortSignal) =>
 	localGit(root, ["config", "--get-all", key], s, true);
 
-function trackingRef(fetch: string, dest: string) {
+function trackingRefs(fetch: string, dest: string) {
 	const mapped = new Set<string>();
 	for (const spec of fetch.split(/\r?\n/)) {
 		const [pattern, local] = spec.replace(/^[+^]/, "").split(":");
@@ -116,14 +116,10 @@ function trackingRef(fetch: string, dest: string) {
 				continue;
 			capture = dest.slice(prefix.length, dest.length - suffix.length);
 		}
-		if (spec.startsWith("^")) return undefined;
+		if (spec.startsWith("^")) return [];
 		if (local) mapped.add(local.replace("*", capture));
 	}
-	check(
-		mapped.size < 2,
-		"Multiple local tracking refs for the push destination",
-	);
-	return [...mapped][0];
+	return [...mapped];
 }
 const branch = (v: string) => v.replace(/^refs\/heads\//, "");
 const fingerprint = (endpoint: string) =>
@@ -216,6 +212,18 @@ export async function scope(
 				signal,
 				true,
 			);
+	const exactCommit = async (ref: string) => {
+		// Revision lookup can DWIM even a fully qualified but missing ref name.
+		const rows = await g([
+			"for-each-ref",
+			"--format=%(refname) %(objectname)",
+			"--",
+			ref,
+		]);
+		const prefix = `${ref} `;
+		const match = rows.split("\n").find((row) => row.startsWith(prefix));
+		return match ? commit(match.slice(prefix.length)) : "";
+	};
 	const source = await g(["symbolic-ref", "HEAD"]);
 	check(source.startsWith("refs/heads/"), "A checked-out branch is required");
 	const name = branch(source),
@@ -306,7 +314,12 @@ export async function scope(
 	// Use local tracking data for the review. The destination is verified only
 	// after review; stale cache entries cannot authorize transmission.
 	const fetch = await conf(`remote.${remote}.fetch`);
-	const tracking = trackingRef(fetch, dest);
+	const mappings = trackingRefs(fetch, dest);
+	check(
+		mappings.length < 2,
+		"Multiple local tracking refs for the push destination",
+	);
+	const [tracking] = mappings;
 	if (tracking) await g(["check-ref-format", tracking]);
 	const old = tracking
 		? await localGit(
@@ -319,12 +332,12 @@ export async function scope(
 	// A new destination uses a review baseline, not an expected remote tip.
 	let baseline = old;
 	if (!baseline) {
-		baseline = await commit(`refs/remotes/${remote}/HEAD`);
+		baseline = await exactCommit(`refs/remotes/${remote}/HEAD`);
 		if (!baseline) {
-			const main = trackingRef(fetch, "refs/heads/main");
-			if (main) {
-				await g(["check-ref-format", main]);
-				baseline = await commit(main);
+			const mains = trackingRefs(fetch, "refs/heads/main");
+			if (mains.length === 1) {
+				await g(["check-ref-format", mains[0]]);
+				baseline = await exactCommit(mains[0]);
 			}
 		}
 	}

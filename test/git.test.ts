@@ -402,6 +402,38 @@ await test("first push reviews only the topic but still leases an absent destina
 	assert.equal(excluded.historyBase, "");
 	assert.match(await diff(excluded), /\+main-only/);
 	assert.equal((await scopeStats(excluded)).commits, 4);
+
+	await g(
+		"config",
+		"--fixed-value",
+		"--unset-all",
+		"remote.origin.fetch",
+		"^refs/heads/main",
+	);
+	const altMain = "+refs/heads/main:refs/cache/alternate/main";
+	await g("config", "--add", "remote.origin.fetch", altMain);
+	await g("fetch", "origin");
+	assert.equal(await g("rev-parse", "refs/cache/alternate/main"), main);
+	assert.equal((await scope(work, newBranch("custom"))).historyBase, "");
+	await assert.rejects(
+		scope(work, newBranch("main")),
+		/Multiple local tracking refs for the push destination/,
+	);
+
+	await g(
+		"config",
+		"--fixed-value",
+		"--unset-all",
+		"remote.origin.fetch",
+		altMain,
+	);
+	await g("symbolic-ref", "--delete", "refs/remotes/origin/HEAD");
+	await g("update-ref", "-d", mappedMain, main);
+	await g("branch", "refs/remotes/origin/HEAD", second);
+	await g("branch", mappedMain, second);
+	const shadowed = await scope(work, newBranch("custom"));
+	assert.equal(shadowed.historyBase, "");
+	assert.match(await diff(shadowed), /\+topic-second/);
 });
 
 await test("local Git reads do not fetch missing promised blobs even without the lazy-fetch flag", async (t) => {
