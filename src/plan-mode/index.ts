@@ -68,6 +68,8 @@ Return only a complete plan under a Plan: heading, with optional Goal: and Const
 If you cannot draft without an answer from the user, instead return just one short paragraph starting with Question: and ending in a question mark.`;
 const questionType = "plan-question";
 const bridgeResult = "Planning run ended.";
+const timedOut = "Planning timed out. No plan was published.";
+const cancelled = "Planning cancelled. No plan was published.";
 const batchLimit = 4;
 const budgetLimit = 12;
 const batchParameters = Type.Object({
@@ -97,6 +99,7 @@ type Planning = {
 	cancel: AbortController;
 	host: ExtensionContext;
 	turn: AbortSignal;
+	deadline: AbortSignal;
 	root?: string;
 	refinement?: string;
 	refinementTimestamp?: number;
@@ -311,6 +314,16 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		const { plan, before } = flow.result;
 		return { text: planMessage(plan.text, before).content };
 	}
+	function abortedDraft(flow: Planning): DispatchAnswer {
+		// Print mode needs an error stop reason; the UI notification isn't printed.
+		if (flow.print)
+			return {
+				error:
+					flow.deadline.aborted && flow.turn.reason === flow.deadline.reason
+						? timedOut
+						: cancelled,
+			};
+	}
 	async function draftStep(
 		context: TranscriptContext,
 		bridgeId: string,
@@ -318,7 +331,8 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	): Promise<DispatchAnswer> {
 		const flow = planning;
 		const primary = selection;
-		if (!planModeEnabled || !flow || !primary || flow.turn.aborted) return;
+		if (!planModeEnabled || !flow || !primary) return;
+		if (flow.turn.aborted) return abortedDraft(flow);
 		if (flow.result) return localResult(flow);
 		if (!isPrimary(flow.host.model)) {
 			flow.result = { error: "Primary model changed. No plan was published." };
@@ -495,7 +509,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			}
 		} catch {
 			// The settled handler owns cancellation and timeout of the whole run.
-			if (flow.turn.aborted) return;
+			if (flow.turn.aborted) return abortedDraft(flow);
 			return fail(
 				`${request} ${signal.aborted ? "was interrupted" : "failed"}.`,
 			);
@@ -1123,14 +1137,15 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		generation++;
 		planning?.cancel.abort();
 		const cancel = new AbortController();
-		const timeout = AbortSignal.timeout(240_000);
+		const deadline = AbortSignal.timeout(240_000);
 		planning = {
 			cancel,
+			deadline,
 			host: ctx,
 			turn: AbortSignal.any(
 				ctx.signal
-					? [cancel.signal, timeout, ctx.signal]
-					: [cancel.signal, timeout],
+					? [cancel.signal, deadline, ctx.signal]
+					: [cancel.signal, deadline],
 			),
 			refinement,
 			refinementTimestamp:
@@ -1269,11 +1284,11 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		if (!planModeEnabled || !flow) return;
 		const result = flow.result;
 		if (event.aborted && !(result && "error" in result)) {
-			ctx.ui.notify("Planning cancelled. No plan was published.", "info");
+			ctx.ui.notify(cancelled, "info");
 			return;
 		}
 		if (flow.turn.aborted && !event.aborted) {
-			ctx.ui.notify("Planning timed out. No plan was published.", "warning");
+			ctx.ui.notify(timedOut, "warning");
 			return;
 		}
 		if (!result || "error" in result) {

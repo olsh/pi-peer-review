@@ -137,6 +137,13 @@ await test("insertions and deletions do not cause renumbered steps to pair with 
 	);
 });
 
+await test("punctuation-only edits to short steps stay inline", () => {
+	assert.equal(
+		assertDiff("Plan:\n1. **Run CI.**", "Plan:\n1. **Run CI!**").content,
+		"Plan:\n1. **Run CI⟦−.⟧⟦+!⟧**",
+	);
+});
+
 await test("a heavily rewritten item and an over-budget near-limit item fall back to blocks", () => {
 	const compare = (before: string, after: string) => {
 		assert.ok(isDisplayablePlan(before) && isDisplayablePlan(after));

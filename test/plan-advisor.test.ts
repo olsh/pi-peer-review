@@ -1226,7 +1226,7 @@ async function processFixture(t: TestContext) {
 	];
 }
 await test(
-	"real Pi print emits the final diff and exits nonzero for an invalid verdict",
+	"real Pi print emits the final diff and exits nonzero on advisor failure or draft timeout",
 	{ timeout: 15_000 },
 	async (t) => {
 		const args = await processFixture(t);
@@ -1240,16 +1240,22 @@ await test(
 			stdout.trim().replace(/\r\n/g, "\n"),
 			"Plan:\n1. ⟦−Remove⟧⟦+Keep⟧ this line⟦+ instead⟧.",
 		);
-		await assert.rejects(run("print-fail"), (error: unknown) => {
-			const failed = error as { code: number; stdout: string; stderr: string };
-			assert.equal(failed.code, 1);
-			assert.equal(failed.stdout.trim(), "");
-			assert.equal(
-				failed.stderr.trim(),
-				"Plan Advisor unavailable. No plan was published.",
-			);
-			return true;
-		});
+		for (const [mode, warning] of [
+			["print-fail", "Plan Advisor unavailable. No plan was published."],
+			["print-timeout", "Planning timed out. No plan was published."],
+		]) {
+			await assert.rejects(run(mode), (error: unknown) => {
+				const failed = error as {
+					code: number;
+					stdout: string;
+					stderr: string;
+				};
+				assert.equal(failed.code, 1);
+				assert.equal(failed.stdout.trim(), "");
+				assert.equal(failed.stderr.trim(), warning);
+				return true;
+			});
+		}
 	},
 );
 

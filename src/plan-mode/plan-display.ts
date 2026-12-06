@@ -26,12 +26,15 @@ function profile(block: string) {
 		words.add(token.toLowerCase());
 		if (words.size === 64) break;
 	}
-	return { body, title, words };
+	const wordSequence = body.match(/[\p{L}\p{M}\p{N}_]+/gu)?.join(" ");
+	return { body, title, words, wordSequence };
 }
 
 type Profile = ReturnType<typeof profile>;
 function affinity(old: Profile, next: Profile) {
 	if (old.body === next.body) return 200;
+	// Short steps can differ only in punctuation yet have no fuzzy match.
+	if (old.wordSequence && old.wordSequence === next.wordSequence) return 160;
 	if (old.title && old.title === next.title) return 125;
 	let overlap = 0;
 	for (const word of old.words) if (next.words.has(word)) overlap++;

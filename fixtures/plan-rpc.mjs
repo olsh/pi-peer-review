@@ -27,15 +27,29 @@ const advisor = fauxProvider({
 	provider: "rpc-advisor",
 	models: [{ id: "test" }],
 });
-primary.setResponses([
-	fauxAssistantMessage([
-		fauxThinking("PRIVATE_RPC_THINKING"),
-		fauxText("PRIVATE_RPC_DRAFT_PREAMBLE\n\nPlan:\n1. Remove this line."),
-	]),
-	fauxAssistantMessage(
-		"PRIVATE_RPC_REVISION_RATIONALE\n\nPlan:\n1. Keep this line instead.",
-	),
+const draft = fauxAssistantMessage([
+	fauxThinking("PRIVATE_RPC_THINKING"),
+	fauxText("PRIVATE_RPC_DRAFT_PREAMBLE\n\nPlan:\n1. Remove this line."),
 ]);
+if (mode === "print-timeout") {
+	const deadline = new AbortController();
+	const timeout = AbortSignal.timeout.bind(AbortSignal);
+	AbortSignal.timeout = (ms) =>
+		ms === 240_000 ? deadline.signal : timeout(ms);
+	primary.setResponses([
+		() => {
+			deadline.abort(new DOMException("PRIVATE_RPC_DEADLINE", "TimeoutError"));
+			return draft;
+		},
+	]);
+} else {
+	primary.setResponses([
+		draft,
+		fauxAssistantMessage(
+			"PRIVATE_RPC_REVISION_RATIONALE\n\nPlan:\n1. Keep this line instead.",
+		),
+	]);
+}
 advisor.setResponses([
 	fauxAssistantMessage(
 		mode === "print-fail"
@@ -84,7 +98,7 @@ const host = {
 		session.dispose();
 	},
 };
-if (mode === "print" || mode === "print-fail")
+if (mode?.startsWith("print"))
 	process.exitCode = await runPrintMode(host, {
 		mode: "text",
 		initialMessage: "Plan my migration",
