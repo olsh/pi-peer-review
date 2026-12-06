@@ -89,6 +89,7 @@ type Inspection = {
 	evidence: ReturnType<typeof inspectionBudget>;
 	batches: Set<string>;
 	tools: ReadonlyMap<string, string>;
+	requestTools?: ReadonlySet<string>;
 	seen: Set<string>;
 	verifyShare?: () => Promise<void>;
 	signal: AbortSignal;
@@ -266,9 +267,15 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		planning?.inspection === scope &&
 		!scope.signal.aborted &&
 		scope.tools.has(name) &&
+		(scope.requestTools?.has(name) ?? true) &&
 		inspectionCatalog(name === "bash").get(name) === scope.tools.get(name);
 	const printType = "plan-printed-clean";
-	const inspectionStatus = (ctx: ExtensionContext, names: Iterable<string>) => {
+	const advisorInspectionStatus = "plan-advisor-inspection";
+	const inspectionStatus = (
+		ctx: ExtensionContext,
+		names: Iterable<string>,
+		advisor = false,
+	) => {
 		const available = new Set(names);
 		const unavailable = supportedInspection.filter(
 			(name) =>
@@ -276,9 +283,9 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				!(available.has("bash") && ["grep", "find", "ls"].includes(name)),
 		);
 		ctx.ui.setStatus(
-			"plan-inspection",
+			advisor ? advisorInspectionStatus : "plan-inspection",
 			unavailable.length
-				? `Inspection limited: ${unavailable.join(", ")} inactive or unavailable`
+				? `${advisor ? "Advisor inspection" : "Inspection"} limited: ${unavailable.join(", ")} inactive or unavailable`
 				: undefined,
 		);
 	};
@@ -370,6 +377,9 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			flow.authorScope ??= scope(signal, { allowBash: true });
 			const inspection = flow.authorScope;
 			flow.inspection = inspection;
+			inspection.requestTools = new Set(
+				revising ? [] : declared.map(({ name }) => name),
+			);
 			verifyEvidence(inspection);
 			const tools: Tool[] = revising
 				? []
@@ -690,7 +700,13 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 						{ goal, refinement: flow.refinement, draft: draft.text },
 						(signal, verifyShare) => {
 							flow.inspection = scope(signal, { verifyShare });
-							return toolsFor(flow.inspection);
+							const tools = toolsFor(flow.inspection);
+							inspectionStatus(
+								ctx,
+								tools.map(({ name }) => name),
+								true,
+							);
+							return tools;
 						},
 						(signal, tools) =>
 							projectGuidance(
@@ -732,6 +748,8 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 							: failure;
 			} finally {
 				flow.inspection = undefined;
+				if (work === "advisor")
+					ctx.ui.setStatus(advisorInspectionStatus, undefined);
 			}
 			return { ...textResult(bridgeResult), terminate: true };
 		},

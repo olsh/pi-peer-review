@@ -113,7 +113,9 @@ async function setup(
 		`export default function(pi) {
 		pi.on("context_with_system", ({messages}, ctx) => {
 			if (ctx.model?.provider !== "plan-author") return;
+			const hideBash = messages.some((message) => message.role === "toolResult" && JSON.stringify(message.content).includes("HIDE_BASH_FROM_NEXT_PLAN_REQUEST"));
 			return { messages: messages.map((message) => {
+				if (hideBash && message.role === "system") return { ...message, toolsAdded: message.toolsAdded?.filter(({ name }) => name !== "bash") };
 				if (message.role !== "user" && message.role !== "toolResult") return message;
 				const replace = (text) => text.replaceAll("REDACTION_SENTINEL", "REDACTION_APPLIED").replaceAll("PRIVATE_APPEND_TARGET", "PRIVATE_APPEND_TARGET PRIMARY_ONLY_APPEND");
 				return { ...message, content: typeof message.content === "string" ? replace(message.content) : message.content.map((part) => part.type === "text" ? { ...part, text: replace(part.text) } : part) };
@@ -730,6 +732,11 @@ await test("the planner can use active Bash, but the advisor cannot", async (t) 
 		(ctx) => {
 			assert.ok(!names(ctx).includes("bash"));
 			assert.doesNotMatch(JSON.stringify(ctx.messages), /PRIVATE_BASH_RESULT/);
+			assert.equal(f.status.get("plan-inspection"), undefined);
+			assert.match(
+				f.status.get("plan-advisor-inspection") ?? "",
+				/Advisor inspection limited: grep, find, ls inactive or unavailable/,
+			);
 			return useTool(batchTool, {
 				calls: [{ name: "bash", args: { command } }],
 			});
@@ -771,9 +778,42 @@ await test("the planner can use active Bash, but the advisor cannot", async (t) 
 	);
 	assert.deepEqual(f.presentedPlans, [draft]);
 	assert.equal(f.status.get("plan-inspection"), undefined);
+	assert.equal(f.status.get("plan-advisor-inspection"), undefined);
 	const calls = f.calls.filter(({ name }) => name === "bash");
 	assert.equal(calls.length, 2);
 	assert.ok(calls.every(({ parent }) => parent));
+});
+
+await test("a request filter removing Bash also removes it from the planner's batch", async (t) => {
+	const f = await setup(t);
+	await f.session.prompt("/plan");
+	await f.plan(
+		(ctx) => {
+			assert.ok(names(ctx).includes("bash"));
+			return useTool("bash", {
+				command: "echo HIDE_BASH_FROM_NEXT_PLAN_REQUEST",
+			});
+		},
+		(ctx) => {
+			assert.ok(!names(ctx).includes("bash"));
+			assert.ok(names(ctx).includes(batchTool));
+			return useTool(batchTool);
+		},
+		(ctx) => {
+			const listing = JSON.stringify(ctx.messages.at(-1));
+			assert.match(listing, /read/);
+			assert.doesNotMatch(listing, /bash/);
+			return useTool(batchTool, {
+				calls: [{ name: "bash", args: { command: "echo UNDECLARED_BASH" } }],
+			});
+		},
+		(ctx) => {
+			assert.match(JSON.stringify(ctx.messages.at(-1)), /bash: unavailable/);
+			return reply(draft);
+		},
+	);
+	assert.deepEqual(f.presentedPlans, [draft]);
+	assert.equal(f.calls.filter(({ name }) => name === "bash").length, 1);
 });
 
 await test("the planner and advisor can inspect more than twelve times and still publish a plan", async (t) => {
