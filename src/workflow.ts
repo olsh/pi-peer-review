@@ -13,6 +13,12 @@ import {
 	resolve,
 	type Finding,
 } from "./protocol.ts";
+import {
+	parseSuggestions,
+	type SimplificationResult,
+} from "./simplification.ts";
+
+export type ReviewPurpose = "correctness" | "simplification";
 export interface Reviewer {
 	ask(text: string): Promise<string>;
 	dispose(): void;
@@ -20,7 +26,8 @@ export interface Reviewer {
 export type WorkflowEvent =
 	| { type: "status"; text: string }
 	| { type: "dispute"; ids: string[] }
-	| { type: "reviewer-retry"; round: number }
+	| { type: "reviewer-retry"; round: number; purpose?: ReviewPurpose }
+	| { type: "simplification"; result: SimplificationResult }
 	| { type: "findings"; round: number; items: Finding[]; explanation: string }
 	| { type: "author"; round: number; items: ReturnType<typeof author> }
 	| { type: "reviewer"; round: number; items: ReturnType<typeof replies> }
@@ -32,8 +39,8 @@ export type WorkflowEvent =
 	  };
 export interface Host {
 	snapshot(mode?: "before-fix" | "fix"): Promise<Scope>;
-	create(scope: Scope): Reviewer | Promise<Reviewer>;
-	patch(scope: Scope, round: number): Promise<string>;
+	create(scope: Scope, purpose: ReviewPurpose): Reviewer | Promise<Reviewer>;
+	patch(scope: Scope, round: number, purpose: ReviewPurpose): Promise<string>;
 	finish(scope: Scope): Promise<string>;
 	note(event: WorkflowEvent): void;
 	signal: AbortSignal;
@@ -73,6 +80,7 @@ export class Workflow {
 	turn = 0;
 	history: Finding[] = [];
 	validations: string[] = [];
+	simplification: SimplificationResult = { status: "not-run" };
 	current: Finding[] = [];
 	agent?: Reviewer;
 	scope?: Scope;
@@ -126,6 +134,7 @@ export class Workflow {
 			disputed: counts("disputed"),
 			fixed: this.history.filter((f) => f.fix === "fixed").length,
 			validation: this.validations,
+			simplification: this.simplification,
 			stopReason: this.stopReason,
 			push: this.push,
 		};
@@ -136,6 +145,36 @@ export class Workflow {
 	}
 	private reviewerRetry = () =>
 		this.host.note({ type: "reviewer-retry", round: this.round });
+	private async simplify(scope: Scope): Promise<SimplificationResult> {
+		try {
+			const patch = await this.host.patch(scope, this.round, "simplification");
+			this.host.signal.throwIfAborted();
+			if (!patch) return { status: "no-changes" };
+			this.host.note({
+				type: "status",
+				text: "Final committed diff · Advisory simplification review",
+			});
+			this.agent = await this.host.create(scope, "simplification");
+			const items = await structured(
+				this.agent,
+				JSON.stringify({ base: scope.base, tip: scope.tip, patch }),
+				parseSuggestions,
+				() =>
+					this.host.note({
+						type: "reviewer-retry",
+						round: this.round,
+						purpose: "simplification",
+					}),
+			);
+			return { status: "complete", suggestions: items };
+		} catch {
+			// The advisory pass can fail without undoing a successful correctness review.
+			this.host.signal.throwIfAborted();
+			return { status: "unavailable" };
+		} finally {
+			this.dispose();
+		}
+	}
 	private async done() {
 		this.dispose();
 		this.completed++;
@@ -159,6 +198,14 @@ export class Workflow {
 		}
 		this.scope = await this.host.snapshot();
 		this.host.signal.throwIfAborted();
+		const simplification = await this.simplify(this.scope);
+		// Recheck the frozen scope after the asynchronous advisory pass. A Git-state
+		// change or cancellation is a workflow failure, not an advisory failure.
+		this.host.signal.throwIfAborted();
+		await this.host.snapshot();
+		this.host.signal.throwIfAborted();
+		this.simplification = simplification;
+		this.host.note({ type: "simplification", result: simplification });
 		this.push = await this.host.finish(this.scope);
 		this.phase = "complete";
 		this.stopReason =
@@ -172,7 +219,12 @@ export class Workflow {
 			summary: this.summary(),
 		});
 		return this.output(
-			JSON.stringify(message("REVIEW_COMPLETED", this.round, this.summary())),
+			JSON.stringify(
+				message("REVIEW_COMPLETED", this.round, {
+					...this.summary(),
+					task: "Report the review outcome and any simplification suggestions separately. Suggestions are advisory; do not implement them without a new operator request. Do not retry the push.",
+				}),
+			),
 		);
 	}
 	async step(value: unknown) {
@@ -187,8 +239,12 @@ export class Workflow {
 				text: `Round ${this.round} · Independent investigation`,
 			});
 			this.scope = await this.host.snapshot();
-			this.agent = await this.host.create(this.scope);
-			const patch = await this.host.patch(this.scope, this.round);
+			this.agent = await this.host.create(this.scope, "correctness");
+			const patch = await this.host.patch(
+				this.scope,
+				this.round,
+				"correctness",
+			);
 			const verdict = await structured(
 				this.agent,
 				JSON.stringify(

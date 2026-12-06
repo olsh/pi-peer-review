@@ -203,6 +203,7 @@ await test("inherits only callable read-only tools and rechecks permissions at e
 					endpoint: "",
 					upstream: false,
 				},
+				"correctness",
 				new AbortController().signal,
 				(message) => notices.push(message),
 				() => catalog,

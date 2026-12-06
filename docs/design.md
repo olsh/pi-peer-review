@@ -15,6 +15,10 @@
 
 `vendor/rubric.md` is copied unchanged from `codex-rs/prompts/templates/review/rubric.md` at Codex commit **3ce8141ab3590a1afb0e5845e2e1e90647f36910**, under Apache-2.0. The upstream LICENSE is at the repository root; upstream NOTICE is in `vendor/NOTICE`. The first reviewer response uses the original Codex JSON schema, with the extension requiring an explicit numeric priority. We wrap validated results in the versioned protocol ourselves and assign IDs. Debate and remediation use separate prompts.
 
+## Advisory simplification review
+
+Once a correctness review reaches successful completion, the workflow takes the final committed snapshot and sends its net diff to a fresh native reviewer with a separate prompt and schema (`src/simplification.ts`). It uses the same model and tool permissions, but sees no previous review messages. The advisory pass is bounded, skips empty net diffs, and reports up to three suggestions separately from priority counts, debate, validation, and fixes. An unavailable pass does not change the correctness outcome. The workflow rechecks the snapshot and cancellation before finishing; push replay still verifies its own exact Git state.
+
 ## Automatic Plan Advisor
 
 - `src/plan-mode/` adapts Pi's MIT-licensed `packages/coding-agent/examples/extensions/plan-mode` at **800bd82733d8ef7bbface0d9dc687b9bb857af19** (1.8.0). Its entry point is deliberately excluded from the default package manifest so existing `/plan` installs are not replaced or double-loaded. It can also run by itself.

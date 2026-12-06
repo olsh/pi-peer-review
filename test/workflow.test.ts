@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Workflow } from "../src/workflow.ts";
+import { Workflow, type ReviewPurpose } from "../src/workflow.ts";
+import { parseSuggestions } from "../src/simplification.ts";
 import {
 	message,
 	author,
@@ -28,6 +29,16 @@ const verdict = (ps: number[]) => ({
 	overall_confidence_score: 0.95,
 	overall_explanation: "Inspected the patch.",
 });
+const emptyAdvisory = { suggestions: [] };
+const sampleSuggestion = {
+	category: "duplicate-test",
+	title: "Keep only the parameterized case",
+	file: "test/sample.test.ts",
+	line: 5,
+	evidence:
+		"The case at line 18 uses the same input and checks the same failure.",
+	change: "Delete the standalone test at line 5.",
+};
 const rows = (ps: number[], key: string, d: string) =>
 	ps.map((_, i) => ({
 		id: `R1F${i + 1}`,
@@ -50,6 +61,7 @@ const authorRows = (ps: number[], decision: Author["decision"]): Author[] =>
 	}));
 function rig(responses: unknown[], maxRounds = 3, maxDebateTurns = 2) {
 	const snapshots: string[][] = [];
+	const purposes: ReviewPurpose[] = [];
 	const transcript = new Transcript();
 	let tip = "a",
 		pushes = 0,
@@ -64,7 +76,8 @@ function rig(responses: unknown[], maxRounds = 3, maxDebateTurns = 2) {
 		{
 			signal: ctl.signal,
 			snapshot: async () => ({ tip, base: "base" }) as Scope,
-			create() {
+			create(_scope, purpose) {
+				purposes.push(purpose);
 				const log: string[] = [];
 				snapshots.push(log);
 				return {
@@ -91,6 +104,7 @@ function rig(responses: unknown[], maxRounds = 3, maxDebateTurns = 2) {
 		w,
 		ctl,
 		snapshots,
+		purposes,
 		transcript,
 		counts: () => [pushes, disposals],
 		validate() {
@@ -106,7 +120,8 @@ for (const ps of [[0], [1], [2], [3], [3, 0, 2]])
 			message("REVIEWER_RESPONSE", 1, {
 				items: rows(ps, "decision", "confirm"),
 			}),
-			verdict([]),
+			...(ps.some((n) => n <= 1) ? [verdict([])] : []),
+			{ suggestions: [sampleSuggestion] },
 		]);
 		await r.w.step({});
 		assert.equal(r.w.history.length, ps.length);
@@ -133,6 +148,21 @@ for (const ps of [[0], [1], [2], [3], [3, 0, 2]])
 		}
 		assert.equal(r.w.phase, "complete");
 		assert.equal(r.w.summary().fixed, ps.length);
+		assert.deepEqual(
+			r.purposes,
+			ps.some((n) => n <= 1)
+				? ["correctness", "correctness", "simplification"]
+				: ["correctness", "simplification"],
+		);
+		assert.deepEqual(JSON.parse(r.snapshots.at(-1)?.[0] ?? ""), {
+			base: "base",
+			tip: "b",
+			patch: "all changes base..b",
+		});
+		assert.deepEqual(r.w.summary().simplification, {
+			status: "complete",
+			suggestions: [sampleSuggestion],
+		});
 		assert.deepEqual(r.counts(), [1, r.snapshots.length]);
 	});
 await test("withdrawn high severity does not continue", async () => {
@@ -141,6 +171,7 @@ await test("withdrawn high severity does not continue", async () => {
 		message("REVIEWER_RESPONSE", 1, {
 			items: rows([0], "decision", "withdraw"),
 		}),
+		emptyAdvisory,
 	]);
 	await r.w.step({});
 	await r.w.step(
@@ -160,6 +191,7 @@ await test("revision requires renewed evaluation; final severity controls contin
 		message("REVIEWER_RESPONSE", 1, {
 			items: rows([1], "decision", "confirm"),
 		}),
+		emptyAdvisory,
 	]);
 	await r.w.step({});
 	await r.w.step(
@@ -271,6 +303,7 @@ await test("dispute remains visible; still fix undisputed findings and never pus
 	);
 	assert.equal(r.w.summary().disputed, 1);
 	assert.equal(r.w.summary().fixed, 1);
+	assert.deepEqual(r.purposes, ["correctness"]);
 	assert.equal(r.w.phase, "failed");
 	assert.equal(r.counts()[0], 0);
 	assert.match(
@@ -316,6 +349,7 @@ await test("final round still remediates and missing validation blocks completio
 				message("REVIEWER_RESPONSE", 1, {
 					items: rows([0], "decision", "confirm"),
 				}),
+				emptyAdvisory,
 			],
 			1,
 		);
@@ -348,7 +382,7 @@ await test("malformed output has one recovery; aborted workflow cannot finish", 
 		r.transcript.snapshot().match(/requesting one correction/g)?.length,
 		1,
 	);
-	const ok = rig([{}, verdict([])]);
+	const ok = rig([{}, verdict([]), emptyAdvisory]);
 	await ok.w.step({});
 	assert.equal(ok.w.phase, "complete");
 	assert.match(ok.transcript.snapshot(), /No findings[\s\S]+Completed/);
@@ -357,6 +391,80 @@ await test("malformed output has one recovery; aborted workflow cannot finish", 
 	stopped.ctl.abort();
 	await assert.rejects(stopped.w.step({}));
 	assert.equal(stopped.counts()[0], 0);
+});
+await test("advisory schema limits the pass to three evidenced suggestions", () => {
+	assert.deepEqual(parseSuggestions(emptyAdvisory), []);
+	assert.deepEqual(parseSuggestions({ suggestions: [sampleSuggestion] }), [
+		sampleSuggestion,
+	]);
+	assert.throws(
+		() => parseSuggestions({ suggestions: Array(4).fill(sampleSuggestion) }),
+		/at most 3/,
+	);
+	for (const invalid of [
+		{ category: "bug" },
+		{ evidence: " " },
+		{ line: 0 },
+		{ change: "" },
+	])
+		assert.throws(() =>
+			parseSuggestions({ suggestions: [{ ...sampleSuggestion, ...invalid }] }),
+		);
+});
+await test("invalid advisory output is reported separately and does not block an otherwise approved push", async () => {
+	const r = rig([verdict([]), {}, verdict([])]);
+	r.transcript.configure("debug", "p/m");
+	const result = JSON.parse(await r.w.step({}));
+	assert.equal(result.type, "REVIEW_COMPLETED");
+	assert.equal(result.payload.findings, 0);
+	assert.deepEqual(result.payload.simplification, { status: "unavailable" });
+	assert.equal(r.snapshots[1].length, 2);
+	assert.deepEqual(r.counts(), [1, 2]);
+	assert.match(
+		r.transcript.snapshot(),
+		/Simplification review · Reviewer reply was invalid/,
+	);
+	assert.match(
+		r.transcript.snapshot(),
+		/Simplification review unavailable[\s\S]+Push: pushed/,
+	);
+});
+await test("an empty final net diff skips the simplification model call", async () => {
+	const r = rig([verdict([])]);
+	r.w.host.patch = async () => "";
+	await r.w.step({});
+	assert.deepEqual(r.purposes, ["correctness"]);
+	assert.deepEqual(r.w.summary().simplification, { status: "no-changes" });
+	assert.deepEqual(r.counts(), [1, 1]);
+});
+await test("a cancellation or changed Git scope during the advisory pass prevents push", async () => {
+	for (const cancel of [true, false]) {
+		const r = rig([verdict([]), emptyAdvisory]);
+		const create = r.w.host.create;
+		const snapshot = r.w.host.snapshot;
+		let changed = false;
+		r.w.host.create = async (scope, purpose) => {
+			const reviewer = await create(scope, purpose);
+			if (purpose === "correctness") return reviewer;
+			return {
+				...reviewer,
+				async ask(prompt) {
+					if (cancel) r.ctl.abort(new Error("Cancelled"));
+					else changed = true;
+					return reviewer.ask(prompt);
+				},
+			};
+		};
+		r.w.host.snapshot = (mode) => {
+			assert.ok(!changed, "Review scope or Git state changed");
+			return snapshot(mode);
+		};
+		await assert.rejects(
+			r.w.step({}),
+			cancel ? /Cancelled/ : /Git state changed/,
+		);
+		assert.deepEqual(r.counts(), [0, 2]);
+	}
 });
 await test("an author response needs structured evidence and a decision consistent with its question", async () => {
 	const r = rig([

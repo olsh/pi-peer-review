@@ -184,7 +184,7 @@ export class Transcript {
 				this.clearPreview();
 				this.add(
 					"Review status",
-					`Round ${event.round} · Reviewer reply was invalid; requesting one correction.`,
+					`${event.purpose === "simplification" ? "Simplification review" : `Round ${event.round}`} · Reviewer reply was invalid; requesting one correction.`,
 					{ level: "debug" },
 				);
 				break;
@@ -225,6 +225,31 @@ export class Transcript {
 					this.add(label, `${id} · ${decision}\n${evidence}${revised}`, {
 						role: "reviewer",
 					});
+				}
+				break;
+			}
+			case "simplification": {
+				this.clearPreview();
+				const role = "reviewer";
+				const label = `${speaker(role, this.reviewerModel)} · Simplification (advisory)`;
+				const { result } = event;
+				if (result.status === "unavailable")
+					this.add(
+						label,
+						"Simplification review unavailable; the correctness verdict is unchanged.",
+						{ role },
+					);
+				else if (result.status === "no-changes")
+					this.add(label, "Skipped: no net changes to simplify.", { role });
+				else if (result.status === "complete") {
+					if (!result.suggestions.length)
+						this.add(label, "No simplification suggestions.", { role });
+					for (const s of result.suggestions)
+						this.add(
+							label,
+							`${s.title} (${s.category})\n${s.file}:${s.line}\nEvidence: ${s.evidence}\nSuggestion: ${s.change}`,
+							{ role },
+						);
 				}
 				break;
 			}

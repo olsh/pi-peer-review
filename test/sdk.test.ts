@@ -110,6 +110,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 				overall_explanation: "Verified the contract.",
 			}),
 		);
+	const noSuggestions = reply(JSON.stringify({ suggestions: [] }));
 	const evidence = "Inspected value:1 against the requirement";
 	const authorEvidence = {
 		checked: evidence,
@@ -177,6 +178,18 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 				}),
 			),
 		),
+		async (ctx) => {
+			const text = JSON.stringify(ctx);
+			assert.match(text, /advisory simplification review/);
+			assert.match(text, /\+right/);
+			assert.doesNotMatch(
+				text,
+				/Codex schema|REQUIREMENT_42|PRIMARY_ONLY|R2F1/,
+			);
+			assert.equal(await git(remote, ["branch", "--list"]), "");
+			checks.push("advisory");
+			return noSuggestions;
+		},
 	]);
 	primary.setResponses([
 		call("bash", { command: "git push -u origin HEAD:refs/heads/reviewed" }),
@@ -337,11 +350,25 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		await session.prompt("/peer-review transcript");
 		assert.equal(openings, 2);
 		assert.match(renderPanel(), /Completed/);
+		assert.match(
+			renderPanel(),
+			/Simplification \(advisory\)[\s\S]+No simplification suggestions/,
+		);
+		pressPanel("\x1b[A");
+		pressPanel("\x1b[A");
 		assert.match(renderPanel(), /Author \(author\/test\)/);
 		assert.match(renderPanel(), /Reviewer \(reviewer\/test\)/);
 		assert.deepEqual(
 			checks,
-			["clean", "skill", "mcp", "retained", "fresh", "primary retained"],
+			[
+				"clean",
+				"skill",
+				"mcp",
+				"retained",
+				"fresh",
+				"advisory",
+				"primary retained",
+			],
 			JSON.stringify(
 				session.messages
 					.filter((x) => x.role === "toolResult")
@@ -445,7 +472,8 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 						items: [{ id, status: "fixed", evidence }],
 					}),
 				),
-			async () => {
+			async (ctx) => {
+				assert.match(JSON.stringify(ctx), /Drop the test-only wrapper/);
 				assert.equal(footerStatus, "PR (test) 1/3: P2 1");
 				await session.prompt(followUp, { streamingBehavior: "followUp" });
 				assert.equal(footerStatus, "PR (test) 1/3: P2 1");
@@ -468,6 +496,27 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 					}),
 				),
 			),
+			(ctx) => {
+				assert.match(JSON.stringify(ctx), /\+better/);
+				assert.doesNotMatch(
+					JSON.stringify(ctx),
+					/grep returned zero|REVIEWER_RESPONSE/,
+				);
+				return reply(
+					JSON.stringify({
+						suggestions: [
+							{
+								category: "unneeded-code",
+								title: "Drop the test-only wrapper",
+								file: "value",
+								line: 1,
+								evidence: "The fixture calls the helper directly.",
+								change: "Remove the unused wrapper.",
+							},
+						],
+					}),
+				);
+			},
 		]);
 		await session.prompt("Review using settings without a UI section");
 		assert.equal(followUpAnswered, true, "queued user turn clears the footer");
@@ -499,6 +548,10 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			/Reviewer \(reviewer\/test\)[\s\S]+Verified the contract/,
 		);
 		pressPanel("\x1b[F");
+		assert.match(
+			renderPanel(),
+			/Simplification \(advisory\)[\s\S]+Drop the test-only wrapper[\s\S]+value:1[\s\S]+Evidence: The fixture calls the helper directly/,
+		);
 		assert.match(renderPanel(), /Completed[\s\S]+manual; no push requested/);
 		assert.doesNotMatch(
 			info,
@@ -545,6 +598,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 				reviewedWithoutPushPlan = true;
 				return verdict();
 			},
+			noSuggestions,
 		]);
 		await session.prompt(
 			"Review even if the configured push cannot be replayed",
@@ -609,8 +663,22 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 				reviewedCommittedOnly = true;
 				return verdict();
 			},
+			(ctx) => {
+				const text = JSON.stringify(ctx);
+				assert.match(text, /advisory simplification review/);
+				assert.match(text, /\+better/);
+				assert.doesNotMatch(text, /STAGED_ONLY|WORKTREE_ONLY|UNTRACKED_ONLY/);
+				return reply("", {
+					stopReason: "error",
+					errorMessage: "Provider unavailable",
+				});
+			},
 		]);
 		await session.prompt("Try the push again");
+		assert.match(
+			notifications.at(-1) ?? "",
+			/Simplification review unavailable · Push: pushed/,
+		);
 		assert.equal(reviewedCommittedOnly, true);
 		assert.equal(
 			await git(remote, ["show", "refs/heads/reviewed:value"]),
@@ -677,6 +745,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 				assert.match(text, /\+LAST_LARGE_PATCH_LINE/);
 				return verdict();
 			},
+			noSuggestions,
 		]);
 		await promptPush();
 		assert.equal(

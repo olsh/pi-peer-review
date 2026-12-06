@@ -85,10 +85,17 @@ export default function extension(pi: ExtensionAPI) {
 			run = undefined;
 			if (r.wf && r.transcriptRun === transcript.runId) status(ctx, r.wf);
 			const result = r.wf?.summary();
+			const advisory = result?.simplification;
+			const advisoryText =
+				advisory?.status === "complete"
+					? ` · ${count(advisory.suggestions.length, "simplification suggestion")}`
+					: advisory?.status === "unavailable"
+						? " · Simplification review unavailable"
+						: "";
 			const summary = failure
 				? `Peer review failed · ${failure}`
 				: result
-					? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed · Push: ${result.push}\n${result.stopReason}`
+					? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed${advisoryText} · Push: ${result.push}\n${result.stopReason}`
 					: "Review ended";
 			ctx.ui.notify(summary, failure ? "warning" : "info");
 		}
@@ -214,7 +221,7 @@ export default function extension(pi: ExtensionAPI) {
 			r.wf = new Workflow(cfg, {
 				signal,
 				snapshot,
-				async create(s: Scope) {
+				async create(s: Scope, purpose) {
 					const live = r.live;
 					check(live && resources, "Missing live Pi tool or resource context");
 					const inheritedResources = {
@@ -232,6 +239,7 @@ export default function extension(pi: ExtensionAPI) {
 						model,
 						cfg,
 						s,
+						purpose,
 						signal,
 						(text) => {
 							if (r.transcriptRun !== transcript.runId) return;
@@ -250,7 +258,8 @@ export default function extension(pi: ExtensionAPI) {
 					r.agent.bind(live);
 					return r.agent;
 				},
-				async patch(s, round) {
+				async patch(s, round, purpose) {
+					if (purpose === "simplification") return diff(s, signal);
 					const [patch, stats] = await Promise.all([
 						diff(s, signal),
 						// Display-only statistics must not hold the reviewer for Git’s full timeout.
