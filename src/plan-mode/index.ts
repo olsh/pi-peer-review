@@ -274,10 +274,13 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	const inspectionStatus = (
 		ctx: ExtensionContext,
 		names: Iterable<string>,
-		advisor = false,
+		{ advisor = false, expectBash = false } = {},
 	) => {
 		const available = new Set(names);
-		const unavailable = supportedInspection.filter(
+		const expected = expectBash
+			? [...supportedInspection, "bash"]
+			: supportedInspection;
+		const unavailable = expected.filter(
 			(name) =>
 				!available.has(name) &&
 				!(available.has("bash") && ["grep", "find", "ls"].includes(name)),
@@ -391,6 +394,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				tools
 					.map(({ name }) => name)
 					.concat(revising ? [...inspection.tools.keys()] : []),
+				{ expectBash: inspection.tools.has("bash") },
 			);
 			const history = context.messages.filter(
 				(message) => message.role !== "system",
@@ -704,7 +708,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 							inspectionStatus(
 								ctx,
 								tools.map(({ name }) => name),
-								true,
+								{ advisor: true },
 							);
 							return tools;
 						},

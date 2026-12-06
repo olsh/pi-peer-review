@@ -784,8 +784,18 @@ await test("the planner can use active Bash, but the advisor cannot", async (t) 
 	assert.ok(calls.every(({ parent }) => parent));
 });
 
-await test("a request filter removing Bash also removes it from the planner's batch", async (t) => {
+await test("a request filter removing Bash updates planner status and blocks it in the batch", async (t) => {
 	const f = await setup(t);
+	await f.resume([
+		"bash",
+		"read",
+		"grep",
+		"find",
+		"ls",
+		gitTool,
+		batchTool,
+		handoffTool,
+	]);
 	await f.session.prompt("/plan");
 	await f.plan(
 		(ctx) => {
@@ -797,6 +807,10 @@ await test("a request filter removing Bash also removes it from the planner's ba
 		(ctx) => {
 			assert.ok(!names(ctx).includes("bash"));
 			assert.ok(names(ctx).includes(batchTool));
+			assert.match(
+				f.status.get("plan-inspection") ?? "",
+				/Inspection limited: bash inactive or unavailable/,
+			);
 			return useTool(batchTool);
 		},
 		(ctx) => {
