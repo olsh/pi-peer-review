@@ -473,8 +473,14 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 						"Plan mode — revised after advisor feedback (not re-reviewed)",
 				};
 			} else if (!plan) {
-				const question = /^Question:[ \t]+([^\r\n]+\?)$/u.exec(raw)?.[1];
-				if (!question) return invalid();
+				const prefix = /^Question:[ \t]+/u.exec(raw)?.[0];
+				const question = prefix ? raw.slice(prefix.length) : "";
+				if (
+					question.length < 2 ||
+					!question.endsWith("?") ||
+					/[\r\n]/u.test(question)
+				)
+					return invalid();
 				flow.result = { question };
 			} else {
 				flow.draft = plan;

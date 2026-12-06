@@ -555,10 +555,18 @@ await test("clarifying questions are published without review or an execution pr
 	const f = await setup(t);
 	await f.enable();
 	await f.session.prompt("/plan");
-	await f.plan(reply("Question: What is the downtime limit?"));
+	const question = `Given ${"the migration constraints, ".repeat(40)}what is the downtime limit?`;
+	await f.plan(reply(`Question:\t ${question}`));
+	for (const malformed of [
+		"Question: What is the downtime limit",
+		"Question: What is\nthe downtime limit?",
+	]) {
+		await f.plan(reply(malformed));
+		assert.match(f.notifications.at(-1) ?? "", /invalid plan draft/);
+	}
 	assert.equal(f.advisor.state.callCount, 0);
 	assert.equal(f.menus, 0);
-	assert.match(f.publicEvents.join("\n"), /What is the downtime limit\?/);
+	assert.ok(f.publicEvents.join("\n").includes(question));
 });
 
 await test("refining uses only the preceding clean plan and the refinement; no second checklist", async (t) => {
