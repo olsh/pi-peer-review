@@ -16,6 +16,7 @@ import {
 	same,
 	scope,
 	scopeStats,
+	simplificationDiff,
 	type Intent,
 	type Scope,
 } from "./git.ts";
@@ -259,7 +260,8 @@ export default function extension(pi: ExtensionAPI) {
 					return r.agent;
 				},
 				async patch(s, round, purpose) {
-					if (purpose === "simplification") return diff(s, signal);
+					if (purpose === "simplification")
+						return simplificationDiff(s, signal);
 					const [patch, stats] = await Promise.all([
 						diff(s, signal),
 						// Display-only statistics must not hold the reviewer for Git’s full timeout.

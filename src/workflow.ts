@@ -158,7 +158,7 @@ export class Workflow {
 			const items = await structured(
 				this.agent,
 				JSON.stringify({ base: scope.base, tip: scope.tip, patch }),
-				parseSuggestions,
+				(v) => parseSuggestions(v, patch),
 				() =>
 					this.host.note({
 						type: "reviewer-retry",

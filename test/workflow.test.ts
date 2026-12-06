@@ -39,6 +39,14 @@ const sampleSuggestion = {
 		"The case at line 18 uses the same input and checks the same failure.",
 	change: "Delete the standalone test at line 5.",
 };
+const samplePatch = [
+	"diff --git test/sample.test.ts test/sample.test.ts",
+	"--- test/sample.test.ts",
+	"+++ test/sample.test.ts",
+	"@@ -5 +5 @@",
+	"-old test",
+	"+new test",
+].join("\n");
 const rows = (ps: number[], key: string, d: string) =>
 	ps.map((_, i) => ({
 		id: `R1F${i + 1}`,
@@ -92,7 +100,10 @@ function rig(responses: unknown[], maxRounds = 3, maxDebateTurns = 2) {
 					},
 				};
 			},
-			patch: async (s) => `all changes base..${s.tip}`,
+			patch: async (s, _round, purpose) =>
+				purpose === "simplification"
+					? samplePatch
+					: `all changes base..${s.tip}`,
 			finish: async () => {
 				pushes++;
 				return "pushed";
@@ -157,7 +168,7 @@ for (const ps of [[0], [1], [2], [3], [3, 0, 2]])
 		assert.deepEqual(JSON.parse(r.snapshots.at(-1)?.[0] ?? ""), {
 			base: "base",
 			tip: "b",
-			patch: "all changes base..b",
+			patch: samplePatch,
 		});
 		assert.deepEqual(r.w.summary().simplification, {
 			status: "complete",
@@ -393,12 +404,17 @@ await test("malformed output has one recovery; aborted workflow cannot finish", 
 	assert.equal(stopped.counts()[0], 0);
 });
 await test("advisory schema limits the pass to three evidenced suggestions", () => {
-	assert.deepEqual(parseSuggestions(emptyAdvisory), []);
-	assert.deepEqual(parseSuggestions({ suggestions: [sampleSuggestion] }), [
-		sampleSuggestion,
-	]);
+	assert.deepEqual(parseSuggestions(emptyAdvisory, samplePatch), []);
+	assert.deepEqual(
+		parseSuggestions({ suggestions: [sampleSuggestion] }, samplePatch),
+		[sampleSuggestion],
+	);
 	assert.throws(
-		() => parseSuggestions({ suggestions: Array(4).fill(sampleSuggestion) }),
+		() =>
+			parseSuggestions(
+				{ suggestions: Array(4).fill(sampleSuggestion) },
+				samplePatch,
+			),
 		/at most 3/,
 	);
 	for (const invalid of [
@@ -408,8 +424,56 @@ await test("advisory schema limits the pass to three evidenced suggestions", () 
 		{ change: "" },
 	])
 		assert.throws(() =>
-			parseSuggestions({ suggestions: [{ ...sampleSuggestion, ...invalid }] }),
+			parseSuggestions(
+				{ suggestions: [{ ...sampleSuggestion, ...invalid }] },
+				samplePatch,
+			),
 		);
+});
+await test("suggestions must point to an actual tip-side hunk; a bad location gets a correction", async () => {
+	const bad = { suggestions: [{ ...sampleSuggestion, line: 500 }] };
+	const r = rig([verdict([]), bad, { suggestions: [sampleSuggestion] }]);
+	await r.w.step({});
+	assert.match(r.snapshots[1][1], /tip-side line in a displayed hunk/);
+	assert.deepEqual(r.w.summary().simplification, {
+		status: "complete",
+		suggestions: [sampleSuggestion],
+	});
+	assert.throws(
+		() =>
+			parseSuggestions(
+				{ suggestions: [{ ...sampleSuggestion, file: "unchanged.ts" }] },
+				samplePatch,
+			),
+		/tip-side/,
+	);
+
+	const patch = [
+		'diff --git "old name" "new \\303\\251.ts"',
+		"--- old name\t",
+		'+++ "new \\303\\251.ts"',
+		"@@ -7,2 +7,3 @@",
+		" context",
+		"+addition",
+		" context",
+		"@@ -30 +31,0 @@",
+		"-deletion",
+		"diff --git deleted deleted",
+		"--- deleted",
+		"+++ /dev/null",
+		"@@ -1 +0,0 @@",
+		"-deleted file",
+	].join("\n");
+	const parseAt = (file: string, line: number) =>
+		parseSuggestions(
+			{ suggestions: [{ ...sampleSuggestion, file, line }] },
+			patch,
+		);
+	assert.equal(parseAt("new é.ts", 9)[0].line, 9);
+	assert.throws(() => parseAt("new é.ts", 10), /tip-side/);
+	assert.throws(() => parseAt("new é.ts", 31), /tip-side/);
+	assert.throws(() => parseAt("old name", 7), /tip-side/);
+	assert.throws(() => parseAt("deleted", 1), /tip-side/);
 });
 await test("invalid advisory output is reported separately and does not block an otherwise approved push", async () => {
 	const r = rig([verdict([]), {}, verdict([])]);

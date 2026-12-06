@@ -644,6 +644,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 
 		primary.setResponses([push, exchange({}), reply("Finished.")]);
 		let reviewedCommittedOnly = false;
+		let advisoryInput: string | undefined;
 		peer.setResponses([
 			(ctx) => {
 				const text = JSON.stringify(ctx);
@@ -664,10 +665,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 				return verdict();
 			},
 			(ctx) => {
-				const text = JSON.stringify(ctx);
-				assert.match(text, /advisory simplification review/);
-				assert.match(text, /\+better/);
-				assert.doesNotMatch(text, /STAGED_ONLY|WORKTREE_ONLY|UNTRACKED_ONLY/);
+				advisoryInput = JSON.stringify(ctx);
 				return reply("", {
 					stopReason: "error",
 					errorMessage: "Provider unavailable",
@@ -675,6 +673,13 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			},
 		]);
 		await session.prompt("Try the push again");
+		assert.ok(advisoryInput, "the advisory provider received the request");
+		assert.match(advisoryInput, /advisory simplification review/);
+		assert.match(advisoryInput, /\+better/);
+		assert.doesNotMatch(
+			advisoryInput,
+			/STAGED_ONLY|WORKTREE_ONLY|UNTRACKED_ONLY/,
+		);
 		assert.match(
 			notifications.at(-1) ?? "",
 			/Simplification review unavailable · Push: pushed/,

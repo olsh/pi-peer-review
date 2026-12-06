@@ -418,12 +418,13 @@ const committedDiff = (s: Scope, options: string[], signal?: AbortSignal) =>
 		signal,
 	);
 
+const patchOptions = ["--patch", "--unified=3", "--inter-hunk-context=0"];
 export const diff = (s: Scope, signal?: AbortSignal) =>
-	committedDiff(
-		s,
-		["--patch", "--unified=3", "--inter-hunk-context=0"],
-		signal,
-	);
+	committedDiff(s, patchOptions, signal);
+
+// Use repo-relative hunk paths regardless of user prefix settings.
+export const simplificationDiff = (s: Scope, signal?: AbortSignal) =>
+	committedDiff(s, [...patchOptions, "--no-prefix"], signal);
 
 export async function scopeStats(s: Scope, signal?: AbortSignal) {
 	const [count, numstat] = await Promise.all([

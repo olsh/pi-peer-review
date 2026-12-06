@@ -12,6 +12,7 @@ import {
 	scopeStats,
 	lock,
 	diff,
+	simplificationDiff,
 	replay,
 	same,
 	intercept,
@@ -508,6 +509,8 @@ await test("scope statistics count commits and the net diff (including renamed a
 	assert.match(patch, /\+more/);
 	assert.equal((patch.match(/^@@ /gm) ?? []).length, 2);
 	assert.ok(patch.split("unchanged middle").length < 10);
+	await g("config", "diff.dstPrefix", "custom/");
+	assert.match(await simplificationDiff(changed), /^\+\+\+ notes\.txt$/m);
 	assert.deepEqual(await scopeStats(changed), {
 		commits: 2,
 		files: 3,
