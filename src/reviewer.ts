@@ -259,7 +259,7 @@ export function reviewer(
 			if (!commit) return result(page);
 			check(
 				/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit) &&
-					page.split("\n").some((row) => row.startsWith(commit + " ")),
+					page.split("\n").some((row) => row.startsWith(`${commit} `)),
 				"Commit not on this outgoing page",
 			);
 			return result(

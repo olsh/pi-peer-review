@@ -369,7 +369,7 @@ export default function extension(pi: ExtensionAPI) {
 					undefined,
 					true,
 				);
-				if (verbs.some((v) => aliases.split(/\r?\n/).includes("alias." + v)))
+				if (verbs.some((v) => aliases.split(/\r?\n/).includes(`alias.${v}`)))
 					return "Git aliases are not replayable while pre-push review is enabled; use the explicit Git command.";
 				return;
 			}
