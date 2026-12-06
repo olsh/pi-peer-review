@@ -40,7 +40,7 @@ New settings automatically share callable tools marked read-only by Pi, subject 
 
 [Plan Mode](src/plan-mode/README.md) is not loaded by default. Disable other copies before trying `pi -e ./src/plan-mode/index.ts`. To load it permanently, add its absolute path to `extensions` in the Pi agent directory’s `settings.json`, then reload.
 
-`/plan-advisor-settings` has a **Model** picker and an **On/Off** switch. Legacy settings retain their model and start Off. With the advisor On, the draft and permitted workspace evidence can be sent to that provider, including uncommitted content. Native inspection is automatic; Pi permissions still apply.
+`/plan-advisor-settings` has a **Model** picker and an **On/Off** switch. Legacy settings retain their model and start Off. With the advisor On, the draft and permitted workspace evidence can be sent to that provider, including uncommitted content. Native inspection is automatic; Pi permissions still apply. The primary can use active Bash to draft the plan, but the advisor cannot.
 
 `/plan` shows one final plan with deletions struck through and additions highlighted. The draft and critique stay private, and only **Execute** starts work on the clean plan. See the [Plan Mode README](src/plan-mode/README.md) for tool scope and data sharing.
 

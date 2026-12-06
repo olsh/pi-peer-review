@@ -52,6 +52,13 @@ await test("inspection and advisor handoff reject registrations from a different
 		sourceInfo: { path, source: "test", scope: "project", origin: "top-level" },
 	});
 	assert.equal(eligibleTool(registration(gitTool, "direct", ownPath)), true);
+	const bash = registration("bash", "direct", "builtin:bash");
+	assert.equal(eligibleTool(bash), false);
+	assert.equal(eligibleTool(bash, true), true);
+	assert.equal(
+		eligibleTool(registration("bash", "direct", ownPath), true),
+		false,
+	);
 	assert.equal(
 		eligibleTool(
 			registration(gitTool, "direct", fileURLToPath(import.meta.url)),

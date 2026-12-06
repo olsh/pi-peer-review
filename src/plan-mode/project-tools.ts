@@ -40,7 +40,7 @@ export function handoffAvailability(
 	return active.includes(handoffTool) ? "available" : "inactive";
 }
 
-export function eligibleTool(tool: ToolInfo) {
+export function eligibleTool(tool: ToolInfo, allowBash = false) {
 	// An MCP annotation describes intent, not workspace confinement. Do not trust
 	// name collisions with native tools, or tools that can reach arbitrary tools.
 	return (
@@ -48,7 +48,7 @@ export function eligibleTool(tool: ToolInfo) {
 		((tool.name === batchTool && fromPlanMode(tool)) ||
 			(!tool.reachesTools &&
 				((tool.name === gitTool && fromPlanMode(tool)) ||
-					(fileTools.has(tool.name) &&
+					((fileTools.has(tool.name) || (allowBash && tool.name === "bash")) &&
 						tool.sourceInfo.path === `builtin:${tool.name}`))))
 	);
 }

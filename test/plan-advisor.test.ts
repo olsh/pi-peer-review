@@ -48,6 +48,7 @@ const revised =
 const diff =
 	"⟦+## ⟧Plan:\nGoal: Move safely\n1. **Prepare.**\n− 2. **Switch all callers.**\n+ 2. **Roll out gradually.**";
 const concern = "SECRET_CRITIQUE: rollback is missing";
+const deniedBash = "printf '%s\\n' DENIED_BASH_OUTPUT";
 const execute = "Execute the plan (track progress)";
 const stay = "Stay in plan mode";
 const refine = "Refine the plan";
@@ -143,6 +144,8 @@ async function setup(
 						String(event.input.path).endsWith("protected.txt")
 					)
 						return { block: true, reason: "Fixture permission denial" };
+					if (event.toolName === "bash" && event.input.command === deniedBash)
+						return { block: true, reason: "Fixture Bash denial" };
 				});
 				pi.on("tool_result", async ({ toolName, parentToolCallId }) => {
 					if (parentToolCallId) await onInspectionResult?.(toolName);
@@ -633,7 +636,6 @@ await test("native inspection is automatic with or without review, and batch sub
 			assert.ok(
 				!names(ctx).some((name) =>
 					[
-						"bash",
 						"powershell",
 						"write",
 						"edit",
@@ -710,12 +712,68 @@ await test("native inspection is automatic with or without review, and batch sub
 	]);
 	await f.plan((ctx) => {
 		assert.ok(!names(ctx).includes("read"));
+		assert.ok(!names(ctx).includes("bash"));
 		return reply(draft);
 	});
 	assert.match(
 		f.status.get("plan-inspection") ?? "",
 		/Inspection limited: read, grep, find, ls inactive or unavailable/,
 	);
+});
+
+await test("the planner can use active Bash, but the advisor cannot", async (t) => {
+	const f = await setup(t);
+	await f.enable();
+	await f.session.prompt("/plan");
+	const command = "printf '%s\\n' PRIVATE_BASH_RESULT";
+	f.advisor.setResponses([
+		(ctx) => {
+			assert.ok(!names(ctx).includes("bash"));
+			assert.doesNotMatch(JSON.stringify(ctx.messages), /PRIVATE_BASH_RESULT/);
+			return useTool(batchTool, {
+				calls: [{ name: "bash", args: { command } }],
+			});
+		},
+		(ctx) => {
+			assert.match(JSON.stringify(ctx.messages.at(-1)), /bash: unavailable/);
+			return approve();
+		},
+	]);
+	await f.plan(
+		(ctx) => {
+			assert.ok(names(ctx).includes("bash"));
+			return reply(
+				[
+					fauxToolCall("bash", { command }),
+					fauxToolCall("bash", { command: deniedBash }),
+				],
+				{ stopReason: "toolUse" },
+			);
+		},
+		(ctx) => {
+			const results = ctx.messages.filter(
+				(message) =>
+					message.role === "toolResult" && message.toolName === "bash",
+			);
+			assert.equal(results.length, 2);
+			assert.ok(
+				results[0].role === "toolResult" && results[1].role === "toolResult",
+			);
+			assert.equal(results[0].isError, false);
+			assert.match(JSON.stringify(results[0].content), /PRIVATE_BASH_RESULT/);
+			assert.equal(results[1].isError, true);
+			assert.match(
+				JSON.stringify(results[1].content),
+				/blocked by Pi permissions/,
+			);
+			return reply(draft);
+		},
+	);
+	assert.deepEqual(f.presentedPlans, [draft]);
+	assert.equal(f.status.get("plan-inspection"), undefined);
+	const calls = f.calls.filter(({ name }) => name === "bash");
+	assert.equal(calls.length, 2);
+	assert.ok(calls.every(({ parent }) => parent));
 });
 
 await test("the planner and advisor can inspect more than twelve times and still publish a plan", async (t) => {

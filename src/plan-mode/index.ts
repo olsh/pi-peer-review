@@ -63,7 +63,7 @@ const progressInstructions = `As soon as you finish a step, report what you comp
 <!-- [DONE:1] -->
 
 Use the exact step number and keep the comment delimiters. Do not put the marker in thinking or a code block, and do not save up markers for the final reply. End with a short summary of changes and verification, not a list of markers.`;
-const drafting = `You are in read-only Plan Mode. Plan the latest user request using the conversation and any dedicated inspection tools available. Do not make changes. If plan_batch is available, use {} to list inspection tools. If you cannot verify something, note your assumption.
+const drafting = `You are in Plan Mode. Plan the latest user request using the conversation and available tools. Use Bash only to inspect the workspace. Do not make changes or execute the plan. If plan_batch is available, use {} to list inspection tools. If you cannot verify something, note your assumption.
 Return only a complete plan under a Plan: heading, with optional Goal: and Constraints: lines followed by a numbered list. Start each step with a short, specific bold action title. Keep raw diagnostic output and private context out of the plan.
 If you cannot draft without an answer from the user, instead return just one short paragraph starting with Question: and ending in a question mark.`;
 const questionType = "plan-question";
@@ -239,17 +239,19 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		resources = undefined;
 	}
 
-	const inspectionCatalog = () => {
+	const inspectionCatalog = (allowBash = false) => {
 		const active = new Set(pi.getActiveTools());
 		return new Map(
 			pi
 				.getAllTools()
-				.filter((tool) => active.has(tool.name) && eligibleTool(tool))
+				.filter(
+					(tool) => active.has(tool.name) && eligibleTool(tool, allowBash),
+				)
 				.map((tool) => [tool.name, JSON.stringify(tool)]),
 		);
 	};
 	const verifyEvidence = (scope: Inspection) => {
-		const current = inspectionCatalog();
+		const current = inspectionCatalog(scope.tools.has("bash"));
 		check(
 			[...scope.seen].every(
 				(name) => current.get(name) === scope.tools.get(name),
@@ -264,12 +266,14 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		planning?.inspection === scope &&
 		!scope.signal.aborted &&
 		scope.tools.has(name) &&
-		inspectionCatalog().get(name) === scope.tools.get(name);
+		inspectionCatalog(name === "bash").get(name) === scope.tools.get(name);
 	const printType = "plan-printed-clean";
 	const inspectionStatus = (ctx: ExtensionContext, names: Iterable<string>) => {
 		const available = new Set(names);
 		const unavailable = supportedInspection.filter(
-			(name) => !available.has(name),
+			(name) =>
+				!available.has(name) &&
+				!(available.has("bash") && ["grep", "find", "ls"].includes(name)),
 		);
 		ctx.ui.setStatus(
 			"plan-inspection",
@@ -280,15 +284,15 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	};
 	function scope(
 		signal: AbortSignal,
-		verifyShare?: () => Promise<void>,
+		options: { allowBash?: boolean; verifyShare?: () => Promise<void> },
 	): Inspection {
 		return {
-			tools: inspectionCatalog(),
+			tools: inspectionCatalog(options.allowBash),
 			evidence: inspectionBudget(),
 			batches: new Set(),
 			seen: new Set(),
 			signal,
-			verifyShare,
+			verifyShare: options.verifyShare,
 		};
 	}
 	function record(kind: string, message: AssistantMessage) {
@@ -363,7 +367,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		try {
 			if (++flow.requests > 9) return fail("Planning request budget exceeded.");
 			const { model, thinking } = primary;
-			flow.authorScope ??= scope(signal);
+			flow.authorScope ??= scope(signal, { allowBash: true });
 			const inspection = flow.authorScope;
 			flow.inspection = inspection;
 			verifyEvidence(inspection);
@@ -535,7 +539,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		name: batchTool,
 		label: "Batch planning inspections",
 		description:
-			"List callable workspace inspection tools with {}, or run up to four calls with {calls:[{name,args}]}. No recursive batches, shell or custom runners.",
+			"List callable workspace inspection tools with {}, or run up to four calls with {calls:[{name,args}]}. No recursive batches or custom runners.",
 		parameters: batchParameters,
 		executionMode: "sequential",
 		reachesTools: (input) => {
@@ -685,13 +689,8 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 						config.model,
 						{ goal, refinement: flow.refinement, draft: draft.text },
 						(signal, verifyShare) => {
-							flow.inspection = scope(signal, verifyShare);
-							const tools = toolsFor(flow.inspection);
-							inspectionStatus(
-								ctx,
-								tools.map(({ name }) => name),
-							);
-							return tools;
+							flow.inspection = scope(signal, { verifyShare });
+							return toolsFor(flow.inspection);
 						},
 						(signal, tools) =>
 							projectGuidance(
@@ -739,7 +738,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerFlag("plan", {
-		description: "Start in plan mode (read-only exploration)",
+		description: "Start in Plan Mode (draft before implementing)",
 		type: "boolean",
 		default: false,
 	});
@@ -809,15 +808,14 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		if (planModeEnabled && nextGoal) goal = nextGoal;
 		ctx.ui.notify(
 			planModeEnabled
-				? "Plan mode enabled. Only workspace inspection is available."
+				? "Plan mode enabled. Drafting a plan before implementation."
 				: "Plan mode disabled. Using your current Pi tool selection.",
 		);
 		updateStatus(ctx);
 		persistState();
 	}
 	pi.registerCommand("plan", {
-		description:
-			"Toggle read-only Plan Mode (optionally specify an advisor goal)",
+		description: "Toggle Plan Mode (optionally specify an advisor goal)",
 		handler: async (args, ctx) => togglePlanMode(ctx, args.trim()),
 	});
 	pi.registerCommand("plan-advisor-settings", {
@@ -966,7 +964,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		}
 		const catalog =
 			dispatching && !flow?.concerns && !flow?.result
-				? inspectionCatalog()
+				? inspectionCatalog(true)
 				: undefined;
 		const hasBridge = dispatching && bridgeAvailable();
 		const messages = event.messages.map((message, i) =>
