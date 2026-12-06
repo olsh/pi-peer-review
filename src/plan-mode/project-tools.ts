@@ -142,10 +142,9 @@ export async function projectGuidance(
 	signal: AbortSignal,
 	read?: AgentTool,
 ) {
-	let remaining = 16_000;
 	const instructions: { path: string; content: string }[] = [];
-	for (const file of (resources?.contextFiles ?? []).slice(0, 8)) {
-		if (!read || !remaining) break;
+	for (const file of resources?.contextFiles ?? []) {
+		if (!read) break;
 		signal.throwIfAborted();
 		try {
 			const path = await resolveInspectionPath(root, cwd, file.path);
@@ -157,25 +156,19 @@ export async function projectGuidance(
 			signal.throwIfAborted();
 			// Use the same native dispatch and Pi permission hooks as model calls.
 			// Never send Pi's cached content from an earlier branch/link target.
-			const result = await read.execute(
-				"plan-guidance",
-				{ path, limit: 120 },
-				signal,
-			);
+			const result = await read.execute("plan-guidance", { path }, signal);
 			signal.throwIfAborted();
 			const content = result.content
 				.flatMap((part) => (part.type === "text" ? [part.text] : []))
-				.join("\n")
-				.slice(0, remaining);
+				.join("\n");
 			if (content) instructions.push({ path: relative(root, path), content });
-			remaining -= content.length;
 		} catch {
 			signal.throwIfAborted();
 			// Missing, denied, or out-of-scope guidance is not shared.
 		}
 	}
 	const skills: { name: string; path: string }[] = [];
-	for (const skill of (resources?.skills ?? []).slice(0, 50)) {
+	for (const skill of resources?.skills ?? []) {
 		signal.throwIfAborted();
 		const path = await resolveInspectionPath(root, cwd, skill.filePath).catch(
 			() => undefined,
@@ -186,20 +179,10 @@ export async function projectGuidance(
 	return { instructions, skills };
 }
 
-export function clipInspection(text: string, limit: number) {
-	const marker = "\n[Output clipped]";
-	if (text.length <= limit) return text;
-	if (limit < marker.length) return marker.trim().slice(0, limit);
-	return `${text.slice(0, limit - marker.length)}${marker}`;
-}
-
-export const inspectionBudget = () => ({ text: 32_000, image: 4_000_000 });
-
 export function inspectionTools(
 	ctx: ExtensionToolContext,
 	shared: ReadonlySet<string>,
 	verify: (name: string) => void,
-	budget: ReturnType<typeof inspectionBudget>,
 	allowImages = false,
 ) {
 	return ctx.tools
@@ -211,7 +194,6 @@ export function inspectionTools(
 				description: tool.description,
 				parameters: tool.parameters,
 				execute: async (_id, args, signal) => {
-					check(budget.text > 0, "Planning evidence budget exhausted");
 					signal?.throwIfAborted();
 					verify(tool.name);
 					const outcome = await ctx.executeTool(tool.name, args, { signal });
@@ -223,22 +205,12 @@ export function inspectionTools(
 						!outcome.isError,
 						"Inspection failed or was blocked by Pi permissions",
 					);
-					const full = outcome.result.content
+					const text = outcome.result.content
 						.flatMap((block) => (block.type === "text" ? [block.text] : []))
 						.join("\n");
-					const text = clipInspection(full, Math.min(8_000, budget.text));
-					budget.text -= text.length;
 					const images =
 						allowImages && tool.name === "read"
-							? outcome.result.content.filter((block) => {
-									if (
-										block.type !== "image" ||
-										block.data.length > budget.image
-									)
-										return false;
-									budget.image -= block.data.length;
-									return true;
-								})
+							? outcome.result.content.filter((block) => block.type === "image")
 							: [];
 					return {
 						content: [

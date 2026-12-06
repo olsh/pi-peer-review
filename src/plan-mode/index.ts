@@ -31,21 +31,18 @@ import {
 import {
 	cleanPlanMessage,
 	finalPlanType,
-	isDisplayablePlan,
 	planMessage,
 	renderPlan,
 } from "./plan-display.ts";
 import { planningText, visibleText, within } from "./private-planner.ts";
 import {
 	batchTool,
-	clipInspection,
 	eligibleTool,
 	gitParameters,
 	gitTool,
 	handoffAvailability,
 	handoffTool,
 	inspectGit,
-	inspectionBudget,
 	inspectionTools,
 	projectGuidance,
 	scopePath,
@@ -69,11 +66,9 @@ Return only a complete plan under a Plan: heading, with optional Goal: and Const
 If you cannot draft without an answer from the user, instead return just one short paragraph starting with Question: and ending in a question mark.`;
 const questionType = "plan-question";
 const bridgeResult = "Planning run ended.";
-const timedOut = "Planning timed out. No plan was published.";
 const cancelled = "Planning cancelled. No plan was published.";
 // A string key survives filters that make a deep copy of the transcript.
 const refinementSource = "pi-peer-review-refinement-source";
-const batchLimit = 4;
 const batchParameters = Type.Object({
 	calls: Type.Optional(
 		Type.Array(
@@ -81,7 +76,7 @@ const batchParameters = Type.Object({
 				name: Type.String(),
 				args: Type.Record(Type.String(), Type.Unknown()),
 			}),
-			{ minItems: 1, maxItems: batchLimit },
+			{ minItems: 1 },
 		),
 	),
 });
@@ -89,7 +84,6 @@ const batchParameters = Type.Object({
 type Plan = NonNullable<ReturnType<typeof extractPlan>>;
 type Resources = Pick<BuildSystemPromptOptions, "contextFiles" | "skills">;
 type Inspection = {
-	evidence: ReturnType<typeof inspectionBudget>;
 	batches: Set<string>;
 	tools: ReadonlyMap<string, string>;
 	requestTools?: ReadonlySet<string>;
@@ -101,7 +95,6 @@ type Planning = {
 	cancel: AbortController;
 	host: ExtensionContext;
 	turn: AbortSignal;
-	deadline: AbortSignal;
 	root?: string;
 	refinement?: { text: string; timestamp: number; token: string };
 	print: boolean;
@@ -109,7 +102,6 @@ type Planning = {
 	authorScope?: Inspection;
 	inspection?: Inspection;
 	history: AgentMessage[];
-	requests: number;
 	calls?: ToolCall[];
 	draft?: Plan;
 	concerns?: string[];
@@ -148,11 +140,6 @@ function todoText(
 	return heading
 		? bold(heading[2]) + (compact ? "" : text.slice(heading[0].length))
 		: text;
-}
-
-function parsePlan(text: string) {
-	const plan = extractPlan(text);
-	return plan && isDisplayablePlan(plan.text) ? plan : undefined;
 }
 
 export default function planModeExtension(pi: ExtensionAPI): void {
@@ -308,7 +295,6 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	): Inspection {
 		return {
 			tools: inspectionCatalog(options.allowBash),
-			evidence: inspectionBudget(),
 			batches: new Set(),
 			seen: new Set(),
 			signal,
@@ -336,13 +322,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	}
 	function abortedDraft(flow: Planning): DispatchAnswer {
 		// Print mode needs an error stop reason; the UI notification isn't printed.
-		if (flow.print)
-			return {
-				error:
-					flow.deadline.aborted && flow.turn.reason === flow.deadline.reason
-						? timedOut
-						: cancelled,
-			};
+		if (flow.print) return { error: cancelled };
 	}
 	async function draftStep(
 		context: TranscriptContext,
@@ -385,7 +365,6 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			);
 		const request = revising ? "Plan revision request" : "Plan draft request";
 		try {
-			if (++flow.requests > 9) return fail("Planning request budget exceeded.");
 			const { model, thinking } = primary;
 			flow.authorScope ??= scope(signal, { allowBash: true });
 			const inspection = flow.authorScope;
@@ -435,30 +414,6 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				},
 				...history,
 			];
-			const maxTokens = Math.min(
-				8192,
-				model.maxTokens,
-				Math.max(256, Math.floor(model.contextWindow / 4)),
-			);
-			const budget = Math.max(0, (model.contextWindow - maxTokens - 1024) * 3);
-			// Raw image payloads are not tokenized as base64 by providers.
-			const bytes = Buffer.byteLength(
-				JSON.stringify(input, (_key, value: unknown) =>
-					value &&
-					typeof value === "object" &&
-					"type" in value &&
-					value.type === "image"
-						? "[image]".repeat(512)
-						: value,
-				),
-			);
-			if (bytes > budget) {
-				flow.result = {
-					error:
-						"Planning input exceeds the primary model’s context budget. Compact the conversation or choose a larger model.",
-				};
-				return localResult(flow);
-			}
 			const response = await within(
 				() =>
 					flow.host.modelRegistry
@@ -469,7 +424,6 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 								reasoning: thinking === "off" ? undefined : thinking,
 								signal,
 								cacheRetention: "none",
-								maxTokens,
 								onPayload: options?.onPayload,
 							},
 						)
@@ -509,7 +463,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			} catch {
 				return invalid();
 			}
-			const plan = parsePlan(raw);
+			const plan = extractPlan(raw);
 			if (revising) {
 				if (!plan) return invalid();
 				flow.result = {
@@ -519,7 +473,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 						"Plan mode — revised after advisor feedback (not re-reviewed)",
 				};
 			} else if (!plan) {
-				const question = /^Question:[ \t]+([^\r\n]{1,1000}\?)$/u.exec(raw)?.[1];
+				const question = /^Question:[ \t]+([^\r\n]+\?)$/u.exec(raw)?.[1];
 				if (!question) return invalid();
 				flow.result = { question };
 			} else {
@@ -529,7 +483,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				return "bridge";
 			}
 		} catch {
-			// The settled handler owns cancellation and timeout of the whole run.
+			// The settled handler reports cancellation of the whole run.
 			if (flow.turn.aborted) return abortedDraft(flow);
 			return fail(
 				`${request} ${signal.aborted ? "was interrupted" : "failed"}.`,
@@ -563,21 +517,19 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		name: batchTool,
 		label: "Batch planning inspections",
 		description:
-			"List callable workspace inspection tools with {}, or run up to four calls with {calls:[{name,args}]}. No recursive batches or custom runners.",
+			"List callable workspace inspection tools with {}, or run calls with {calls:[{name,args}]}. No recursive batches or custom runners.",
 		parameters: batchParameters,
 		executionMode: "sequential",
 		reachesTools: (input) => {
 			const scope = planning?.inspection;
 			return scope && Array.isArray(input.calls)
-				? (input.calls as { name?: unknown }[])
-						.slice(0, batchLimit)
-						.flatMap((call) =>
-							typeof call?.name === "string" &&
-							call.name !== batchTool &&
-							mayInspect(scope, call.name)
-								? [call.name]
-								: [],
-						)
+				? (input.calls as { name?: unknown }[]).flatMap((call) =>
+						typeof call?.name === "string" &&
+						call.name !== batchTool &&
+						mayInspect(scope, call.name)
+							? [call.name]
+							: [],
+					)
 				: [];
 		},
 		async execute(id, { calls }, signal, _update, ctx) {
@@ -602,16 +554,13 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				const text =
 					out.isError || !mayInspect(scope, name)
 						? "Inspection failed or was blocked by Pi permissions"
-						: clipInspection(
-								out.result.content
-									.flatMap((part) => (part.type === "text" ? [part.text] : []))
-									.join("\n"),
-								1800,
-							);
+						: out.result.content
+								.flatMap((part) => (part.type === "text" ? [part.text] : []))
+								.join("\n");
 				results.push(`${name}: ${text}`);
 			}
 			verifyEvidence(scope);
-			return textResult(clipInspection(results.join("\n"), 8000));
+			return textResult(results.join("\n"));
 		},
 	});
 
@@ -654,7 +603,6 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 							"Inspection tool was disabled or changed",
 						);
 					},
-					inspection.evidence,
 					images,
 				);
 			const failure = {
@@ -700,10 +648,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				} else {
 					const draft = flow.draft;
 					check(draft, "No plan to review");
-					const config = await within(
-						() => loadAdvisor(),
-						AbortSignal.any([turn, AbortSignal.timeout(2000)]),
-					);
+					const config = await within(() => loadAdvisor(), turn);
 					if (!config?.enabled || !config.model) {
 						flow.result = { plan: draft, status: "Plan mode - what next?" };
 						return { ...textResult(bridgeResult), terminate: true };
@@ -738,16 +683,8 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 						},
 					);
 					turn.throwIfAborted();
-					if (advice.kind !== "reviewed") {
-						flow.result = {
-							error:
-								advice.kind === "timeout"
-									? "Plan Advisor timed out. No plan was published."
-									: advice.kind === "input-too-large"
-										? "Plan Advisor input exceeds the model’s planning budget. No plan was published."
-										: failure.error,
-						};
-					} else if (!advice.concerns.length) {
+					if (advice.kind !== "reviewed") flow.result = failure;
+					else if (!advice.concerns.length) {
 						flow.result = {
 							plan: draft,
 							status: "Plan mode — advisor found no material gaps",
@@ -1105,8 +1042,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 					thinking: ctx.thinkingLevel ?? "off",
 				} satisfies Selection;
 				selection = primary;
-				const contextWindow = primary.model.contextWindow;
-				const maxTokens = Math.min(8192, primary.model.maxTokens);
+				const { contextWindow, maxTokens } = primary.model;
 				registerDispatch(pi, provider, { contextWindow, maxTokens }, draftStep);
 				pi.registerVirtualModel({
 					provider,
@@ -1167,20 +1103,15 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		generation++;
 		planning?.cancel.abort();
 		const cancel = new AbortController();
-		const deadline = AbortSignal.timeout(240_000);
 		planning = {
 			cancel,
-			deadline,
 			host: ctx,
-			turn: AbortSignal.any(
-				ctx.signal
-					? [cancel.signal, deadline, ctx.signal]
-					: [cancel.signal, deadline],
-			),
+			turn: ctx.signal
+				? AbortSignal.any([cancel.signal, ctx.signal])
+				: cancel.signal,
 			refinement,
 			routed: false,
 			history: [],
-			requests: 0,
 			print: ctx.mode === "print",
 		};
 	});
@@ -1310,12 +1241,11 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		planning = undefined;
 		if (!planModeEnabled || !flow) return;
 		const result = flow.result;
-		if (event.aborted && !(result && "error" in result)) {
+		if (
+			(flow.turn.aborted || event.aborted) &&
+			!(result && "error" in result)
+		) {
 			ctx.ui.notify(cancelled, "info");
-			return;
-		}
-		if (flow.turn.aborted && !event.aborted) {
-			ctx.ui.notify(timedOut, "warning");
 			return;
 		}
 		if (!result || "error" in result) {

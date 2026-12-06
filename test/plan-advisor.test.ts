@@ -888,7 +888,13 @@ await test("the planner and advisor can inspect more than twelve times and still
 		(ctx) => {
 			assertReadResults(ctx);
 			return useTool(batchTool, {
-				calls: [{ name: "read", args: { path: "batch.txt" } }],
+				calls: [
+					...Array.from({ length: 4 }, () => ({
+						name: "ls",
+						args: { path: "." },
+					})),
+					{ name: "read", args: { path: "batch.txt" } },
+				],
 			});
 		},
 		(ctx) => {
@@ -897,6 +903,44 @@ await test("the planner and advisor can inspect more than twelve times and still
 		},
 	);
 	assert.deepEqual(f.presentedPlans, [draft], f.notifications.join("\n"));
+});
+
+await test("the planner and advisor can each make more than nine requests with accumulated evidence", async (t) => {
+	const f = await setup(t);
+	await f.enable();
+	await f.session.prompt("/plan");
+	await writeFile(
+		join(f.cwd, "evidence.txt"),
+		`${"evidence line\n".repeat(750)}END_OF_EVIDENCE`,
+	);
+	const read = () => useTool("read", { path: "evidence.txt" });
+	const readCount = 12;
+	const assertEvidence = (ctx: TranscriptContext) => {
+		const reads = ctx.messages.filter(
+			(message) => message.role === "toolResult" && message.toolName === "read",
+		);
+		assert.equal(reads.length, readCount);
+		for (const result of reads)
+			assert.match(JSON.stringify(result), /END_OF_EVIDENCE/);
+	};
+	f.advisor.setResponses([
+		...Array.from({ length: readCount }, read),
+		(ctx) => {
+			assertEvidence(ctx);
+			return approve(concern);
+		},
+	]);
+	await f.plan(
+		...Array.from({ length: readCount }, read),
+		(ctx) => {
+			assertEvidence(ctx);
+			return reply(draft);
+		},
+		reply(revised),
+	);
+	assert.equal(f.primary.state.callCount, readCount + 2);
+	assert.equal(f.advisor.state.callCount, readCount + 1);
+	assert.deepEqual(f.presentedPlans, [diff], f.notifications.join("\n"));
 });
 
 await test("invalid, failed, interrupted and truncated drafts warn without exposing private content", async (t) => {
@@ -1213,30 +1257,6 @@ await test("only the primary gets native images and private evidence survives in
 	);
 });
 
-await test("a timed-out advisor publishes a short status instead of its draft", async (t) => {
-	const f = await setup(t);
-	await f.enable();
-	await f.session.prompt("/plan");
-	const timeout = AbortSignal.timeout.bind(AbortSignal);
-	const deadline = new AbortController();
-	t.mock.method(AbortSignal, "timeout", (ms: number) =>
-		ms === 60_000 ? deadline.signal : timeout(ms),
-	);
-	f.advisor.setResponses([
-		() => {
-			deadline.abort(new Error("fixture deadline"));
-			return approve(concern);
-		},
-	]);
-	await f.plan(reply(draft));
-	assert.equal(f.menus, 0);
-	assert.match(f.notifications.at(-1) ?? "", /Advisor timed out/);
-	assert.doesNotMatch(
-		f.publicEvents.join("\n"),
-		/Switch all callers|SECRET_CRITIQUE/,
-	);
-});
-
 await test("advisor-directed revision cannot dispatch tools", async (t) => {
 	const f = await setup(t);
 	await f.enable();
@@ -1254,18 +1274,24 @@ await test("advisor-directed revision cannot dispatch tools", async (t) => {
 	assert.match(f.notifications.at(-1) ?? "", /No valid revision/);
 });
 
-await test("advisor context budget blocks the review before the provider call", async (t) => {
+await test("large plans reach the advisor without a local context estimate and can be published", async (t) => {
 	const f = await setup(t, true, 1500);
 	await f.enable();
 	await f.session.prompt("/plan");
-	await f.plan(reply(draft));
-	assert.equal(f.advisor.state.callCount, 0);
-	assert.equal(f.menus, 0);
-	assert.match(f.notifications.at(-1) ?? "", /planning budget/);
+	const longDraft = `Plan:\n1. **Verify.**\n${"   Check this fixture.\n".repeat(3500).trimEnd()}`;
+	f.advisor.setResponses([
+		(ctx) => {
+			assert.match(JSON.stringify(ctx.messages), /Check this fixture/);
+			return approve();
+		},
+	]);
+	await f.plan(reply(longDraft));
+	assert.equal(f.advisor.state.callCount, 1);
+	assert.deepEqual(f.presentedPlans, [longDraft], f.notifications.join("\n"));
 });
 
 await test(
-	"inspections cannot continue drafting after a model switch or deadline",
+	"inspections cannot continue drafting after a model switch or cancellation",
 	{ timeout: 5000 },
 	async (t) => {
 		const f = await setup(t);
@@ -1278,18 +1304,29 @@ await test(
 		assert.equal(f.session.model?.provider, f.advisor.getModel().provider);
 		assert.match(f.notifications.at(-1) ?? "", /Primary model changed/);
 		await f.session.setModel(f.primary.getModel());
-		const timeout = AbortSignal.timeout.bind(AbortSignal);
-		const clock = new AbortController();
-		t.mock.method(AbortSignal, "timeout", (ms: number) =>
-			ms === 240_000 ? clock.signal : timeout(ms),
-		);
-		f.onInspectionResult(async () => {
-			clock.abort();
-			await new Promise<void>(() => {});
+		let start = () => {};
+		const started = new Promise<void>((resolve) => {
+			start = resolve;
 		});
-		await f.plan(read);
-		assert.match(f.notifications.at(-1) ?? "", /Planning timed out/);
-		assert.equal(f.menus, 0);
+		let release = () => {};
+		const blocked = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		try {
+			f.onInspectionResult(() => {
+				start();
+				return blocked;
+			});
+			const turn = f.plan(read, reply(draft));
+			await started;
+			await f.session.abort();
+			await turn;
+			assert.equal(f.primary.state.callCount, 2);
+			assert.match(f.notifications.at(-1) ?? "", /Planning cancelled/);
+			assert.equal(f.menus, 0);
+		} finally {
+			release();
+		}
 	},
 );
 
@@ -1407,7 +1444,7 @@ async function processFixture(t: TestContext) {
 	];
 }
 await test(
-	"real Pi print emits the final diff and exits nonzero on advisor failure or draft timeout",
+	"real Pi print emits the final diff and exits nonzero on advisor or draft failure",
 	{ timeout: 15_000 },
 	async (t) => {
 		const args = await processFixture(t);
@@ -1423,7 +1460,7 @@ await test(
 		);
 		for (const [mode, warning] of [
 			["print-fail", "Plan Advisor unavailable. No plan was published."],
-			["print-timeout", "Planning timed out. No plan was published."],
+			["print-draft-fail", "Plan draft request failed. No plan was published."],
 		]) {
 			await assert.rejects(run(mode), (error: unknown) => {
 				const failed = error as {

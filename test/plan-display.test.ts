@@ -4,7 +4,6 @@ import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import {
 	cleanPlanMessage,
 	finalPlanType,
-	isDisplayablePlan,
 	planMessage,
 	renderPlan,
 } from "../src/plan-mode/plan-display.ts";
@@ -146,7 +145,6 @@ await test("punctuation-only edits to short steps stay inline", () => {
 
 await test("a heavily rewritten item and an over-budget near-limit item fall back to blocks", () => {
 	const compare = (before: string, after: string) => {
-		assert.ok(isDisplayablePlan(before) && isDisplayablePlan(after));
 		assert.deepEqual(
 			assertDiff(before, after).blocks.map(({ kind }) => kind),
 			["keep", "remove", "add", "keep"],

@@ -7,7 +7,7 @@ import { planSourceBlocks } from "./utils.ts";
 
 export const finalPlanType = "plan-final";
 const maxLines = 500;
-export const isDisplayablePlan = (text: string) =>
+const canAlignPlan = (text: string) =>
 	text.length <= 30_000 && text.split("\n", maxLines + 1).length <= maxLines;
 
 type Edit = { kind: "keep" | "add" | "remove"; text: string };
@@ -110,8 +110,8 @@ function comparePlanBlocks(before: string, after: string): Block[] | undefined {
 				blocks.push({ kind: "remove", text: old }, { kind: "add", text: next });
 		}
 	};
-	const old = isDisplayablePlan(before) ? planSourceBlocks(before) : undefined;
-	const next = isDisplayablePlan(after) ? planSourceBlocks(after) : undefined;
+	const old = canAlignPlan(before) ? planSourceBlocks(before) : undefined;
+	const next = canAlignPlan(after) ? planSourceBlocks(after) : undefined;
 	if (!old || !next)
 		return [
 			{ kind: "remove", text: before },

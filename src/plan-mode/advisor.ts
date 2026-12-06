@@ -8,12 +8,7 @@ import { join } from "node:path";
 import { pickModel } from "../model-picker.ts";
 import { check, obj, string } from "../protocol.ts";
 import { readSettings, writeSettings } from "../settings-file.ts";
-import {
-	PlanningInputLimit,
-	advisorReply,
-	within,
-	type RecordUsage,
-} from "./private-planner.ts";
+import { advisorReply, within, type RecordUsage } from "./private-planner.ts";
 
 const file = "plan-advisor.json";
 const systemPrompt = `You are an independent advisor critiquing a software implementation plan before any work starts.
@@ -134,7 +129,7 @@ export async function advisorSettings(ctx: ExtensionContext) {
 
 export type Advice =
 	| { kind: "reviewed"; concerns: string[] }
-	| { kind: "cancelled" | "timeout" | "failed" | "input-too-large" };
+	| { kind: "cancelled" | "failed" };
 
 export async function consultAdvisor(
 	ctx: ExtensionContext,
@@ -142,12 +137,10 @@ export async function consultAdvisor(
 	input: DraftInput,
 	inspection: (signal: AbortSignal, verify: () => Promise<void>) => AgentTool[],
 	guidance: (signal: AbortSignal, tools: AgentTool[]) => Promise<unknown>,
-	turn: AbortSignal,
+	signal: AbortSignal,
 	record: RecordUsage,
 	verifyEvidence: () => void,
 ): Promise<Advice> {
-	const timeout = AbortSignal.timeout(60_000);
-	const signal = AbortSignal.any([turn, timeout]);
 	const status = "plan-advisor";
 	try {
 		const model = ctx.modelRegistry.find(choice.provider, choice.model);
@@ -181,7 +174,6 @@ export async function consultAdvisor(
 		}));
 		const project = await within(() => guidance(signal, tools), signal);
 		const prompt = JSON.stringify({ ...input, project });
-		if (Buffer.byteLength(prompt) > 75_000) throw new PlanningInputLimit();
 		const text = await advisorReply(
 			ctx,
 			model,
@@ -209,16 +201,8 @@ export async function consultAdvisor(
 				return concern;
 			}),
 		};
-	} catch (error) {
-		return {
-			kind: turn.aborted
-				? "cancelled"
-				: timeout.aborted
-					? "timeout"
-					: error instanceof PlanningInputLimit
-						? "input-too-large"
-						: "failed",
-		};
+	} catch {
+		return { kind: signal.aborted ? "cancelled" : "failed" };
 	} finally {
 		ctx.ui.setStatus(status, undefined);
 	}

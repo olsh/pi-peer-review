@@ -16,7 +16,6 @@ import type { ToolInfo } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { localGit } from "../src/git.ts";
 import {
-	clipInspection,
 	eligibleTool,
 	gitExecutable,
 	gitTool,
@@ -26,15 +25,6 @@ import {
 	projectGuidance,
 	scopePath,
 } from "../src/plan-mode/project-tools.ts";
-
-await test("clipped inspection results mark the truncation without exceeding either output limit", () => {
-	for (const limit of [1800, 8000]) {
-		assert.equal(clipInspection("x".repeat(limit), limit).length, limit);
-		const clipped = clipInspection("x".repeat(limit + 1), limit);
-		assert.equal(clipped.length, limit);
-		assert.match(clipped, /\[Output clipped\]$/);
-	}
-});
 
 await test("inspection and advisor handoff reject registrations from a different extension", () => {
 	const ownPath = fileURLToPath(
@@ -127,7 +117,7 @@ await test("project guidance reads verified live content, not Pi's cached text",
 			},
 		},
 	);
-	assert.deepEqual(reads, [{ path, limit: 120 }]);
+	assert.deepEqual(reads, [{ path }]);
 	assert.deepEqual(guidance, {
 		instructions: [{ path: "AGENTS.md", content: "live guidance" }],
 		skills: [],

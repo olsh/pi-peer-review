@@ -4,7 +4,6 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { check } from "../protocol.ts";
 
 export type RecordUsage = (message: AssistantMessage) => void;
-export class PlanningInputLimit extends Error {}
 
 // Bound the wait even if the provider or a tool doesn't honor cancellation promptly.
 export async function within<T>(work: () => Promise<T>, signal: AbortSignal) {
@@ -49,10 +48,6 @@ export async function advisorReply(
 	record: RecordUsage,
 	verify: () => Promise<void>,
 ) {
-	let requests = 0;
-	let tooLarge = false;
-	const maxTokens = Math.min(2048, model.maxTokens);
-	const budget = model.contextWindow - maxTokens - 1024;
 	const agent = new Agent({
 		initialState: {
 			model,
@@ -63,22 +58,10 @@ export async function advisorReply(
 		streamFn: async (m, c, o) => {
 			await within(verify, signal);
 			signal.throwIfAborted();
-			check(
-				++requests <= (tools.length ? 8 : 1),
-				"Planning request budget exceeded",
-			);
-			if (
-				Buffer.byteLength(JSON.stringify(c.messages)) >
-				Math.min(100_000, budget)
-			) {
-				tooLarge = true;
-				throw new PlanningInputLimit();
-			}
 			return ctx.modelRegistry.streamSimple(m, c, {
 				...o,
 				signal,
 				cacheRetention: "none",
-				maxTokens,
 			});
 		},
 	});
@@ -97,7 +80,6 @@ export async function advisorReply(
 			signal,
 		);
 		signal.throwIfAborted();
-		if (tooLarge) throw new PlanningInputLimit();
 		const last = agent.state.messages.at(-1);
 		check(
 			last?.role === "assistant" &&

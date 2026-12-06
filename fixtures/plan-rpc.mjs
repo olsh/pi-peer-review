@@ -31,16 +31,12 @@ const draft = fauxAssistantMessage([
 	fauxThinking("PRIVATE_RPC_THINKING"),
 	fauxText("PRIVATE_RPC_DRAFT_PREAMBLE\n\nPlan:\n1. Remove this line."),
 ]);
-if (mode === "print-timeout") {
-	const deadline = new AbortController();
-	const timeout = AbortSignal.timeout.bind(AbortSignal);
-	AbortSignal.timeout = (ms) =>
-		ms === 240_000 ? deadline.signal : timeout(ms);
+if (mode === "print-draft-fail") {
 	primary.setResponses([
-		() => {
-			deadline.abort(new DOMException("PRIVATE_RPC_DEADLINE", "TimeoutError"));
-			return draft;
-		},
+		fauxAssistantMessage("PRIVATE_RPC_INVALID_DRAFT", {
+			stopReason: "error",
+			errorMessage: "PRIVATE_RPC_PROVIDER_ERROR",
+		}),
 	]);
 } else {
 	primary.setResponses([
