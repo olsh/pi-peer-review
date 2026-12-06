@@ -153,7 +153,9 @@ export default function extension(pi: ExtensionAPI) {
 			r.release = await lock(ctx.cwd);
 			const initial = await scope(ctx.cwd, intent, signal, base);
 			const behind =
-				initial.base === initial.tip && initial.old !== initial.tip;
+				initial.old !== "" &&
+				initial.base === initial.tip &&
+				initial.old !== initial.tip;
 			if (
 				intent &&
 				(behind || (!intent.upstream && initial.old === initial.tip))

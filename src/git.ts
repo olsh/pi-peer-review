@@ -87,6 +87,7 @@ export interface Scope {
 	source: string;
 	tip: string;
 	base: string;
+	historyBase: string;
 	remote: string;
 	dest: string;
 	old: string;
@@ -149,7 +150,7 @@ async function emptyTree(cwd: string, signal?: AbortSignal) {
 		: "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 }
 // Select the pending patch, without requiring the destination to be an ancestor.
-async function reviewBase(
+async function reviewFork(
 	root: string,
 	tip: string,
 	ref: string,
@@ -195,7 +196,7 @@ async function reviewBase(
 			message,
 		);
 	}
-	return fork || (await emptyTree(root, signal));
+	return fork;
 }
 export async function scope(
 	cwd: string,
@@ -207,7 +208,14 @@ export async function scope(
 		await localGit(cwd, ["rev-parse", "--show-toplevel"], signal),
 	);
 	const g = (a: string[]) => localGit(root, a, signal),
-		conf = (k: string) => config(root, k, signal);
+		conf = (k: string) => config(root, k, signal),
+		commit = (ref: string) =>
+			localGit(
+				root,
+				["rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
+				signal,
+				true,
+			);
 	const source = await g(["symbolic-ref", "HEAD"]);
 	check(source.startsWith("refs/heads/"), "A checked-out branch is required");
 	const name = branch(source),
@@ -226,19 +234,14 @@ export async function scope(
 		if (manualBase) check(simple.test(manualBase), "Invalid base ref");
 		const ref =
 			manualBase || (await g(["for-each-ref", "--format=%(upstream)", source]));
-		const oid = ref
-			? await localGit(
-					root,
-					["rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
-					signal,
-					true,
-				)
-			: "";
+		const oid = ref ? await commit(ref) : "";
 		check(!manualBase || oid, "Review base not found in this checkout");
+		const fork = await reviewFork(root, tip, oid, signal);
 		return {
 			...common,
 			old: oid,
-			base: await reviewBase(root, tip, oid, signal),
+			base: fork || (await emptyTree(root, signal)),
+			historyBase: oid,
 		};
 	}
 	check(
@@ -302,7 +305,8 @@ export async function scope(
 	await g(["check-ref-format", dest]);
 	// Use local tracking data for the review. The destination is verified only
 	// after review; stale cache entries cannot authorize transmission.
-	const tracking = trackingRef(await conf(`remote.${remote}.fetch`), dest);
+	const fetch = await conf(`remote.${remote}.fetch`);
+	const tracking = trackingRef(fetch, dest);
 	if (tracking) await g(["check-ref-format", tracking]);
 	const old = tracking
 		? await localGit(
@@ -312,12 +316,26 @@ export async function scope(
 				true,
 			)
 		: "";
+	// A new destination uses a review baseline, not an expected remote tip.
+	let baseline = old;
+	if (!baseline) {
+		baseline = await commit(`refs/remotes/${remote}/HEAD`);
+		if (!baseline) {
+			const main = trackingRef(fetch, "refs/heads/main");
+			if (main) {
+				await g(["check-ref-format", main]);
+				baseline = await commit(main);
+			}
+		}
+	}
+	const fork = await reviewFork(root, tip, baseline, signal);
 	return {
 		...common,
 		remote,
 		dest,
 		old,
-		base: await reviewBase(root, tip, old, signal),
+		base: fork || (await emptyTree(root, signal)),
+		historyBase: old || fork,
 		endpoint,
 		upstream: i.upstream,
 	};
@@ -341,7 +359,7 @@ export async function changesets(
 			"--format=%H %s",
 			`--skip=${offset}`,
 			"-100",
-			range(s.old, s.tip),
+			range(s.historyBase, s.tip),
 			"--",
 		],
 		signal,
@@ -398,7 +416,7 @@ export async function scopeStats(s: Scope, signal?: AbortSignal) {
 	const [count, numstat] = await Promise.all([
 		localGit(
 			s.root,
-			["rev-list", "--count", range(s.old, s.tip), "--"],
+			["rev-list", "--count", range(s.historyBase, s.tip), "--"],
 			signal,
 		),
 		committedDiff(s, ["--numstat"], signal),

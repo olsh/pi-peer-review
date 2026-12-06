@@ -668,6 +668,34 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			await git(remote, ["rev-parse", "refs/heads/reviewed"]),
 			largeTip,
 		);
+
+		await git(remote, ["symbolic-ref", "HEAD", "refs/heads/reviewed"]);
+		await g("remote", "set-head", "origin", "-a");
+		primary.setResponses([
+			call("bash", { command: "git push origin HEAD:refs/heads/at-baseline" }),
+			exchange({}),
+			reply("Finished."),
+		]);
+		peer.setResponses([
+			(ctx) => {
+				const request = ctx.messages.at(-1);
+				assert.equal(request?.role, "user");
+				const content =
+					typeof request.content === "string"
+						? request.content
+						: request.content
+								.map((part) => (part.type === "text" ? part.text : ""))
+								.join("");
+				assert.equal(JSON.parse(content).payload.patch, "");
+				assert.doesNotMatch(JSON.stringify(ctx), /FIRST_LARGE_PATCH_LINE/);
+				return verdict();
+			},
+		]);
+		await session.prompt("Create a branch at the remote default tip");
+		assert.equal(
+			await git(remote, ["rev-parse", "refs/heads/at-baseline"]),
+			largeTip,
+		);
 	} finally {
 		await session.extensionRunner.emit({
 			type: "session_shutdown",

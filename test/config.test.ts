@@ -194,6 +194,7 @@ await test("inherits only callable read-only tools and rechecks permissions at e
 				{
 					root: "",
 					base: "",
+					historyBase: "",
 					tip: "",
 					source: "",
 					remote: "",

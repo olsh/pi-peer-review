@@ -283,6 +283,127 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	);
 	assert.equal(await g("status", "--porcelain"), status);
 });
+await test("first push reviews only the topic but still leases an absent destination", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "pi review first "));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const remote = join(dir, "remote"),
+		work = join(dir, "work"),
+		other = join(dir, "other");
+	await git(dir, ["init", "--bare", "-b", "stable", remote]);
+	const seed = join(dir, "seed");
+	await git(dir, ["init", "-b", "main", seed]);
+	const commit = async (cwd: string, file: string) => {
+		await writeFile(join(cwd, file), `${file}\n`);
+		await git(cwd, ["add", file]);
+		await git(cwd, [
+			"-c",
+			"user.name=Fixture",
+			"-c",
+			"user.email=fixture@example.invalid",
+			"commit",
+			"-m",
+			file,
+		]);
+		return git(cwd, ["rev-parse", "HEAD"]);
+	};
+	const main = await commit(seed, "main-only");
+	await git(seed, ["switch", "-c", "stable"]);
+	const baseline = await commit(seed, "stable-only");
+	await git(seed, ["push", remote, "main", "stable"]);
+	await git(dir, ["clone", remote, work]);
+	await git(dir, ["clone", remote, other]);
+
+	const g = (...a: string[]) => git(work, a);
+	const newBranch = (name: string): Intent => ({
+		remote: "origin",
+		src: "HEAD",
+		dst: `refs/heads/${name}`,
+		upstream: false,
+	});
+	const signal = new AbortController().signal;
+	const atBaseline = newBranch("at-baseline");
+	const empty = await scope(work, atBaseline);
+	assert.equal(empty.base, empty.tip);
+	assert.equal(empty.old, "");
+	assert.equal(await diff(empty), "");
+	assert.equal(await changesets(empty, 0), "");
+	assert.equal((await scopeStats(empty)).commits, 0);
+	assert.equal(await replay(empty, atBaseline, signal), "pushed");
+	assert.equal(await git(remote, ["rev-parse", empty.dest]), baseline);
+
+	await g("switch", "-c", "topic");
+	const first = await commit(work, "topic-first");
+	const second = await commit(work, "topic-second");
+	const advanced = await commit(other, "stable-advanced");
+	await git(other, ["push", "origin", "stable"]);
+	await g("fetch", "origin");
+	assert.equal(await g("rev-parse", "refs/remotes/origin/HEAD"), advanced);
+
+	const topic = newBranch("topic");
+	const pending = await scope(work, topic);
+	assert.equal(pending.base, baseline);
+	assert.equal(pending.old, "");
+	const patch = await diff(pending);
+	assert.match(patch, /\+topic-first/);
+	assert.match(patch, /\+topic-second/);
+	assert.doesNotMatch(patch, /main-only|stable-only|stable-advanced/);
+	assert.equal(
+		await changesets(pending, 0),
+		`${second} topic-second\n${first} topic-first`,
+	);
+	assert.deepEqual(await scopeStats(pending), {
+		commits: 2,
+		files: 2,
+		added: 2,
+		deleted: 0,
+	});
+
+	// Another clone creates the destination at an ancestor of the reviewed tip.
+	// It would fast-forward without the empty lease. Do not fetch this change.
+	await git(other, ["push", "origin", `${baseline}:${pending.dest}`]);
+	assert.deepEqual(await scope(work, topic), pending);
+	await assert.rejects(replay(pending, topic, signal), /Git push failed/);
+	assert.equal(await git(remote, ["rev-parse", pending.dest]), baseline);
+
+	await g("switch", "--orphan", "unrelated");
+	const orphan = await commit(work, "orphan");
+	const unrelated = await scope(work, newBranch("unrelated"));
+	assert.equal(unrelated.old, "");
+	assert.equal(unrelated.historyBase, "");
+	assert.match(await diff(unrelated), /\+orphan/);
+	assert.equal(await changesets(unrelated, 0), `${orphan} orphan`);
+	assert.equal((await scopeStats(unrelated)).commits, 1);
+	await g("switch", "topic");
+
+	// A dangling remote HEAD falls back to main through the configured refspec,
+	// not a hard-coded origin/main, and an exclusion wins over the positive map.
+	const mappedMain = "refs/cache/origin/main";
+	await g(
+		"symbolic-ref",
+		"refs/remotes/origin/HEAD",
+		"refs/remotes/origin/missing",
+	);
+	await g(
+		"config",
+		"--replace-all",
+		"remote.origin.fetch",
+		"+refs/heads/*:refs/cache/origin/*",
+	);
+	await g("fetch", "origin");
+	await g("update-ref", "refs/remotes/origin/main", baseline, main);
+	const custom = await scope(work, newBranch("custom"));
+	assert.equal(custom.base, main);
+	assert.match(await diff(custom), /\+stable-only/);
+	assert.equal((await scopeStats(custom)).commits, 3);
+
+	await g("config", "--add", "remote.origin.fetch", "^refs/heads/main");
+	assert.equal(await g("rev-parse", mappedMain), main);
+	const excluded = await scope(work, newBranch("custom"));
+	assert.equal(excluded.historyBase, "");
+	assert.match(await diff(excluded), /\+main-only/);
+	assert.equal((await scopeStats(excluded)).commits, 4);
+});
+
 await test("local Git reads do not fetch missing promised blobs even without the lazy-fetch flag", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "pi review partial "));
 	t.after(() => rm(dir, { recursive: true, force: true }));
