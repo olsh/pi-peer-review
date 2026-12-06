@@ -71,7 +71,6 @@ const bridgeResult = "Planning run ended.";
 const timedOut = "Planning timed out. No plan was published.";
 const cancelled = "Planning cancelled. No plan was published.";
 const batchLimit = 4;
-const budgetLimit = 12;
 const batchParameters = Type.Object({
 	calls: Type.Optional(
 		Type.Array(
@@ -87,7 +86,6 @@ const batchParameters = Type.Object({
 type Plan = NonNullable<ReturnType<typeof extractPlan>>;
 type Resources = Pick<BuildSystemPromptOptions, "contextFiles" | "skills">;
 type Inspection = {
-	remaining: number;
 	evidence: ReturnType<typeof inspectionBudget>;
 	batches: Set<string>;
 	tools: ReadonlyMap<string, string>;
@@ -109,7 +107,6 @@ type Planning = {
 	inspection?: Inspection;
 	history: AgentMessage[];
 	requests: number;
-	used: number;
 	calls?: ToolCall[];
 	draft?: Plan;
 	concerns?: string[];
@@ -287,7 +284,6 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	): Inspection {
 		return {
 			tools: inspectionCatalog(),
-			remaining: budgetLimit,
 			evidence: inspectionBudget(),
 			batches: new Set(),
 			seen: new Set(),
@@ -470,11 +466,8 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				calls.length &&
 				!revising
 			) {
-				if (flow.used + calls.length > budgetLimit)
-					return fail("Planning inspection budget exhausted.");
 				if (calls.some((call) => !tools.some(({ name }) => name === call.name)))
 					return fail("The planner requested an unavailable inspection tool.");
-				flow.used += calls.length;
 				flow.calls = calls;
 				flow.history.push(response);
 				flow.bridgeId = bridgeId;
@@ -573,10 +566,6 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			const results: string[] = [];
 			for (const { name, args } of calls) {
 				signal?.throwIfAborted();
-				if (scope.remaining <= 0) {
-					results.push("Planning inspection budget exhausted.");
-					break;
-				}
 				if (!mayInspect(scope, name) || name === batchTool) {
 					results.push(`${name}: unavailable for planning`);
 					continue;
@@ -1031,8 +1020,6 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			(name === batchTool && parent !== flow.callId)
 		)
 			return block(`Plan mode: ${name} is unavailable for inspection`);
-		if (scope.remaining-- <= 0)
-			return block("Planning inspection budget exhausted");
 		try {
 			await scopePath(flow.root, name, event.input, ctx.cwd);
 			await scope.verifyShare?.();
@@ -1153,7 +1140,6 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			routed: false,
 			history: [],
 			requests: 0,
-			used: 0,
 			print: ctx.mode === "print",
 		};
 	});

@@ -718,6 +718,49 @@ await test("native inspection is automatic with or without review, and batch sub
 	);
 });
 
+await test("the planner and advisor can inspect more than twelve times and still publish a plan", async (t) => {
+	const f = await setup(t);
+	await f.enable();
+	await f.session.prompt("/plan");
+	await writeFile(join(f.cwd, "batch.txt"), "LATE_BATCH_EVIDENCE");
+	const readThirteen = () =>
+		reply(
+			Array.from({ length: 13 }, () =>
+				fauxToolCall("read", { path: "AGENTS.md" }),
+			),
+			{ stopReason: "toolUse" },
+		);
+	const assertReadResults = (ctx: TranscriptContext) => {
+		const reads = ctx.messages.filter(
+			(message) => message.role === "toolResult" && message.toolName === "read",
+		);
+		assert.equal(reads.length, 13);
+		for (const result of reads)
+			assert.match(JSON.stringify(result), /WORKSPACE_GUIDANCE/);
+	};
+	f.advisor.setResponses([
+		readThirteen(),
+		(ctx) => {
+			assertReadResults(ctx);
+			return approve();
+		},
+	]);
+	await f.plan(
+		readThirteen(),
+		(ctx) => {
+			assertReadResults(ctx);
+			return useTool(batchTool, {
+				calls: [{ name: "read", args: { path: "batch.txt" } }],
+			});
+		},
+		(ctx) => {
+			assert.match(JSON.stringify(ctx.messages.at(-1)), /LATE_BATCH_EVIDENCE/);
+			return reply(draft);
+		},
+	);
+	assert.deepEqual(f.presentedPlans, [draft], f.notifications.join("\n"));
+});
+
 await test("invalid, failed, interrupted and truncated drafts warn without exposing private content", async (t) => {
 	const f = await setup(t);
 	await f.enable();

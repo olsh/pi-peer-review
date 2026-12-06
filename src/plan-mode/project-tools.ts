@@ -202,7 +202,6 @@ export function inspectionTools(
 	budget: ReturnType<typeof inspectionBudget>,
 	allowImages = false,
 ) {
-	let calls = 0;
 	return ctx.tools
 		.filter((tool) => shared.has(tool.name))
 		.map(
@@ -212,10 +211,7 @@ export function inspectionTools(
 				description: tool.description,
 				parameters: tool.parameters,
 				execute: async (_id, args, signal) => {
-					check(
-						++calls <= 12 && budget.text > 0,
-						"Planning evidence budget exhausted",
-					);
+					check(budget.text > 0, "Planning evidence budget exhausted");
 					signal?.throwIfAborted();
 					verify(tool.name);
 					const outcome = await ctx.executeTool(tool.name, args, { signal });
