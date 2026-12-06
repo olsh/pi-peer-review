@@ -338,9 +338,20 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		const signal = AbortSignal.any(
 			options?.signal ? [flow.turn, options.signal] : [flow.turn],
 		);
+		const revising = !!flow.concerns;
+		const fail = (reason: string) => {
+			flow.result = { error: `${reason} No plan was published.` };
+			return localResult(flow);
+		};
+		const invalid = () =>
+			fail(
+				revising
+					? "No valid revision after advisor feedback."
+					: "The planner returned an invalid plan draft.",
+			);
+		const request = revising ? "Plan revision request" : "Plan draft request";
 		try {
-			const revising = !!flow.concerns;
-			check(++flow.requests <= 9, "Planning request budget exceeded");
+			if (++flow.requests > 9) return fail("Planning request budget exceeded.");
 			const { model, thinking } = primary;
 			flow.authorScope ??= scope(signal);
 			const inspection = flow.authorScope;
@@ -429,17 +440,26 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			);
 			signal.throwIfAborted();
 			record(revising ? "plan-revision" : "plan-draft", response);
+			if (response.stopReason === "error") return fail(`${request} failed.`);
+			if (response.stopReason === "aborted")
+				return fail(`${request} was interrupted.`);
+			if (response.stopReason === "length")
+				return fail(`${request} reached the output limit.`);
+			if (
+				response.stopReason === "pending" ||
+				response.stopReason === "deferred"
+			)
+				return fail(`${request} did not complete.`);
 			const calls = response.content.filter((part) => part.type === "toolCall");
 			if (
 				(response.stopReason === "toolUse" || response.stopReason === "stop") &&
 				calls.length &&
 				!revising
 			) {
-				check(
-					flow.used + calls.length <= budgetLimit &&
-						calls.every((call) => tools.some(({ name }) => name === call.name)),
-					"Tool limit exceeded or tool unavailable",
-				);
+				if (flow.used + calls.length > budgetLimit)
+					return fail("Planning inspection budget exhausted.");
+				if (calls.some((call) => !tools.some(({ name }) => name === call.name)))
+					return fail("The planner requested an unavailable inspection tool.");
 				flow.used += calls.length;
 				flow.calls = calls;
 				flow.history.push(response);
@@ -447,14 +467,16 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				flow.readiness = "inspect";
 				return "bridge";
 			}
-			check(
-				response.stopReason === "stop" && !calls.length,
-				"Incomplete private planning response",
-			);
-			const raw = planningText(response);
+			if (response.stopReason !== "stop" || calls.length) return invalid();
+			let raw: string;
+			try {
+				raw = planningText(response);
+			} catch {
+				return invalid();
+			}
 			const plan = parsePlan(raw);
 			if (revising) {
-				check(plan, "Invalid revision");
+				if (!plan) return invalid();
 				flow.result = {
 					plan,
 					before: flow.draft?.text,
@@ -463,7 +485,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				};
 			} else if (!plan) {
 				const question = /^Question:[ \t]+([^\r\n]{1,1000}\?)$/u.exec(raw)?.[1];
-				check(question, "Invalid plan");
+				if (!question) return invalid();
 				flow.result = { question };
 			} else {
 				flow.draft = plan;
@@ -472,12 +494,11 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				return "bridge";
 			}
 		} catch {
-			if (!signal.aborted)
-				flow.result = {
-					error: flow.concerns
-						? "No valid revision after advisor feedback. No plan was published."
-						: "A valid plan could not be drafted.",
-				};
+			// The settled handler owns cancellation and timeout of the whole run.
+			if (flow.turn.aborted) return;
+			return fail(
+				`${request} ${signal.aborted ? "was interrupted" : "failed"}.`,
+			);
 		}
 		return localResult(flow);
 	}

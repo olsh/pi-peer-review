@@ -46,7 +46,7 @@ const draft =
 const revised =
 	"## Plan:\nGoal: Move safely\n1. **Prepare.**\n2. **Roll out gradually.**";
 const diff =
-	"## Plan:\nGoal: Move safely\n1. **Prepare.**\n− 2. **Switch all callers.**\n+ 2. **Roll out gradually.**";
+	"⟦+## ⟧Plan:\nGoal: Move safely\n1. **Prepare.**\n− 2. **Switch all callers.**\n+ 2. **Roll out gradually.**";
 const concern = "SECRET_CRITIQUE: rollback is missing";
 const execute = "Execute the plan (track progress)";
 const stay = "Stay in plan mode";
@@ -409,11 +409,25 @@ await test("streams no draft or critique, publishes one diff, and executes only 
 			return reply(`REVISION_RATIONALE\n\n${revised}`);
 		},
 		(ctx) => {
-			const text = JSON.stringify(ctx.messages);
-			assert.match(text, /Selected plan:[\s\S]+Roll out gradually/);
+			const selected = ctx.messages
+				.flatMap((message) => {
+					if (message.role !== "user") return [];
+					return typeof message.content === "string"
+						? [message.content]
+						: message.content.flatMap((part) =>
+								part.type === "text" ? [part.text] : [],
+							);
+				})
+				.find((text) => text.includes("Selected plan:\n"));
+			assert.equal(
+				selected
+					?.split("Selected plan:\n")[1]
+					?.split("\n\nAs soon as you finish")[0],
+				revised,
+			);
 			assert.doesNotMatch(
-				text,
-				/Switch all callers|SECRET_CRITIQUE|REVISION_RATIONALE|− |\+ 2\./,
+				JSON.stringify(ctx.messages),
+				/Switch all callers|SECRET_CRITIQUE|REVISION_RATIONALE|⟦|− |\+ 2\./,
 			);
 			return reply("Implemented the first step.\n\n<!-- [DONE:1] -->");
 		},
@@ -471,6 +485,51 @@ await test("streams no draft or critique, publishes one diff, and executes only 
 			).length,
 		1,
 	);
+});
+
+await test("after Stay and resume, the next request gets only clean plans from all three formats", async (t) => {
+	const f = await setup(t);
+	const manager = f.session.sessionManager;
+	const lines = [
+		{ kind: "keep", line: "Plan:" },
+		{ kind: "remove", line: "1. OBSOLETE_ARRAY" },
+		{ kind: "add", line: "1. Clean array plan" },
+	];
+	manager.appendCustomMessageEntry(
+		"plan-final",
+		"− OBSOLETE_ARRAY",
+		true,
+		lines,
+	);
+	manager.appendCustomMessageEntry("plan-final", "− OBSOLETE_OBJECT", true, {
+		changes: [{ kind: "remove", line: "1. OBSOLETE_OBJECT" }],
+		clean: "Plan:\n1. Clean object plan",
+	});
+	await f.resume();
+	await f.enable();
+	await f.session.prompt("/plan");
+	f.advisor.setResponses([approve(concern), approve()]);
+	await f.plan(reply(draft), reply(revised));
+	assert.deepEqual(f.presentedPlans, [diff]);
+	await f.resume();
+	let checked = false;
+	await f.plan((ctx) => {
+		const text = JSON.stringify(ctx.messages);
+		for (const plan of [
+			"Plan:\n1. Clean array plan",
+			"Plan:\n1. Clean object plan",
+			revised,
+		])
+			assert.ok(text.includes(JSON.stringify(plan).slice(1, -1)), text);
+		assert.doesNotMatch(
+			text,
+			/OBSOLETE_ARRAY|OBSOLETE_OBJECT|Switch all callers|⟦/,
+		);
+		checked = true;
+		return reply(revised);
+	});
+	assert.ok(checked);
+	assert.deepEqual(f.presentedPlans, [diff, revised]);
 });
 
 await test("clarifying questions are published without review or an execution prompt", async (t) => {
@@ -659,6 +718,52 @@ await test("native inspection is automatic with or without review, and batch sub
 	);
 });
 
+await test("invalid, failed, interrupted and truncated drafts warn without exposing private content", async (t) => {
+	const f = await setup(t);
+	await f.enable();
+	await f.session.prompt("/plan");
+	const privatePlan = "Plan:\n1. PRIVATE_DRAFT_TEXT";
+	const cases = [
+		[
+			reply("PRIVATE_DRAFT_TEXT (not a plan)"),
+			"The planner returned an invalid plan draft.",
+		],
+		[
+			reply(`${privatePlan}\u001b[0m`),
+			"The planner returned an invalid plan draft.",
+		],
+		[
+			reply(privatePlan, {
+				stopReason: "error",
+				errorMessage: "PRIVATE_PROVIDER_ERROR",
+			}),
+			"Plan draft request failed.",
+		],
+		[
+			reply(privatePlan, { stopReason: "aborted" }),
+			"Plan draft request was interrupted.",
+		],
+		[
+			reply(privatePlan, { stopReason: "length" }),
+			"Plan draft request reached the output limit.",
+		],
+	] as const;
+	for (const [response, warning] of cases) {
+		await f.plan(response);
+		assert.equal(f.notifications.at(-1), `${warning} No plan was published.`);
+	}
+	assert.equal(f.menus, 0);
+	assert.equal(f.advisor.state.callCount, 0);
+	assert.doesNotMatch(
+		JSON.stringify([
+			f.notifications,
+			f.publicEvents,
+			f.session.sessionManager.getBranch(),
+		]),
+		/PRIVATE_DRAFT_TEXT|PRIVATE_PROVIDER_ERROR|plan-final/,
+	);
+});
+
 await test("failed advisor or invalid revision leaves nothing to execute or replay", async (t) => {
 	const f = await setup(t);
 	await f.enable();
@@ -669,10 +774,26 @@ await test("failed advisor or invalid revision leaves nothing to execute or repl
 	f.advisor.setResponses([approve(concern)]);
 	await f.plan(reply(draft), reply("INVALID_PRIVATE_REVISION"));
 	assert.match(f.notifications.at(-1) ?? "", /No valid revision/);
+	f.advisor.setResponses([approve(concern)]);
+	await f.plan(
+		reply(draft),
+		reply(revised, {
+			stopReason: "error",
+			errorMessage: "PRIVATE_REVISION_ERROR",
+		}),
+	);
+	assert.equal(
+		f.notifications.at(-1),
+		"Plan revision request failed. No plan was published.",
+	);
 	assert.equal(f.menus, 0);
 	assert.doesNotMatch(
-		JSON.stringify(f.session.sessionManager.getBranch()),
-		/SECRET_CRITIQUE|MALFORMED_SECRET_FEEDBACK|INVALID_PRIVATE_REVISION|Switch all callers/,
+		JSON.stringify([
+			f.notifications,
+			f.publicEvents,
+			f.session.sessionManager.getBranch(),
+		]),
+		/SECRET_CRITIQUE|MALFORMED_SECRET_FEEDBACK|INVALID_PRIVATE_REVISION|PRIVATE_REVISION_ERROR|Switch all callers|Roll out gradually/,
 	);
 });
 
@@ -1117,7 +1238,7 @@ await test(
 		const { stdout } = await run("print");
 		assert.equal(
 			stdout.trim().replace(/\r\n/g, "\n"),
-			"Plan:\n− 1. Remove this line.\n+ 1. Keep this line instead.",
+			"Plan:\n1. ⟦−Remove⟧⟦+Keep⟧ this line⟦+ instead⟧.",
 		);
 		await assert.rejects(run("print-fail"), (error: unknown) => {
 			const failed = error as { code: number; stdout: string; stderr: string };
@@ -1230,8 +1351,10 @@ await test(
 				.join("\n"),
 			/Remove this line|Keep this line instead/,
 		);
-		assert.match(output[lastFinal], /− 1\. Remove this line\./);
-		assert.match(output[lastFinal], /\+ 1\. Keep this line instead\./);
+		assert.match(
+			output[lastFinal],
+			/1\. ⟦−Remove⟧⟦\+Keep⟧ this line⟦\+ instead⟧\./,
+		);
 		assert.equal((entries.match(/"customType":"plan-final"/g) ?? []).length, 1);
 	},
 );

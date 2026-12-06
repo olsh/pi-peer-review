@@ -38,9 +38,7 @@ function* proseLines(lines: readonly string[]) {
 	for (let i = 0; i < lines.length; i++) if (isProse(lines[i])) yield i;
 }
 
-export function extractPlan(
-	message: string,
-): { text: string; steps: TodoItem[] } | undefined {
+function parsePlanBlock(message: string) {
 	const lines = message.split(/\r?\n/);
 	const prose = new Set(proseLines(lines));
 	let heading = -1;
@@ -54,6 +52,7 @@ export function extractPlan(
 		return;
 	const baseIndent = first[1].length;
 	const steps: TodoItem[] = [];
+	const starts: number[] = [];
 	const seen = new Set<number>();
 	let bodyIndent = baseIndent;
 	let nestedIndent: number | undefined;
@@ -119,8 +118,24 @@ export function extractPlan(
 		seen.add(step);
 		bodyIndent = baseIndent + match[2].length + 1 + match[3].length;
 		steps.push({ step, text: match[4].trim(), completed: false });
+		starts.push(i - heading);
 	}
-	return { text: lines.slice(heading, i).join("\n").trim(), steps };
+	return { text: lines.slice(heading, i).join("\n").trim(), steps, starts };
+}
+
+export function extractPlan(message: string) {
+	const parsed = parsePlanBlock(message);
+	return parsed && { text: parsed.text, steps: parsed.steps };
+}
+
+/** Split an accepted plan using the same top-level item boundaries as progress tracking. */
+export function planSourceBlocks(text: string): string[] | undefined {
+	const parsed = parsePlanBlock(text);
+	if (parsed?.text !== text) return;
+	const lines = text.split("\n");
+	return [0, ...parsed.starts].map((start, i) =>
+		lines.slice(start, parsed.starts[i]).join("\n"),
+	);
 }
 
 function completionMarker(line: string): number | undefined {

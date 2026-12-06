@@ -4,8 +4,13 @@ Adapted from Pi 1.8.0’s [Plan Mode](https://github.com/earendil-works/pi/tree/
 
 - Run `/plan` (Ctrl+Alt+P or `--plan`) and request a numbered plan. `/plan <goal>` supplies a separate goal. Bold step titles become progress labels.
 - Use `/plan-advisor-settings` to select a model and turn the advisor On. Legacy settings keep their model but start Off.
-- Chat shows only the final plan: removals are struck through and additions highlighted. RPC and print use `−` and `+` markers. Failed or cancelled reviews never offer the draft for execution.
 - **Execute**, **Stay**, and **Refine** operate on the clean plan. `/todos` shows progress. Standalone `<!-- [DONE:n] -->` comments (or legacy `[DONE:n]`) mark steps complete and update the checklist. Mode and progress follow the active branch.
+
+## Revisions and warnings
+
+When the advisor prompts a revision, Plan Mode aligns corresponding steps and compares their original Markdown, including the heading, goal, constraints, continuation lines, and nested blocks. Shared text appears once. The terminal strikes through removed spans and highlights additions. RPC and print use `⟦−old text⟧` and `⟦+new text⟧`. Inserted, deleted, substantially rewritten, or over-budget blocks use whole-line `−` and `+` prefixes instead. Version 2 stores the clean Markdown separately; both legacy line-diff formats still render and recover the clean plan.
+
+An invalid-draft warning means Plan Mode did not accept the primary planner’s reply. It does not mean the advisor rejected it. Failed, interrupted, and output-limited requests have separate messages. Warnings omit private replies and provider diagnostics. An invalid draft or an unsuccessful or cancelled review or revision never offers a plan for execution.
 
 ## Tools and data
 
