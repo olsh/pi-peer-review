@@ -684,6 +684,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 							verifyEvidence(flow.inspection);
 						},
 					);
+					turn.throwIfAborted();
 					if (advice.kind !== "reviewed") {
 						flow.result = {
 							error:
