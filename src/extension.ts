@@ -24,6 +24,7 @@ import {
 	scopeStats,
 	simplificationDiff,
 	verifyReviewEdits,
+	verifyReviewIndex,
 	type Intent,
 	type Scope,
 } from "./git.ts";
@@ -246,6 +247,12 @@ export default function extension(pi: ExtensionAPI) {
 						"Missing local edit snapshot from before review changes",
 					);
 					await verifyReviewEdits(previous, now.tip, protectedEdits, signal);
+				} else if (mode === "skip-cleanup") {
+					check(
+						protectedEdits,
+						"Missing local edit snapshot from before cleanup",
+					);
+					await verifyReviewIndex(now.root, protectedEdits, signal);
 				}
 				return now;
 			};

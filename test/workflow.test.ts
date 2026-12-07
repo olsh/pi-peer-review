@@ -586,7 +586,8 @@ await test("cleanup cannot complete with missing or stale validation or a change
 		const snapshot = r.w.host.snapshot;
 		r.w.host.snapshot = async (kind) => {
 			const now = await snapshot(kind);
-			if (!kind && now.tip !== r.w.scope?.tip) throw new Error("Scope changed");
+			if (kind !== "fix" && now.tip !== r.w.scope?.tip)
+				throw new Error("Scope changed");
 			return mode === "stale" ? { ...now, tip: "c" } : now;
 		};
 		await assert.rejects(
@@ -602,6 +603,24 @@ await test("cleanup cannot complete with missing or stale validation or a change
 		);
 		assert.notEqual(r.w.phase, "complete");
 	}
+});
+await test("skipping cleanup does not bypass protected index verification", async () => {
+	const r = rig([verdict([]), { suggestions: [sampleSuggestion] }]);
+	r.w.host.cleanupBlocker = async () => undefined;
+	await r.w.step({});
+	const snapshot = r.w.host.snapshot;
+	r.w.host.snapshot = async (mode) => {
+		assert.equal(mode, "skip-cleanup");
+		await snapshot(mode);
+		throw new Error("Protected index changed");
+	};
+	await assert.rejects(
+		r.w.step(
+			message("CLEANUP_RESULT", 1, { status: "skipped", summary: "No commit" }),
+		),
+		/Protected index changed/,
+	);
+	assert.notEqual(r.w.phase, "complete");
 });
 await test("an empty final net diff skips the simplification model call", async () => {
 	const r = rig([verdict([])]);

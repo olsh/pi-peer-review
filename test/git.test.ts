@@ -20,6 +20,7 @@ import {
 	same,
 	captureReviewEdits,
 	verifyReviewEdits,
+	verifyReviewIndex,
 	hasCompoundPush,
 	intercept,
 	type Intent,
@@ -396,6 +397,10 @@ await test("local edits stay protected without requiring a clean checkout", asyn
 	await g("restore", "--", "fix");
 	await g("add", "--", unstaged);
 	await assert.rejects(verify, /changed an index entry/);
+	await assert.rejects(
+		verifyReviewIndex(original.root, protectedEdits),
+		/changed an index entry/,
+	);
 	await g("restore", "--staged", "--", unstaged);
 	await verify();
 	await g("commit", "-am", "accidental staged and unstaged files");
@@ -405,6 +410,35 @@ await test("local edits stay protected without requiring a clean checkout", asyn
 		verify,
 		/pre-existing local edits/,
 		"a revert does not remove local bytes from outgoing history",
+	);
+});
+await test("an embedded untracked repository is protected as a gitlink", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "pi review embedded "));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const g = (...args: string[]) =>
+		git(dir, [
+			"-c",
+			"user.name=Test",
+			"-c",
+			"user.email=test@example.invalid",
+			...args,
+		]);
+	await g("init", "-b", "main");
+	await g("commit", "--allow-empty", "-m", "base");
+	await g("init", "nested");
+	await g("-C", "nested", "commit", "--allow-empty", "-m", "nested base");
+	const original = await scope(dir, undefined);
+	const protectedEdits = await captureReviewEdits(original);
+	assert.deepEqual([...protectedEdits.paths], ["nested"]);
+	await g("add", "--", "nested");
+	await assert.rejects(
+		verifyReviewIndex(original.root, protectedEdits),
+		/changed an index entry/,
+	);
+	await g("commit", "-m", "accidental gitlink");
+	await assert.rejects(
+		verifyReviewEdits(original, await g("rev-parse", "HEAD"), protectedEdits),
+		/pre-existing local edits/,
 	);
 });
 await test("submodule worktree edits are protected without blocking other paths", async (t) => {

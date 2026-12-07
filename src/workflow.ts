@@ -41,7 +41,7 @@ export type WorkflowEvent =
 			summary: ReturnType<Workflow["summary"]>;
 	  };
 export interface Host {
-	snapshot(mode?: "before-fix" | "fix"): Promise<Scope>;
+	snapshot(mode?: "before-fix" | "fix" | "skip-cleanup"): Promise<Scope>;
 	create(scope: Scope, purpose: ReviewPurpose): Reviewer | Promise<Reviewer>;
 	patch(scope: Scope, round: number, purpose: ReviewPurpose): Promise<string>;
 	/** Only provided for a deferred push. Returns a reason not to edit the checkout. */
@@ -297,7 +297,7 @@ export class Workflow {
 		}
 		this.invalid = 0;
 		const scope = await this.host.snapshot(
-			report.status === "applied" ? "fix" : undefined,
+			report.status === "applied" ? "fix" : "skip-cleanup",
 		);
 		this.host.signal.throwIfAborted();
 		if (report.status === "applied") {

@@ -533,7 +533,8 @@ async function localChangePaths(root: string, signal?: AbortSignal) {
 		output
 			.split("\0")
 			.filter(Boolean)
-			.map((row) => row.slice(3)),
+			// Embedded repositories are shown as `path/` but staged as gitlinks at `path`.
+			.map((row) => row.slice(3).replace(/\/$/, "")),
 	);
 }
 async function indexEntries(
@@ -552,10 +553,22 @@ export async function captureReviewEdits(scope: Scope, signal?: AbortSignal) {
 	const paths = await localChangePaths(scope.root, signal);
 	return { paths, index: await indexEntries(scope.root, paths, signal) };
 }
+type ReviewEdits = Awaited<ReturnType<typeof captureReviewEdits>>;
+export async function verifyReviewIndex(
+	root: string,
+	protectedEdits: ReviewEdits,
+	signal?: AbortSignal,
+) {
+	check(
+		(await indexEntries(root, protectedEdits.paths, signal)) ===
+			protectedEdits.index,
+		"Review changed an index entry for a path with pre-existing local edits. Review cannot approve this push.",
+	);
+}
 export async function verifyReviewEdits(
 	before: Scope,
 	tip: string,
-	protectedEdits: Awaited<ReturnType<typeof captureReviewEdits>>,
+	protectedEdits: ReviewEdits,
 	signal?: AbortSignal,
 ) {
 	// Inspect each outgoing commit: a revert does not remove a local file from history.
@@ -581,11 +594,7 @@ export async function verifyReviewEdits(
 		!paths.some((name) => dirty.has(name)),
 		"A path changed by review commits differs from the committed state. Commit the complete fix or cleanup before validation.",
 	);
-	check(
-		(await indexEntries(before.root, protectedEdits.paths, signal)) ===
-			protectedEdits.index,
-		"Review changed an index entry for a path with pre-existing local edits. Review cannot approve this push.",
-	);
+	await verifyReviewIndex(before.root, protectedEdits, signal);
 }
 const range = (base: string, tip: string) => (base ? `${base}..${tip}` : tip);
 
