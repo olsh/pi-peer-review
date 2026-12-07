@@ -100,6 +100,8 @@ export type MessageType =
 	| "REVIEWER_RESPONSE"
 	| "FIX_REQUEST"
 	| "FIX_RESULT"
+	| "CLEANUP_REQUEST"
+	| "CLEANUP_RESULT"
 	| "REVIEW_COMPLETED"
 	| "REVIEW_FAILED";
 export const message = (
@@ -196,6 +198,25 @@ export function fixes(value: unknown, r: number, confirmed: Finding[]) {
 			return { id, status, evidence: string(row.evidence) };
 		}),
 	};
+}
+export function cleanupResult(value: unknown, round: number) {
+	const v = obj(value);
+	check(
+		v.version === 1 && v.type === "CLEANUP_RESULT" && v.round === round,
+		`Expected v1 CLEANUP_RESULT round ${round}`,
+	);
+	const p = obj(v.payload);
+	const { status } = p;
+	check(status === "skipped" || status === "applied", "Invalid cleanup status");
+	const summary = string(p.summary);
+	return status === "skipped"
+		? ({ status, summary } as const)
+		: ({
+				status,
+				summary,
+				head: string(p.head),
+				validation: string(p.validation),
+			} as const);
 }
 export function resolve(
 	open: Finding[],

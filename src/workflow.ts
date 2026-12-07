@@ -3,6 +3,7 @@ import type { Scope } from "./git.ts";
 import {
 	author,
 	check,
+	cleanupResult,
 	findings,
 	fixes,
 	message,
@@ -16,6 +17,7 @@ import {
 import {
 	parseSuggestions,
 	type SimplificationResult,
+	type Suggestion,
 } from "./simplification.ts";
 
 export type ReviewPurpose = "correctness" | "simplification";
@@ -28,6 +30,7 @@ export type WorkflowEvent =
 	| { type: "dispute"; ids: string[] }
 	| { type: "reviewer-retry"; round: number; purpose?: ReviewPurpose }
 	| { type: "simplification"; result: SimplificationResult }
+	| { type: "cleanup"; status: "applied" | "skipped"; summary: string }
 	| { type: "findings"; round: number; items: Finding[]; explanation: string }
 	| { type: "author"; round: number; items: ReturnType<typeof author> }
 	| { type: "reviewer"; round: number; items: ReturnType<typeof replies> }
@@ -41,6 +44,8 @@ export interface Host {
 	snapshot(mode?: "before-fix" | "fix"): Promise<Scope>;
 	create(scope: Scope, purpose: ReviewPurpose): Reviewer | Promise<Reviewer>;
 	patch(scope: Scope, round: number, purpose: ReviewPurpose): Promise<string>;
+	/** Only provided for a deferred push. Returns false for a dirty checkout. */
+	canCleanup?(scope: Scope): Promise<boolean>;
 	note(event: WorkflowEvent): void;
 	signal: AbortSignal;
 }
@@ -48,6 +53,7 @@ export type Phase =
 	| "investigate"
 	| "debate"
 	| "remediate"
+	| "cleanup"
 	| "complete"
 	| "failed";
 async function structured<T>(
@@ -80,6 +86,8 @@ export class Workflow {
 	history: Finding[] = [];
 	validations: string[] = [];
 	simplification: SimplificationResult = { status: "not-run" };
+	private cleanup?: { status: "applied" | "skipped"; summary: string };
+	private cleanupRoundOffset = 0;
 	current: Finding[] = [];
 	agent?: Reviewer;
 	scope?: Scope;
@@ -91,6 +99,9 @@ export class Workflow {
 	constructor(cfg: Config, host: Host) {
 		this.cfg = cfg;
 		this.host = host;
+	}
+	get roundLimit() {
+		return this.cleanupRoundOffset + this.cfg.review.maxRounds;
 	}
 	dispose() {
 		this.agent?.dispose();
@@ -133,6 +144,7 @@ export class Workflow {
 			fixed: this.history.filter((f) => f.fix === "fixed").length,
 			validation: this.validations,
 			simplification: this.simplification,
+			...(this.cleanup && { cleanup: this.cleanup }),
 			stopReason: this.stopReason,
 		};
 	}
@@ -180,11 +192,8 @@ export class Workflow {
 				"Debate limit reached with disputed findings; user resolution required",
 			);
 		const more = repeat(this.current, this.cfg.review.continueThreshold);
-		if (more && this.round < this.cfg.review.maxRounds) {
-			this.round++;
-			this.turn = 0;
-			this.phase = "investigate";
-			this.validated = undefined;
+		if (more && this.round < this.roundLimit) {
+			this.nextRound();
 			this.host.note({
 				type: "status",
 				text: `Confirmed severity requires a fresh review in round ${this.round}.`,
@@ -195,14 +204,33 @@ export class Workflow {
 		}
 		this.scope = await this.host.snapshot();
 		this.host.signal.throwIfAborted();
-		const simplification = await this.simplify(this.scope);
-		// Recheck the frozen scope after the asynchronous advisory pass. A Git-state
-		// change or cancellation is a workflow failure, not an advisory failure.
-		this.host.signal.throwIfAborted();
-		await this.host.snapshot();
-		this.host.signal.throwIfAborted();
-		this.simplification = simplification;
-		this.host.note({ type: "simplification", result: simplification });
+		// A cleanup's verification runs ordinary correctness rounds, never another advisory pass.
+		if (this.simplification.status === "not-run") {
+			const simplification = await this.simplify(this.scope);
+			const suggestions =
+				simplification.status === "complete" ? simplification.suggestions : [];
+			const ready = suggestions.length
+				? await this.host.canCleanup?.(this.scope)
+				: undefined;
+			// Git-state changes or cancellation during the advisory pass fail the workflow.
+			this.host.signal.throwIfAborted();
+			await this.host.snapshot();
+			this.host.signal.throwIfAborted();
+			this.simplification = simplification;
+			this.host.note({ type: "simplification", result: simplification });
+			if (ready) return this.cleanupRequest(suggestions);
+			if (ready === false) {
+				this.cleanup = {
+					status: "skipped",
+					summary: "Checkout is dirty; local changes were left alone.",
+				};
+				this.host.note({ type: "cleanup", ...this.cleanup });
+			}
+		}
+		return this.complete();
+	}
+	private complete() {
+		const more = repeat(this.current, this.cfg.review.continueThreshold);
 		this.phase = "complete";
 		this.stopReason =
 			(more ? "Round limit reached" : "Continuation threshold not met") +
@@ -218,10 +246,71 @@ export class Workflow {
 			JSON.stringify(
 				message("REVIEW_COMPLETED", this.round, {
 					...this.summary(),
-					task: "Report the review outcome and any simplification suggestions separately. Suggestions are advisory; do not implement them without a new operator request.",
+					task: "Report the correctness outcome separately from which cleanups were applied, how they were validated, and any suggestions left unapplied.",
 				}),
 			),
 		);
+	}
+	private nextRound() {
+		this.round++;
+		this.turn = 0;
+		this.phase = "investigate";
+		this.validated = undefined;
+	}
+	private cleanupRequest(suggestions: Suggestion[]) {
+		this.phase = "cleanup";
+		this.validated = undefined;
+		this.host.note({
+			type: "status",
+			text: "Waiting for the author to assess behavior-preserving cleanups before pushing.",
+		});
+		return this.output(
+			JSON.stringify(
+				message("CLEANUP_REQUEST", this.round, {
+					suggestions,
+					task: [
+						"Independently verify each suggestion. Apply the small, reasonable cleanups you can substantiate as preserving application behavior and meaningful test coverage. Skip uncertain, risky, or unrelated changes. Do not edit a dirty checkout or mix unrelated changes into the cleanup.",
+						"If applying any, make an additive cleanup commit (no amend/rebase), then run peer_review_validate with appropriate tests on the clean committed state. Do not push. In summary, explain what you applied or skipped and why. If validation fails, stop and report; do not claim a successful cleanup.",
+						`Call peer_review_exchange with reply={version:1,type:"CLEANUP_RESULT",round:${this.round},payload:{status:"applied",summary:"...",head:"<full tested commit>",validation:"results"}} or payload:{status:"skipped",summary:"why none were safe or worthwhile"} if you made no cleanup commit.`,
+					].join(" "),
+				}),
+			),
+		);
+	}
+	private async finishCleanup(value: unknown) {
+		let report: ReturnType<typeof cleanupResult>;
+		try {
+			report = cleanupResult(value, this.round);
+		} catch (e) {
+			return this.repair(e);
+		}
+		this.invalid = 0;
+		if (report.status === "skipped") {
+			await this.host.snapshot();
+			this.host.signal.throwIfAborted();
+			this.cleanup = report;
+			this.host.note({ type: "cleanup", ...report });
+			return this.complete();
+		}
+		const scope = await this.host.snapshot("fix");
+		this.host.signal.throwIfAborted();
+		check(
+			this.validated?.tip === scope.tip &&
+				report.head === scope.tip &&
+				scope.tip !== this.scope?.tip,
+			"Missing tested cleanup commit or Git scope changed after cleanup validation",
+		);
+		this.validations.push(`${this.validated.command}: ${report.validation}`);
+		this.cleanup = { status: report.status, summary: report.summary };
+		this.host.note({ type: "cleanup", ...this.cleanup });
+		this.scope = scope;
+		// A changed tip needs its own correctness review even if the first sequence hit its limit.
+		this.cleanupRoundOffset = this.round;
+		this.nextRound();
+		const next =
+			"Validated cleanups require a fresh correctness review before pushing.";
+		this.host.note({ type: "status", text: next });
+		return this.output(`${next} Call peer_review_exchange with reply={}.`);
 	}
 	async step(value: unknown) {
 		check(
@@ -229,6 +318,7 @@ export class Workflow {
 			"Workflow ended",
 		);
 		this.host.signal.throwIfAborted();
+		if (this.phase === "cleanup") return this.finishCleanup(value);
 		if (this.phase === "investigate") {
 			this.host.note({
 				type: "status",

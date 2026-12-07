@@ -76,7 +76,7 @@ export default function extension(pi: ExtensionAPI) {
 			.join(", ");
 		ctx.ui.setStatus(
 			statusKey,
-			`PR (${w.cfg.reviewer.model}${cost ? ` ${cost}` : ""}) ${w.round}/${w.cfg.review.maxRounds}${counts ? `: ${counts}` : ""}`,
+			`PR (${w.cfg.reviewer.model}${cost ? ` ${cost}` : ""}) ${w.round}/${w.roundLimit}${counts ? `: ${counts}` : ""}`,
 		);
 	};
 	async function close(ctx: ExtensionContext, r: Run, reason?: string) {
@@ -116,10 +116,13 @@ export default function extension(pi: ExtensionAPI) {
 				: advisory?.status === "unavailable"
 					? " · Simplification review unavailable"
 					: "";
+		const cleanupText = result?.cleanup
+			? ` · Cleanups ${result.cleanup.status}`
+			: "";
 		const summary = failure
 			? `Peer review failed · ${failure}${costText}`
 			: result
-				? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed${advisoryText}${costText}\n${result.stopReason}${handoff ? `\n${pushHandoff}` : ""}`
+				? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed${advisoryText}${cleanupText}${costText}\n${result.stopReason}${handoff ? `\n${pushHandoff}` : ""}`
 				: "Review ended";
 		ctx.ui.notify(summary, failure ? "warning" : "info");
 		return !!handoff;
@@ -185,23 +188,27 @@ export default function extension(pi: ExtensionAPI) {
 			if (cfg.ui?.autoShowTranscript) view.show(ctx);
 			const model = await modelFor(ctx, cfg);
 			signal.throwIfAborted();
+			const isClean = async (root: string) =>
+				!(await git(
+					root,
+					[
+						"status",
+						"--porcelain",
+						"--untracked-files=normal",
+						"--ignore-submodules=none",
+					],
+					signal,
+				));
 			const snapshot: Workflow["host"]["snapshot"] = async (mode) => {
 				const previous = r.wf?.scope ?? initial;
 				const now = await scope(ctx.cwd, intent, signal, base);
 				const allowFix = mode === "fix";
 				if (mode === "before-fix" || allowFix)
 					check(
-						!(await git(
-							now.root,
-							[
-								"status",
-								"--porcelain",
-								"--untracked-files=normal",
-								"--ignore-submodules=none",
-							],
-							signal,
-						)),
-						"Confirmed findings need fixes, but the checkout is dirty. Preserve local changes separately before retrying.",
+						await isClean(now.root),
+						r.wf?.phase === "cleanup"
+							? "Cleanup validation requires a clean checkout."
+							: "Confirmed findings need fixes, but the checkout is dirty. Preserve local changes separately before retrying.",
 					);
 				check(
 					same(now, previous, allowFix),
@@ -227,6 +234,7 @@ export default function extension(pi: ExtensionAPI) {
 			r.wf = new Workflow(cfg, {
 				signal,
 				snapshot,
+				canCleanup: push ? (s) => isClean(s.root) : undefined,
 				async create(s: Scope, purpose) {
 					const live = r.live;
 					check(live && resources, "Missing live Pi tool or resource context");
@@ -479,9 +487,9 @@ export default function extension(pi: ExtensionAPI) {
 	});
 	pi.registerTool({
 		name: "peer_review_validate",
-		label: "Validate review fixes",
+		label: "Validate review changes",
 		description:
-			"Run appropriate tests via the primary shell on the clean committed fix state. Select a test command whose exit status reports success/failure. Do not include secrets.",
+			"Run appropriate tests via the primary shell on the clean committed fix or cleanup state. Select a test command whose exit status reports success/failure. Do not include secrets.",
 		parameters: Type.Object({
 			command: Type.String(),
 			shell: Type.Optional(
@@ -493,12 +501,18 @@ export default function extension(pi: ExtensionAPI) {
 		executionMode: "sequential",
 		execute: (_id, { command, shell }, s, _u, ctx) =>
 			withRun(ctx, s, async (r, w) => {
+				const cleaning = w.phase === "cleanup";
 				check(
-					w.phase === "remediate" && !intercept(command),
-					"Validation requires remediation and a non-push test command",
+					(cleaning || w.phase === "remediate") && !intercept(command),
+					"Validation requires active remediation or cleanup and a non-push test command",
 				);
 				const before = await w.host.snapshot("fix");
-				check(before.tip !== w.scope?.tip, "Commit fixes before validation");
+				check(
+					before.tip !== w.scope?.tip,
+					cleaning
+						? "Commit cleanups before validation"
+						: "Commit fixes before validation",
+				);
 				const name =
 					shell ??
 					(ctx.tools.some((t) => t.name === "bash") ? "bash" : "powershell");
@@ -520,7 +534,7 @@ export default function extension(pi: ExtensionAPI) {
 				}
 				w.validated = { tip: before.tip, command };
 				record(r, "Validation", `Tests passed on ${before.tip}.`, "debug");
-				return `Validation succeeded on ${before.tip}. Submit FIX_RESULT.`;
+				return `Validation succeeded on ${before.tip}. Submit ${cleaning ? "CLEANUP_RESULT" : "FIX_RESULT"}.`;
 			}),
 	});
 	pi.registerCommand("peer-review-settings", {

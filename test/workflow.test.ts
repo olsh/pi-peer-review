@@ -485,6 +485,94 @@ await test("invalid advisory output is reported separately and does not fail the
 		/Simplification review unavailable[\s\S]+Completed/,
 	);
 });
+await test("tested cleanup gets a fresh correctness review even at the first round limit", async () => {
+	const r = rig(
+		[verdict([]), { suggestions: [sampleSuggestion] }, verdict([])],
+		1,
+	);
+	r.w.host.canCleanup = async () => true;
+	const request = JSON.parse(await r.w.step({}));
+	assert.equal(request.type, "CLEANUP_REQUEST");
+	assert.deepEqual(request.payload.suggestions, [sampleSuggestion]);
+	assert.equal(r.w.phase, "cleanup");
+	assert.doesNotMatch(r.transcript.snapshot(), /Completed/);
+	r.validate();
+	assert.match(
+		await r.w.step(
+			message("CLEANUP_RESULT", 1, {
+				status: "applied",
+				head: "b",
+				summary: "Kept only the parameterized test.",
+				validation: "Passed",
+			}),
+		),
+		/fresh correctness review/,
+	);
+	assert.equal(r.w.phase, "investigate");
+	assert.equal(r.w.roundLimit, 2);
+	const result = JSON.parse(await r.w.step({}));
+	assert.equal(result.type, "REVIEW_COMPLETED");
+	assert.deepEqual(result.payload.cleanup, {
+		status: "applied",
+		summary: "Kept only the parameterized test.",
+	});
+	assert.deepEqual(result.payload.validation, ["test sample: Passed"]);
+	assert.match(r.snapshots[2][0], /base\.\.b/);
+	assert.deepEqual(r.purposes, [
+		"correctness",
+		"simplification",
+		"correctness",
+	]);
+	assert.equal(r.disposals(), 3);
+});
+await test("a dirty checkout or unsupported suggestions keep the original reviewed commit", async () => {
+	for (const ready of [false, true]) {
+		const r = rig([verdict([]), { suggestions: [sampleSuggestion] }]);
+		r.w.host.canCleanup = async () => ready;
+		let output = await r.w.step({});
+		if (ready) {
+			assert.equal(r.w.phase, "cleanup");
+			output = await r.w.step(
+				message("CLEANUP_RESULT", 1, {
+					status: "skipped",
+					summary: "The other test does not cover an error path.",
+				}),
+			);
+		}
+		const result = JSON.parse(output);
+		assert.equal(result.type, "REVIEW_COMPLETED");
+		assert.equal(result.payload.cleanup.status, "skipped");
+		assert.equal(r.w.scope?.tip, "a");
+		assert.deepEqual(r.purposes, ["correctness", "simplification"]);
+	}
+});
+await test("cleanup cannot complete with a forged validation or a changed tip on skip", async () => {
+	for (const status of ["applied", "skipped"] as const) {
+		const r = rig([verdict([]), { suggestions: [sampleSuggestion] }]);
+		r.w.host.canCleanup = async () => true;
+		await r.w.step({});
+		r.validate();
+		r.w.validated = undefined;
+		const snapshot = r.w.host.snapshot;
+		r.w.host.snapshot = async (mode) => {
+			const now = await snapshot(mode);
+			if (!mode && now.tip !== r.w.scope?.tip) throw new Error("Scope changed");
+			return now;
+		};
+		await assert.rejects(
+			r.w.step(
+				message("CLEANUP_RESULT", 1, {
+					status,
+					head: "b",
+					summary: "Claimed result",
+					validation: "Claimed tests",
+				}),
+			),
+			status === "applied" ? /Missing tested cleanup commit/ : /Scope changed/,
+		);
+		assert.notEqual(r.w.phase, "complete");
+	}
+});
 await test("an empty final net diff skips the simplification model call", async () => {
 	const r = rig([verdict([])]);
 	r.w.host.patch = async () => "";

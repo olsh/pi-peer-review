@@ -250,6 +250,15 @@ export class Transcript {
 				}
 				break;
 			}
+			case "cleanup":
+				this.add(
+					"Cleanups",
+					`${event.status === "applied" ? "Applied" : "Skipped"} · ${event.summary}`,
+					{
+						role: "author",
+					},
+				);
+				break;
 			case "fixes":
 				for (const { id, status, evidence } of event.report.items)
 					this.add(

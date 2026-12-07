@@ -1112,6 +1112,132 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 			JSON.stringify(session.messages.at(-1)),
 			/Cancelled before handoff/,
 		);
+
+		// Start a separate clean push round to exercise optional cleanup on a bare remote.
+		await g("restore", "--staged", "--worktree", "--", "value");
+		await g("restore", "--staged", "--", ".gitattributes");
+		await g("config", "--unset", "diff.orderFile");
+		await Promise.all(
+			["scratch", ".gitattributes", ".diff-order"].map((name) =>
+				rm(join(work, name)),
+			),
+		);
+		assert.equal(await g("status", "--porcelain"), "");
+		await writeFile(
+			join(work, "cleanup-example.txt"),
+			"keep fixture row\nkeep fixture row\n",
+		);
+		await g("add", "cleanup-example.txt");
+		await g("commit", "-m", "Add duplicate fixture row");
+		const uncleaned = await g("rev-parse", "HEAD");
+		const cleanupPush = call("bash", {
+			command: "git push origin HEAD:refs/heads/cleaned",
+		});
+		const ensureUnpushed = async () => {
+			assert.equal(await git(remote, ["branch", "--list", "cleaned"]), "");
+		};
+		peer.setResponses([
+			verdict(),
+			(ctx) => {
+				assert.match(JSON.stringify(ctx), /Advisory simplification review/i);
+				return reply(
+					JSON.stringify({
+						suggestions: [
+							{
+								category: "unneeded-code",
+								title: "Drop the duplicate fixture row",
+								file: "cleanup-example.txt",
+								line: 2,
+								evidence:
+									"The first fixture row already contains the same value.",
+								change: "Keep the first fixture row only.",
+							},
+						],
+					}),
+				);
+			},
+			async (ctx) => {
+				await ensureUnpushed();
+				const text = JSON.stringify(ctx);
+				assert.match(text, /REVIEW_REQUEST/);
+				assert.match(text, /\+keep fixture row/);
+				assert.equal(text.match(/\+keep fixture row/g)?.length, 1);
+				assert.doesNotMatch(
+					text,
+					/CLEANUP_REQUEST|Drop the duplicate fixture row/,
+				);
+				return verdict();
+			},
+		]);
+		primary.setResponses([
+			cleanupPush,
+			exchange({}),
+			async (ctx) => {
+				await ensureUnpushed();
+				const text = JSON.stringify(ctx.messages.at(-1));
+				assert.match(text, /CLEANUP_REQUEST/);
+				assert.doesNotMatch(text, /may now run the original git push/);
+				return cleanupPush; // A premature retry is blocked while the review is active.
+			},
+			(ctx) => {
+				assert.match(
+					JSON.stringify(ctx.messages.at(-1)),
+					/Review already active/,
+				);
+				return call("bash", {
+					command:
+						"echo keep fixture row > cleanup-example.txt && git add cleanup-example.txt && git commit -m cleanup",
+				});
+			},
+			call("peer_review_validate", {
+				command:
+					'test "$(grep -cx "keep fixture row" cleanup-example.txt)" -eq 1',
+			}),
+			async (ctx) => {
+				assert.match(
+					JSON.stringify(ctx.messages.at(-1)),
+					/Submit CLEANUP_RESULT/,
+				);
+				return exchange(
+					message("CLEANUP_RESULT", 1, {
+						status: "applied",
+						head: await g("rev-parse", "HEAD"),
+						summary: "Removed the duplicate row.",
+						validation: "One fixture row remains",
+					}),
+				);
+			},
+			async (ctx) => {
+				await ensureUnpushed();
+				const text = JSON.stringify(ctx.messages.at(-1));
+				assert.match(text, /fresh correctness review/);
+				assert.doesNotMatch(text, /may now run the original git push/);
+				return exchange({});
+			},
+			(ctx) => {
+				assert.match(
+					JSON.stringify(ctx.messages.at(-1)),
+					/may now run the original git push/,
+				);
+				return cleanupPush;
+			},
+			reply("Pushed after cleanup and review."),
+		]);
+		const beforeCleanup = peer.state.callCount;
+		const beforeMessages = session.messages.length;
+		await session.prompt("Push and apply verified cleanups first");
+		const cleaned = await g("rev-parse", "HEAD");
+		assert.notEqual(
+			cleaned,
+			uncleaned,
+			JSON.stringify(session.messages.slice(beforeMessages)),
+		);
+		assert.equal(
+			await git(remote, ["rev-parse", "refs/heads/cleaned"]),
+			cleaned,
+		);
+		assert.equal(peer.state.callCount, beforeCleanup + 3);
+		assert.match(notifications.at(-1) ?? "", /Cleanups applied/);
 	} finally {
 		await session.extensionRunner.emit({
 			type: "session_shutdown",
