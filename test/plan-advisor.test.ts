@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -61,7 +61,7 @@ const names = (ctx: TranscriptContext) =>
 type Provider = ReturnType<typeof fauxProvider>;
 async function setup(
 	t: TestContext,
-	source: "standalone" | "package" = "standalone",
+	source: "standalone" | "package" | "upgrade" = "standalone",
 	advisorWindow?: number,
 ) {
 	const dir = await mkdtemp(join(tmpdir(), "pi-private-plan-"));
@@ -88,11 +88,18 @@ async function setup(
 	const runtime = await ModelRuntime.create({ refreshOnCreate: false });
 	runtime.registerNativeProvider(primary.provider);
 	runtime.registerNativeProvider(advisor.provider);
+	const legacySrc = join(dir, "legacy", "src");
+	if (source === "upgrade")
+		await cp(join(root, "src"), legacySrc, { recursive: true });
 	const settings = SettingsManager.inMemory({
 		retry: { enabled: false },
-		packages: source === "package" ? [root] : [],
+		packages: source === "standalone" ? [] : [root],
+		extensions:
+			source === "upgrade" ? [join(legacySrc, "plan-mode", "index.ts")] : [],
 	});
 	const sessionManager = SessionManager.inMemory(cwd);
+	if (source === "upgrade")
+		sessionManager.appendCustomEntry("plan-mode", { enabled: true });
 	let session: Awaited<ReturnType<typeof createAgentSession>>["session"];
 	const calls: { name: string; parent?: string; path: unknown }[] = [];
 	let extensionRuns = 0;
@@ -355,10 +362,31 @@ await test("installing the package exposes Plan Advisor settings without enablin
 		enabled: false,
 		model: f.model,
 	});
-	await f.session.prompt("/plan");
+	await f.resume(undefined, true);
 	await f.plan(reply(draft));
 	assert.equal(f.menus, 1);
 	assert.equal(f.advisor.state.callCount, 0);
+});
+
+await test("a separate standalone Plan Mode remains the sole active copy after a package upgrade", async (t) => {
+	const f = await setup(t, "upgrade");
+	const runner = f.session.extensionRunner;
+	assert.ok(runner.getCommand("peer-review"));
+	assert.ok(runner.getCommand("plan"));
+	assert.ok(runner.getCommand("plan-advisor-settings"));
+	await f.session.prompt("/plan");
+	assert.match(f.notifications.at(-1) ?? "", /Plan mode disabled/);
+	f.primary.setResponses([
+		useTool("read", { path: "AGENTS.md" }),
+		(ctx) => {
+			assert.match(JSON.stringify(ctx.messages.at(-1)), /WORKSPACE_GUIDANCE/);
+			return reply("Ordinary request completed.");
+		},
+	]);
+	await f.session.prompt("Read the instructions.");
+	await f.session.waitForIdle();
+	assert.equal(f.primary.state.callCount, 2);
+	assert.equal(f.menus, 0);
 });
 
 await test("settings have only toggle and model; legacy On keeps its model but cannot share tools", async (t) => {

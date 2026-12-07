@@ -38,7 +38,7 @@ New settings automatically share callable tools marked read-only by Pi, subject 
 
 ## Plan Mode and Plan Advisor
 
-[Plan Mode](src/plan-mode/README.md) loads with `pi-peer-review`; no separate install is needed. If you previously added `src/plan-mode/index.ts` to your Pi settings, remove that manual entry. If you use another Plan Mode extension, disable one copy to avoid conflicting `/plan` commands. You can disable the bundled entry with `pi config`.
+[Plan Mode](src/plan-mode/README.md) loads with `pi-peer-review`; no separate install is needed. If you previously added `src/plan-mode/index.ts` to your Pi settings, your standalone copy stays active until you remove that manual entry. Removing it also clears any duplicate `--plan` flag warning. If you use another Plan Mode extension, disable one copy to avoid conflicting `/plan` commands. You can disable the bundled entry with `pi config`.
 
 Automatic advisor feedback is off by default. Run `/plan-advisor-settings` to select a **Model**, then reopen it and set **Advisor → On**. Legacy settings retain their model and start Off. With the advisor On, the draft and permitted workspace evidence can be sent to that provider, including uncommitted content. Native inspection is automatic; Pi permissions still apply. The primary can use active Bash to draft the plan, but the advisor cannot.
 

@@ -142,7 +142,15 @@ function todoText(
 		: text;
 }
 
-export default function planModeExtension(pi: ExtensionAPI): void {
+export function registerPlanFlag(pi: ExtensionAPI) {
+	pi.registerFlag("plan", {
+		description: "Start in Plan Mode (draft before implementing)",
+		type: "boolean",
+		default: false,
+	});
+}
+
+export function installPlanMode(pi: ExtensionAPI) {
 	let planModeEnabled = false;
 	let executionMode = false;
 	let todoItems: TodoItem[] = [];
@@ -712,11 +720,6 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	pi.registerFlag("plan", {
-		description: "Start in Plan Mode (draft before implementing)",
-		type: "boolean",
-		default: false,
-	});
 	pi.registerMessageRenderer(finalPlanType, renderPlan);
 	pi.registerEntryRenderer<TodoItem[]>(
 		"plan-complete",
@@ -1341,12 +1344,6 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		}
 		updateStatus(ctx);
 	}
-	pi.on("session_start", async (_event, ctx) => {
-		const forcePlan = pi.getFlag("plan") === true;
-		restoreState(ctx, forcePlan);
-		await recoverSelection(ctx);
-		if (forcePlan) persistState();
-	});
 	pi.on("session_tree", async (_event, ctx) => {
 		restoreState(ctx);
 		await recoverSelection(ctx);
@@ -1355,4 +1352,16 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		clearPlanning();
 		await teardownDispatch(ctx);
 	});
+	return async (ctx: ExtensionContext) => {
+		const forcePlan = pi.getFlag("plan") === true;
+		restoreState(ctx, forcePlan);
+		await recoverSelection(ctx);
+		if (forcePlan) persistState();
+	};
+}
+
+export default function planModeExtension(pi: ExtensionAPI) {
+	registerPlanFlag(pi);
+	const start = installPlanMode(pi);
+	pi.on("session_start", (_event, ctx) => start(ctx));
 }

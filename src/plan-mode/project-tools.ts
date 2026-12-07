@@ -18,13 +18,15 @@ export const handoffTool = "plan_advisor_inspect";
 export const batchTool = "plan_batch";
 const fileTools = new Set(["read", "grep", "find", "ls"]);
 export const supportedInspection = [...fileTools, gitTool, batchTool];
-const ownSource = realpathSync(
-	fileURLToPath(new URL("./index.ts", import.meta.url)),
+const ownSources = new Set(
+	["./index.ts", "./bundled.ts"].map((file) =>
+		realpathSync(fileURLToPath(new URL(file, import.meta.url))),
+	),
 );
 
 export function fromPlanMode(tool: ToolInfo) {
 	try {
-		return realpathSync(tool.sourceInfo.path) === ownSource;
+		return ownSources.has(realpathSync(tool.sourceInfo.path));
 	} catch {
 		return false;
 	}
