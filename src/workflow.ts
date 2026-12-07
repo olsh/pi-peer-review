@@ -284,6 +284,14 @@ export class Workflow {
 			),
 		);
 	}
+	private testedCommit(scope: Scope, head: string) {
+		const validated = this.validated;
+		return validated?.tip === scope.tip &&
+			head === scope.tip &&
+			scope.tip !== this.scope?.tip
+			? validated
+			: undefined;
+	}
 	private async finishCleanup(value: unknown) {
 		let report: ReturnType<typeof cleanupResult>;
 		try {
@@ -301,13 +309,12 @@ export class Workflow {
 		}
 		const scope = await this.host.snapshot("fix");
 		this.host.signal.throwIfAborted();
+		const tested = this.testedCommit(scope, report.head);
 		check(
-			this.validated?.tip === scope.tip &&
-				report.head === scope.tip &&
-				scope.tip !== this.scope?.tip,
+			tested,
 			"Missing tested cleanup commit or Git scope changed after cleanup validation",
 		);
-		this.validations.push(`${this.validated.command}: ${report.validation}`);
+		this.validations.push(`${tested.command}: ${report.validation}`);
 		this.cleanup = { status: report.status, summary: report.summary };
 		this.host.note({ type: "cleanup", report });
 		this.scope = scope;
@@ -377,16 +384,15 @@ export class Workflow {
 				const f = confirmed.find((f) => f.id === row.id);
 				if (f && row.status === "failed") f.fix = "failed";
 			}
+			const tested = this.testedCommit(scope, report.head);
 			check(
 				report.passed &&
-					this.validated?.tip === scope.tip &&
-					report.head === scope.tip &&
-					scope.tip !== this.scope?.tip &&
+					tested &&
 					report.items.every((f) => f.status === "fixed"),
 				"Missing tested fix commit, unsuccessful validation, or failed remediation",
 			);
 			for (const f of confirmed) f.fix = "fixed";
-			this.validations.push(`${this.validated.command}: ${report.validation}`);
+			this.validations.push(`${tested.command}: ${report.validation}`);
 			this.scope = scope;
 			return this.done();
 		}

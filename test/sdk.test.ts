@@ -1160,8 +1160,7 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 				await ensureUnpushed();
 				const text = JSON.stringify(ctx);
 				assert.match(text, /REVIEW_REQUEST/);
-				assert.match(text, /\+keep fixture row/);
-				assert.equal(text.match(/\+keep fixture row/g)?.length, 1);
+				assert.equal(text.match(/\+keep fixture row/g)?.length, 1, text);
 				assert.doesNotMatch(
 					text,
 					/CLEANUP_REQUEST|Drop the duplicate fixture row/,

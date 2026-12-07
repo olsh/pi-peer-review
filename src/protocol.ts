@@ -109,18 +109,21 @@ export const message = (
 	round: number,
 	payload: unknown,
 ) => ({ version: 1, type, round, payload });
+function replyPayload(value: unknown, type: MessageType, round: number) {
+	const v = obj(value);
+	check(
+		v.version === 1 && v.type === type && v.round === round,
+		`Expected v1 ${type} round ${round}`,
+	);
+	return obj(v.payload);
+}
 function rows(
 	value: unknown,
 	type: MessageType,
 	round: number,
 	expected: Finding[],
 ) {
-	const v = obj(value);
-	check(
-		v.version === 1 && v.type === type && v.round === round,
-		`Expected v1 ${type} round ${round}`,
-	);
-	const p = obj(v.payload);
+	const p = replyPayload(value, type, round);
 	check(Array.isArray(p.items), "Missing payload.items");
 	const ids = new Set(expected.map((f) => f.id));
 	const items = p.items.map((item) => {
@@ -200,12 +203,7 @@ export function fixes(value: unknown, r: number, confirmed: Finding[]) {
 	};
 }
 export function cleanupResult(value: unknown, round: number) {
-	const v = obj(value);
-	check(
-		v.version === 1 && v.type === "CLEANUP_RESULT" && v.round === round,
-		`Expected v1 CLEANUP_RESULT round ${round}`,
-	);
-	const p = obj(v.payload);
+	const p = replyPayload(value, "CLEANUP_RESULT", round);
 	const { status } = p;
 	check(status === "skipped" || status === "applied", "Invalid cleanup status");
 	const summary = string(p.summary);
