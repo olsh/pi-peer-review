@@ -51,8 +51,9 @@ import {
 import {
 	completedSteps,
 	CompletionScanner,
-	extractPlan,
 	markCompletedSteps,
+	parsePlanBlock,
+	type Plan,
 	type TodoItem,
 } from "./utils.ts";
 
@@ -81,7 +82,6 @@ const batchParameters = Type.Object({
 	),
 });
 
-type Plan = NonNullable<ReturnType<typeof extractPlan>>;
 type Resources = Pick<BuildSystemPromptOptions, "contextFiles" | "skills">;
 type Inspection = {
 	batches: Set<string>;
@@ -365,12 +365,13 @@ export function installPlanMode(pi: ExtensionAPI) {
 			flow.result = { error: `${reason} No plan was published.` };
 			return localResult(flow);
 		};
-		const invalid = () =>
-			fail(
-				revising
-					? "No valid revision after advisor feedback."
-					: "The planner returned an invalid plan draft.",
-			);
+		const invalid = (reason: string) => {
+			// Only report local validation diagnostics, never private reply text.
+			const summary = revising
+				? "No valid revision after advisor feedback."
+				: "The planner returned an invalid plan draft.";
+			return fail(`${summary} ${reason}`);
+		};
 		const request = revising ? "Plan revision request" : "Plan draft request";
 		try {
 			const { model, thinking } = primary;
@@ -464,23 +465,23 @@ export function installPlanMode(pi: ExtensionAPI) {
 				flow.readiness = "inspect";
 				return "bridge";
 			}
-			if (response.stopReason !== "stop" || calls.length) return invalid();
+			if (calls.length)
+				return invalid(
+					"The reply contained tool calls where text was required.",
+				);
+			if (response.stopReason !== "stop")
+				return invalid("The provider reported tool use without a tool call.");
 			let raw: string;
 			try {
 				raw = planningText(response);
 			} catch {
-				return invalid();
+				return invalid("The reply contained unsupported control characters.");
 			}
-			const plan = extractPlan(raw);
-			if (revising) {
-				if (!plan) return invalid();
-				flow.result = {
-					plan,
-					before: flow.draft?.text,
-					status:
-						"Plan mode — revised after advisor feedback (not re-reviewed)",
-				};
-			} else if (!plan) {
+			if (!raw) return invalid("The reply contained no visible text.");
+			const parsed = parsePlanBlock(raw);
+			if ("error" in parsed) {
+				if (revising || !raw.startsWith("Question:"))
+					return invalid(parsed.error);
 				const prefix = /^Question:[ \t]+/u.exec(raw)?.[0];
 				const question = prefix ? raw.slice(prefix.length) : "";
 				if (
@@ -488,10 +489,17 @@ export function installPlanMode(pi: ExtensionAPI) {
 					!question.endsWith("?") ||
 					/[\r\n]/u.test(question)
 				)
-					return invalid();
+					return invalid("Expected one line in the form Question: …?");
 				flow.result = { question };
+			} else if (revising) {
+				flow.result = {
+					plan: parsed.plan,
+					before: flow.draft?.text,
+					status:
+						"Plan mode — revised after advisor feedback (not re-reviewed)",
+				};
 			} else {
-				flow.draft = plan;
+				flow.draft = parsed.plan;
 				flow.bridgeId = bridgeId;
 				flow.readiness = "advisor";
 				return "bridge";

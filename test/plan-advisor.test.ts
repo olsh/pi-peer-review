@@ -1000,14 +1000,43 @@ await test("invalid, failed, interrupted and truncated drafts warn without expos
 	await f.enable();
 	await f.session.prompt("/plan");
 	const privatePlan = "Plan:\n1. PRIVATE_DRAFT_TEXT";
+	const invalid = "The planner returned an invalid plan draft.";
 	const cases = [
 		[
 			reply("PRIVATE_DRAFT_TEXT (not a plan)"),
-			"The planner returned an invalid plan draft.",
+			`${invalid} Expected a standalone Plan: heading outside a code block.`,
+		],
+		[
+			reply("Plan:\n- PRIVATE_DRAFT_TEXT"),
+			`${invalid} Expected a top-level numbered step after the plan heading and optional metadata.`,
+		],
+		[
+			reply(`${privatePlan}\n1. PRIVATE_DRAFT_TEXT`),
+			`${invalid} Two steps have the same number.`,
+		],
+		[
+			reply("Plan:\n0. PRIVATE_DRAFT_TEXT"),
+			`${invalid} A step is numbered zero.`,
+		],
+		[
+			reply(`${privatePlan}\n\n- PRIVATE_DRAFT_TEXT\n2. PRIVATE_DRAFT_TEXT`),
+			`${invalid} The numbered list has an ambiguous break between steps.`,
+		],
+		[
+			reply("Question: PRIVATE_DRAFT_TEXT\nWhat now?"),
+			`${invalid} Expected one line in the form Question: …?`,
+		],
+		[
+			reply(fauxThinking("PRIVATE_DRAFT_THINKING")),
+			`${invalid} The reply contained no visible text.`,
 		],
 		[
 			reply(`${privatePlan}\u001b[0m`),
-			"The planner returned an invalid plan draft.",
+			`${invalid} The reply contained unsupported control characters.`,
+		],
+		[
+			reply(privatePlan, { stopReason: "toolUse" }),
+			`${invalid} The provider reported tool use without a tool call.`,
 		],
 		[
 			reply(privatePlan, {
@@ -1037,7 +1066,7 @@ await test("invalid, failed, interrupted and truncated drafts warn without expos
 			f.publicEvents,
 			f.session.sessionManager.getBranch(),
 		]),
-		/PRIVATE_DRAFT_TEXT|PRIVATE_PROVIDER_ERROR|plan-final/,
+		/PRIVATE_DRAFT_TEXT|PRIVATE_DRAFT_THINKING|PRIVATE_PROVIDER_ERROR|plan-final/,
 	);
 });
 
@@ -1050,7 +1079,10 @@ await test("failed advisor or invalid revision leaves nothing to execute or repl
 	assert.match(f.notifications.at(-1) ?? "", /Advisor unavailable/);
 	f.advisor.setResponses([approve(concern)]);
 	await f.plan(reply(draft), reply("INVALID_PRIVATE_REVISION"));
-	assert.match(f.notifications.at(-1) ?? "", /No valid revision/);
+	assert.equal(
+		f.notifications.at(-1),
+		"No valid revision after advisor feedback. Expected a standalone Plan: heading outside a code block. No plan was published.",
+	);
 	f.advisor.setResponses([approve(concern)]);
 	await f.plan(
 		reply(draft),
@@ -1512,6 +1544,10 @@ await test(
 		for (const [mode, warning] of [
 			["print-fail", "Plan Advisor unavailable. No plan was published."],
 			["print-draft-fail", "Plan draft request failed. No plan was published."],
+			[
+				"print-draft-invalid",
+				"The planner returned an invalid plan draft. Expected a standalone Plan: heading outside a code block. No plan was published.",
+			],
 		]) {
 			await assert.rejects(run(mode), (error: unknown) => {
 				const failed = error as {

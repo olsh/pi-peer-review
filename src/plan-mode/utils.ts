@@ -6,6 +6,11 @@ export interface TodoItem {
 	completed: boolean;
 }
 
+export interface Plan {
+	text: string;
+	steps: TodoItem[];
+}
+
 const planHeading =
 	/^[ \t]{0,3}(?:#{1,6}[ \t]+)?(?:\*\*)?Plan:(?:\*\*)?[ \t]*$/i;
 const stepLine = /^([ \t]*)(\d{1,9})[.)]([ \t]+)(\S.*)$/;
@@ -38,18 +43,27 @@ function* proseLines(lines: readonly string[]) {
 	for (let i = 0; i < lines.length; i++) if (isProse(lines[i])) yield i;
 }
 
-function parsePlanBlock(message: string) {
+/** Parse a plan; diagnostics must not quote the private reply. */
+export function parsePlanBlock(
+	message: string,
+): { plan: Plan; starts: number[] } | { error: string } {
 	const lines = message.split(/\r?\n/);
 	const prose = new Set(proseLines(lines));
 	let heading = -1;
 	for (const i of prose) if (planHeading.test(lines[i])) heading = i;
-	if (heading < 0) return;
+	if (heading < 0)
+		return {
+			error: "Expected a standalone Plan: heading outside a code block.",
+		};
 
 	let i = heading + 1;
 	while (i < lines.length && (!lines[i].trim() || metadata.test(lines[i]))) i++;
 	const first = stepLine.exec(lines[i] ?? "");
 	if (!first || !prose.has(i) || first[1].length > 3 || first[1].includes("\t"))
-		return;
+		return {
+			error:
+				"Expected a top-level numbered step after the plan heading and optional metadata.",
+		};
 	const baseIndent = first[1].length;
 	const steps: TodoItem[] = [];
 	const starts: number[] = [];
@@ -107,31 +121,38 @@ function parsePlanBlock(message: string) {
 				if (sectionHeading.test(lines[j]) || thematicBreak.test(lines[j]))
 					break;
 				const next = stepLine.exec(lines[j]);
-				if (next && next[1].length <= baseIndent) return;
+				if (next && next[1].length <= baseIndent)
+					return {
+						error: "The numbered list has an ambiguous break between steps.",
+					};
 			}
 			break;
 		}
 		separated = false;
 		nestedIndent = undefined;
 		const step = Number(match[2]);
-		if (step === 0 || seen.has(step)) return;
+		if (step === 0) return { error: "A step is numbered zero." };
+		if (seen.has(step)) return { error: "Two steps have the same number." };
 		seen.add(step);
 		bodyIndent = baseIndent + match[2].length + 1 + match[3].length;
 		steps.push({ step, text: match[4].trim(), completed: false });
 		starts.push(i - heading);
 	}
-	return { text: lines.slice(heading, i).join("\n").trim(), steps, starts };
+	return {
+		plan: { text: lines.slice(heading, i).join("\n").trim(), steps },
+		starts,
+	};
 }
 
 export function extractPlan(message: string) {
 	const parsed = parsePlanBlock(message);
-	return parsed && { text: parsed.text, steps: parsed.steps };
+	return "plan" in parsed ? parsed.plan : undefined;
 }
 
 /** Split an accepted plan using the same top-level item boundaries as progress tracking. */
 export function planSourceBlocks(text: string): string[] | undefined {
 	const parsed = parsePlanBlock(text);
-	if (parsed?.text !== text) return;
+	if ("error" in parsed || parsed.plan.text !== text) return;
 	const lines = text.split("\n");
 	return [0, ...parsed.starts].map((start, i) =>
 		lines.slice(start, parsed.starts[i]).join("\n"),

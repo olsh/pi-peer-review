@@ -38,6 +38,8 @@ if (mode === "print-draft-fail") {
 			errorMessage: "PRIVATE_RPC_PROVIDER_ERROR",
 		}),
 	]);
+} else if (mode === "print-draft-invalid") {
+	primary.setResponses([fauxAssistantMessage("PRIVATE_RPC_INVALID_DRAFT")]);
 } else {
 	primary.setResponses([
 		draft,
