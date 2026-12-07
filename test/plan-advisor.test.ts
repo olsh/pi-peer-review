@@ -1815,6 +1815,35 @@ await test("nested plan headings do not replace a standalone plan or promote its
 	assert.equal(extractPlan(`${text}\n\n  ${final}`)?.text, final);
 });
 
+await test("wrapped steps and fence-led list items keep their nested headings", () => {
+	const text =
+		"Plan:\n1. Back up the data\nbefore migrating.\n\n   ## Plan\n   1. Example substep";
+	assert.deepEqual(extractPlan(text), {
+		text,
+		steps: [
+			{ step: 1, text: "Back up the data before migrating.", completed: false },
+		],
+	});
+	const fenceLed =
+		"- ~~~text\n  example\n  ~~~\n\n  ## Plan\n  1. Example substep";
+	assert.equal(extractPlan(fenceLed), undefined);
+	assert.equal(
+		extractPlan(`${fenceLed}\n\n## Plan\n1. Build`)?.text,
+		"## Plan\n1. Build",
+	);
+});
+
+await test("commented plan headings are ignored and rules do not open lists", () => {
+	const text = "Plan:\n1. Build";
+	const comment = "<!--\n## Plan\n1. Example only\n-->";
+	assert.equal(extractPlan(comment), undefined);
+	assert.equal(extractPlan(`${text}\n\n${comment}`)?.text, text);
+	assert.equal(
+		extractPlan("- - -\n\n  Plan:\n  1. Build")?.text,
+		"Plan:\n  1. Build",
+	);
+});
+
 await test("streamed completion markers respect line endings and fences across chunks", () => {
 	const scanner = new CompletionScanner();
 	assert.deepEqual(scanner.push("[DONE:9]"), []);

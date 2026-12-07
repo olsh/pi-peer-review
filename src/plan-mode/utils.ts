@@ -25,49 +25,94 @@ const thematicBreak =
 	/^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
 const otherBlock = /^ {0,3}(?:[-+*][ \t]+|>|`{3,}|~{3,}|<\w|<!|<\/)/;
 
-function proseLineFilter() {
+function fenceLineScanner() {
 	let delimiter: string | undefined;
 	return (line: string) => {
 		const marker = fence.exec(line);
-		if (!marker) return !delimiter;
-		if (!delimiter) delimiter = marker[2];
-		else if (
+		if (!marker) return delimiter ? "code" : "prose";
+		if (!delimiter) {
+			delimiter = marker[2];
+			return "opening-fence";
+		}
+		if (
 			!marker[1].trim() &&
 			marker[2].startsWith(delimiter) &&
 			!marker[3].trim()
 		)
 			delimiter = undefined;
-		return false;
+		return "code";
 	};
 }
 
 function* proseLines(lines: readonly string[]) {
-	const isProse = proseLineFilter();
-	for (let i = 0; i < lines.length; i++) if (isProse(lines[i])) yield i;
+	const scanFence = fenceLineScanner();
+	for (let i = 0; i < lines.length; i++)
+		if (scanFence(lines[i]) === "prose") yield i;
+}
+
+// Plan headings cannot come from HTML comments. Progress markers intentionally can.
+function planLineScanner() {
+	const scanFence = fenceLineScanner();
+	let inComment = false;
+	return (line: string) => {
+		if (inComment) {
+			inComment = !line.includes("-->");
+			return "comment";
+		}
+		const kind = scanFence(line);
+		if (kind === "prose" && /^[ \t]*<!--/.test(line)) {
+			inComment = !line.includes("-->");
+			return "comment";
+		}
+		return kind;
+	};
 }
 
 function isPlanHeading(line: string): boolean {
 	return planLabel.test(line) || markdownPlanHeading.test(line);
 }
 
-function findPlanHeading(lines: readonly string[], prose: ReadonlySet<number>) {
+function scanPlan(lines: readonly string[]) {
+	const scanLine = planLineScanner();
+	const prose = new Set<number>();
 	let heading = -1;
 	let listBodyIndent = Infinity;
+	let canWrap = false;
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i];
-		// A blank line does not end a list item. Headers indented to its
-		// content column are part of that item, not standalone plan headings.
-		if (
-			!line.trim() ||
-			(line.match(/^[ \t]*/)?.[0].length ?? 0) >= listBodyIndent
-		)
+		const kind = scanLine(line);
+		if (kind === "prose") prose.add(i);
+		if (!line.trim()) {
+			canWrap = false;
 			continue;
-		listBodyIndent = Infinity;
-		if (!prose.has(i)) continue;
-		if (isPlanHeading(line)) heading = i;
-		listBodyIndent = listItemPrefix.exec(line)?.[0].length ?? Infinity;
+		}
+		const item =
+			(kind === "prose" || kind === "opening-fence") &&
+			!thematicBreak.test(line)
+				? listItemPrefix.exec(line)?.[0]
+				: undefined;
+		const content = line.slice(item?.length ?? 0).trimStart();
+		const isParagraph =
+			kind === "prose" &&
+			!isPlanHeading(content) &&
+			!sectionHeading.test(content) &&
+			!thematicBreak.test(content) &&
+			!otherBlock.test(content);
+		const leading = /^[ \t]*/.exec(line)?.[0] ?? "";
+		const indent = leading.includes("\t")
+			? Math.max(4, leading.length)
+			: leading.length;
+		// Indented list children and lazy paragraph continuation lines do not
+		// make a nested heading eligible to start a standalone plan.
+		if (indent >= listBodyIndent || (canWrap && !item && isParagraph)) {
+			canWrap = isParagraph;
+			continue;
+		}
+		listBodyIndent = item?.length ?? Infinity;
+		canWrap = !!item && isParagraph;
+		if (kind === "prose" && isPlanHeading(line)) heading = i;
 	}
-	return heading;
+	return { heading, prose };
 }
 
 /** Parse a plan; diagnostics must not quote the private reply. */
@@ -75,8 +120,7 @@ export function parsePlanBlock(
 	message: string,
 ): { plan: Plan; starts: number[] } | { error: string } {
 	const lines = message.split(/\r?\n/);
-	const prose = new Set(proseLines(lines));
-	const heading = findPlanHeading(lines, prose);
+	const { heading, prose } = scanPlan(lines);
 	if (heading < 0)
 		return {
 			error: "Expected a standalone Plan: heading outside a code block.",
@@ -206,7 +250,7 @@ export function completedSteps(text: string): Set<number> {
 
 /** Read only newly completed lines and preserve Markdown fence state across chunks. */
 export class CompletionScanner {
-	private isProse = proseLineFilter();
+	private scanFence = fenceLineScanner();
 	private partial = "";
 
 	push(delta: string): number[] {
@@ -216,7 +260,7 @@ export class CompletionScanner {
 		const steps: number[] = [];
 		for (const raw of lines) {
 			const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-			if (!this.isProse(line)) continue;
+			if (this.scanFence(line) !== "prose") continue;
 			const step = completionMarker(line);
 			if (step !== undefined) steps.push(step);
 		}
