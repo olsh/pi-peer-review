@@ -1281,22 +1281,25 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 		assert.match(notifications.at(-1) ?? "", /Cleanups applied/);
 		assert.equal(await g("status", "--porcelain"), status);
 
+		const approveWithoutPushing = async (pushCall: ReturnType<typeof call>) => {
+			peer.setResponses([verdict(), noSuggestions]);
+			primary.setResponses([
+				pushCall,
+				exchange({}),
+				(ctx) => {
+					assert.match(
+						JSON.stringify(ctx.messages.at(-1)),
+						/may now run the original git push/,
+					);
+					return reply("Ready, but not pushing yet.");
+				},
+			]);
+			await session.prompt("Start pre-push review but stop after approval");
+		};
 		const revokedPush = call("bash", {
 			command: "git push origin HEAD:refs/heads/revoked",
 		});
-		peer.setResponses([verdict(), noSuggestions]);
-		primary.setResponses([
-			revokedPush,
-			exchange({}),
-			(ctx) => {
-				assert.match(
-					JSON.stringify(ctx.messages.at(-1)),
-					/may now run the original git push/,
-				);
-				return reply("Ready, but not pushing yet.");
-			},
-		]);
-		await session.prompt("Start pre-push review but stop after approval");
+		await approveWithoutPushing(revokedPush);
 		peer.setResponses([
 			reply("", { stopReason: "error", errorMessage: "Fixture review failed" }),
 		]);
@@ -1326,6 +1329,101 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 			await git(remote, ["rev-parse", "refs/heads/revoked"]),
 			cleaned,
 		);
+
+		await approveWithoutPushing(revokedPush);
+		let discoveryStarted!: () => void;
+		let resumeDiscovery!: () => void;
+		const startedDiscovery = new Promise<void>((resolve) => {
+			discoveryStarted = resolve;
+		});
+		const resumeLookup = new Promise<void>((resolve) => {
+			resumeDiscovery = resolve;
+		});
+		const pauseCheckout = t.mock.method(
+			fs,
+			"realpath",
+			async (...args: Parameters<typeof fs.realpath>) => {
+				if (
+					String(args[0]).replaceAll("\\", "/") === work.replaceAll("\\", "/")
+				) {
+					discoveryStarted();
+					await resumeLookup;
+				}
+				return nativeRealpath(...args);
+			},
+		);
+		syncBuiltinESMExports();
+		primary.setResponses([
+			call("peer_review", {}),
+			reply("Stopped during setup."),
+		]);
+		const lookupRun = session.prompt(
+			"Reassess again, then cancel during checkout discovery",
+		);
+		try {
+			await Promise.race([
+				startedDiscovery,
+				lookupRun.then(() => assert.fail("Checkout lookup was not paused")),
+			]);
+			await session.prompt("/peer-review-stop");
+		} finally {
+			resumeDiscovery();
+			await lookupRun.finally(() => {
+				pauseCheckout.mock.restore();
+				syncBuiltinESMExports();
+			});
+		}
+		assert.match(notifications.at(-1) ?? "", /Cancelled by operator/);
+		primary.setResponses([
+			revokedPush,
+			(ctx) => {
+				assert.match(
+					JSON.stringify(ctx.messages.at(-1)),
+					/Push deferred for peer review/,
+				);
+				return exchange({});
+			},
+			revokedPush,
+			reply("Approved again and pushed."),
+		]);
+		peer.setResponses([verdict()]);
+		await session.prompt("Verify cancellation revoked the old approval");
+
+		const disabledPush = call("bash", {
+			command: "git push origin HEAD:refs/heads/disabled",
+		});
+		await approveWithoutPushing(disabledPush);
+		await save(home, {
+			...defaults,
+			triggers: { beforePush: false },
+			reviewer: { provider: "reviewer", model: "test", thinkingLevel: "off" },
+		});
+		primary.setResponses([
+			disabledPush,
+			reply("Pushed while review was disabled."),
+		]);
+		await session.prompt("Push with the trigger disabled");
+		assert.equal(
+			await git(remote, ["rev-parse", "refs/heads/disabled"]),
+			cleaned,
+		);
+		await configure("test");
+		primary.setResponses([
+			disabledPush,
+			(ctx) => {
+				assert.match(
+					JSON.stringify(ctx.messages.at(-1)),
+					/Push deferred for peer review/,
+				);
+				return exchange({});
+			},
+			disabledPush,
+			reply("Pushed with review enabled again."),
+		]);
+		peer.setResponses([verdict()]);
+		const beforeReenabled = peer.state.callCount;
+		await session.prompt("Verify re-enabling requires fresh review");
+		assert.equal(peer.state.callCount, beforeReenabled + 1);
 	} finally {
 		await session.extensionRunner.emit({
 			type: "session_shutdown",

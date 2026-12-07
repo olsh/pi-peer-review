@@ -272,7 +272,7 @@ export class Workflow {
 				message("CLEANUP_REQUEST", this.round, {
 					suggestions,
 					task: [
-						"Independently verify each suggestion. Apply the small, reasonable cleanups you can substantiate as preserving application behavior and meaningful test coverage. Skip uncertain, risky, or unrelated changes. Do not overwrite, stage, or commit unrelated local edits. Skip a cleanup if you cannot isolate it from existing edits.",
+						"Independently verify each suggestion. Apply the small, reasonable cleanups you can substantiate as preserving application behavior and meaningful test coverage. Skip uncertain, risky, or unrelated changes. Do not overwrite or stage unrelated local edits. Leave paths with pre-existing local changes out of cleanup commits.",
 						"If applying any, make an additive cleanup commit (no amend/rebase), then run peer_review_validate with appropriate tests in the current checkout. Do not push. In summary, explain what you applied or skipped and why. If validation fails, stop and report; do not claim a successful cleanup.",
 						`Call peer_review_exchange with reply={version:1,type:"CLEANUP_RESULT",round:${this.round},payload:{status:"applied",summary:"...",head:"<full tested commit>",validation:"results"}} or payload:{status:"skipped",summary:"why none were safe or worthwhile"} if you made no cleanup commit.`,
 					].join(" "),
@@ -437,7 +437,7 @@ export class Workflow {
 				message("FIX_REQUEST", this.round, {
 					items: todo,
 					debate: answer,
-					task: `Fix every confirmed defect, regardless of priority. Use the smallest fix supported by the evidence; confirming a defect does not endorse the reviewer's proposed remedy or speculative extensions. Commit only the fixes as new commits (no amend/rebase); leave unrelated local edits and staged changes alone. If you cannot isolate a fix from existing changes, report the blocker instead of overwriting or committing those changes. Do not push. Run peer_review_validate with appropriate tests in the current checkout. Then call peer_review_exchange with reply={version:1,type:"FIX_RESULT",round:${this.round},payload:{items:[{id,status:"fixed"|"failed",evidence:"..."}],head:"<full tested commit>",passed:true|false,validation:"results"}}.`,
+					task: `Fix every confirmed defect, regardless of priority. Use the smallest fix supported by the evidence; confirming a defect does not endorse the reviewer's proposed remedy or speculative extensions. Commit only the fixes as new commits (no amend/rebase); leave unrelated local edits and staged changes alone. Leave paths with pre-existing local changes out of review commits; report a blocker if a fix needs those paths. Do not push. Run peer_review_validate with appropriate tests in the current checkout. Then call peer_review_exchange with reply={version:1,type:"FIX_RESULT",round:${this.round},payload:{items:[{id,status:"fixed"|"failed",evidence:"..."}],head:"<full tested commit>",passed:true|false,validation:"results"}}.`,
 				}),
 			),
 		);

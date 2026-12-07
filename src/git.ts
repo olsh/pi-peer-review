@@ -513,30 +513,47 @@ const pathListOptions = [
 	"--no-ext-diff",
 	"--no-textconv",
 ];
-export async function stagedPaths(scope: Scope, signal?: AbortSignal) {
+export async function localChangePaths(scope: Scope, signal?: AbortSignal) {
+	const output = await localGit(
+		scope.root,
+		[
+			"status",
+			"--porcelain=v1",
+			"-z",
+			"--no-renames",
+			"--untracked-files=all",
+			"--ignore-submodules=dirty",
+		],
+		signal,
+		false,
+		{ GIT_OPTIONAL_LOCKS: "0" },
+	);
+	// Each NUL-terminated row has a fixed `XY ` status prefix; no filename quoting or rename pairs.
 	return new Set(
-		(
-			await localGit(
-				scope.root,
-				["diff", "--cached", ...pathListOptions, scope.tip, "--"],
-				signal,
-			)
-		)
+		output
 			.split("\0")
-			.filter(Boolean),
+			.filter(Boolean)
+			.map((row) => row.slice(3)),
 	);
 }
-export async function touchedStagedPaths(
+export async function touchesLocalPaths(
 	before: Scope,
 	tip: string,
 	protectedPaths: ReadonlySet<string>,
 	signal?: AbortSignal,
 ) {
 	if (!protectedPaths.size || before.tip === tip) return false;
-	// Inspect each outgoing commit: a revert does not remove a staged file from history.
+	// Inspect each outgoing commit: a revert does not remove a local file from history.
 	const output = await localGit(
 		before.root,
-		["log", "--format=", ...pathListOptions, `${before.tip}..${tip}`, "--"],
+		[
+			"log",
+			"--no-show-signature",
+			"--format=",
+			...pathListOptions,
+			`${before.tip}..${tip}`,
+			"--",
+		],
 		signal,
 	);
 	return output.split("\0").some((name) => protectedPaths.has(name));

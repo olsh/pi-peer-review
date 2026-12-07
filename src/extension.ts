@@ -11,6 +11,7 @@ import {
 	diff,
 	localGit as git,
 	gitOperationInProgress,
+	localChangePaths,
 	hasCompoundPush,
 	intercept,
 	lock,
@@ -22,8 +23,7 @@ import {
 	scope,
 	scopeStats,
 	simplificationDiff,
-	stagedPaths,
-	touchedStagedPaths,
+	touchesLocalPaths,
 	type Intent,
 	type Scope,
 } from "./git.ts";
@@ -185,8 +185,10 @@ export default function extension(pi: ExtensionAPI) {
 		run = r;
 		const signal = r.controller.signal;
 		try {
+			// Finish finding the affected approval even if setup is cancelled mid-lookup.
 			if (!r.checkout && approvedTargets.size)
-				r.checkout = await branchCheckout(ctx.cwd, signal);
+				r.checkout = await branchCheckout(ctx.cwd);
+			signal.throwIfAborted();
 			const cfg = await load(getAgentDir());
 			check(cfg, "Select a reviewer in /peer-review-settings first");
 			signal.throwIfAborted();
@@ -222,7 +224,7 @@ export default function extension(pi: ExtensionAPI) {
 					"Review scope or Git state changed",
 				);
 				if (mode === "before-fix")
-					protectedPaths = await stagedPaths(now, signal);
+					protectedPaths = await localChangePaths(now, signal);
 				if (allowFix && now.tip !== previous.tip) {
 					await git(
 						now.root,
@@ -238,13 +240,13 @@ export default function extension(pi: ExtensionAPI) {
 						"Merge commits during remediation unsupported",
 					);
 					check(
-						!(await touchedStagedPaths(
+						!(await touchesLocalPaths(
 							previous,
 							now.tip,
 							protectedPaths,
 							signal,
 						)),
-						"A review commit includes a path that was already staged. Review cannot approve this push.",
+						"A review commit touches a path with pre-existing local edits. Review cannot approve this push.",
 					);
 				}
 				return now;
@@ -256,7 +258,7 @@ export default function extension(pi: ExtensionAPI) {
 					? async (s) => {
 							if (await gitOperationInProgress(s.root, signal))
 								return "A Git operation is in progress; local changes were left alone.";
-							protectedPaths = await stagedPaths(s, signal);
+							protectedPaths = await localChangePaths(s, signal);
 						}
 					: undefined,
 				async create(s: Scope, purpose) {
@@ -428,7 +430,10 @@ export default function extension(pi: ExtensionAPI) {
 		try {
 			const cfg = await load(getAgentDir());
 			signal.throwIfAborted();
-			if (cfg?.triggers.beforePush === false) return;
+			if (cfg?.triggers.beforePush === false) {
+				approvedTargets.clear();
+				return;
+			}
 			if (intent === "unsupported")
 				return {
 					block: true,
