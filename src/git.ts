@@ -89,17 +89,54 @@ const directPush =
 /** Recognize direct pushes at common shell command boundaries, not shell programs in general. */
 export function hasCompoundPush(command: string, shell: "bash" | "powershell") {
 	const text = command.trim();
-	const syntax =
-		shell === "powershell"
-			? /<#[\s\S]*?#>|@'\r?\n[\s\S]*?^'@|@"\r?\n[\s\S]*?^"@|'(?:''|[^'])*'|"(?:`[\s\S]|[^"`])*"|`(?:\r?\n|[\s\S])|(?<![^\s;&|()])#[^\r\n]*|[;&|()\n]/gm
-			: /'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\(?:\r?\n|[\s\S])|(?<![^\s;&|()])#[^\r\n]*|(?<!<)<<(-?)[ \t]*(['"]?)([\w-]+)\2|[;&|()\n]/g;
+	const bash = shell === "bash";
+	const syntax = bash
+		? /'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\(?:\r?\n|[\s\S])|(?<![^\s;&|()])#[^\r\n]*|(?<!<)<<(-?)[ \t]*(?:'([^'\r\n]*)'|"([^"\r\n]*)"|([\w.-]+))|[<>]&|&>>?|=\(|\(\(|(?<![^\s;&|()])[{}](?=$|[\s;&|()])|[;&|()\n]/g
+		: /<#[\s\S]*?#>|@'\r?\n[\s\S]*?^'@|@"\r?\n[\s\S]*?^"@|'(?:''|[^'])*'|"(?:`[\s\S]|[^"`])*"|`(?:\r?\n|[\s\S])|(?<![^\s;&|()])#[^\r\n]*|>&|(?<![^\s;&|()])[{}]|[;&|()\n]/gm;
+	const continuation = bash ? /\\\r?\n/g : /`\r?\n/g;
 	const heredocs: { delimiter: string; stripTabs: boolean }[] = [];
 	let start = 0;
+	let commands = 0;
+	let push = false;
+	const fragment = (end: number) =>
+		text.slice(start, end).replace(continuation, "").trim();
+	const count = (code: string) => {
+		if (code) {
+			commands++;
+			push ||= directPush.test(code);
+		}
+		return commands > 1 && push;
+	};
 	for (let match = syntax.exec(text); match; match = syntax.exec(text)) {
-		const [token, dash, , delimiter] = match;
-		if (delimiter) heredocs.push({ delimiter, stripTabs: dash === "-" });
-		if (token.length !== 1 || !";&|()\n".includes(token)) continue;
-		if (directPush.test(text.slice(start, match.index))) return true;
+		const [token, dash, single, double, bare] = match;
+		const delimiter = single ?? double ?? bare;
+		if (delimiter !== undefined)
+			heredocs.push({ delimiter, stripTabs: dash === "-" });
+		if (bash && (token === "=(" || token === "((")) {
+			// These parentheses enclose data. In arithmetic, << is a shift.
+			let depth = token === "((" ? 2 : 1;
+			while (depth > 0) {
+				const inner = syntax.exec(text)?.[0];
+				if (!inner) return count(fragment(text.length));
+				if (inner === "((") depth += 2;
+				if (inner === "(" || inner === "=(") depth++;
+				if (inner === ")") depth--;
+			}
+			continue;
+		}
+		if (token.startsWith("#") || token.startsWith("<#")) {
+			if (!fragment(match.index)) start = syntax.lastIndex;
+			continue;
+		}
+		if (token.length !== 1 || !";&|(){}\n".includes(token)) continue;
+		const code = fragment(match.index);
+		if (bash && (token === "{" || token === "}") && code) continue;
+		// In PowerShell a leading & invokes a command rather than separating two.
+		if (!bash && token === "&" && !code) {
+			start = syntax.lastIndex;
+			continue;
+		}
+		if (count(code)) return true;
 		start = syntax.lastIndex;
 		if (token !== "\n") continue;
 		// Here-doc bodies are data, not commands. Resume after each delimiter.
@@ -114,7 +151,7 @@ export function hasCompoundPush(command: string, shell: "bash" | "powershell") {
 		}
 		syntax.lastIndex = start;
 	}
-	return start > 0 && directPush.test(text.slice(start));
+	return count(fragment(text.length));
 }
 
 export interface Scope {

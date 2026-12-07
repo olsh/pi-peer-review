@@ -885,7 +885,7 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 		);
 
 		const compound =
-			"git commit --allow-empty -m 'Compound fixture'\ngit push origin HEAD:refs/heads/changed";
+			"echo $((1 << 2))\ngit commit --allow-empty -m 'Compound fixture'\ngit push origin HEAD:refs/heads/changed";
 		const beforeCompoundRemote = await git(remote, [
 			"rev-parse",
 			"refs/heads/changed",
@@ -921,7 +921,7 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 
 		primary.setResponses([
 			call("bash", {
-				command: "git push --dry-run origin HEAD:refs/heads/operator",
+				command: "git push --dry-run origin HEAD:refs/heads/operator 2>&1;",
 			}),
 			(ctx) => {
 				assert.match(JSON.stringify(ctx), /\[new branch\]/);

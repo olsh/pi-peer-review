@@ -578,6 +578,9 @@ await test("direct compound pushes are distinguished from literal text and stand
 		'git status && "git.exe" "push" origin main',
 		"git push origin main; echo done",
 		"git add .; (git push origin main)",
+		"git status && \\\ngit push origin main",
+		"git status && { git push origin main; }",
+		"echo $((1 << (2 + 1)))\ngit push origin main",
 		"node <<'JS'; git push origin main\nexample\nJS",
 		"node <<-'JS'\n\tdata\n\tJS\ngit push origin main",
 	])
@@ -585,17 +588,28 @@ await test("direct compound pushes are distinguished from literal text and stand
 	for (const command of [
 		"git push origin main",
 		"git push --dry-run origin main",
+		"git push --dry-run origin main 2>&1",
+		"git push --dry-run origin main;",
+		"git push --dry-run origin main\n# only a comment",
 		"git switch push; git status",
+		"args=(git push origin main); printf '%s\\n' \"${args[@]}\"",
+		"args=(git push origin main",
 		"printf '%s\\n' 'sample; git push origin main'",
 		"git status # ; git push origin main\ngit diff",
 		"node <<'JS'\nexample\ngit push origin main\nJS\ngit status",
+		"printf text <<'END.TEXT'\ngit push origin main\nEND.TEXT",
+		'printf text <<"END TEXT"\ngit push origin main\nEND TEXT',
 	])
 		assert.equal(hasCompoundPush(command, "bash"), false, command);
-	assert.equal(
-		hasCompoundPush("git status\r\n& 'git.exe' push origin main", "powershell"),
-		true,
-	);
 	for (const command of [
+		"git status\r\n& 'git.exe' push origin main",
+		"git status && `\r\ngit push origin main",
+		"if ($?) { git push origin main }",
+	])
+		assert.equal(hasCompoundPush(command, "powershell"), true, command);
+	for (const command of [
+		"& 'git.exe' push --dry-run origin main",
+		"git push --dry-run origin main 2>&1;",
 		"Write-Output @'\ngit push origin main\n'@",
 		"git status\n<#\ngit push origin main\n#>\ngit diff",
 	])
