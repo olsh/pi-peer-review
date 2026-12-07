@@ -8,10 +8,10 @@ import { Type } from "typebox";
 import { defaults, load, modelFor, type TranscriptLogLevel } from "./config.ts";
 import {
 	branchCheckout,
+	captureReviewEdits,
 	diff,
 	localGit as git,
 	gitOperationInProgress,
-	localChangePaths,
 	hasCompoundPush,
 	intercept,
 	lock,
@@ -23,7 +23,7 @@ import {
 	scope,
 	scopeStats,
 	simplificationDiff,
-	touchesLocalPaths,
+	verifyReviewEdits,
 	type Intent,
 	type Scope,
 } from "./git.ts";
@@ -209,7 +209,9 @@ export default function extension(pi: ExtensionAPI) {
 			if (cfg.ui?.autoShowTranscript) view.show(ctx);
 			const model = await modelFor(ctx, cfg);
 			signal.throwIfAborted();
-			let protectedPaths: ReadonlySet<string> = new Set();
+			let protectedEdits:
+				| Awaited<ReturnType<typeof captureReviewEdits>>
+				| undefined;
 			const snapshot: Workflow["host"]["snapshot"] = async (mode) => {
 				const previous = r.wf?.scope ?? initial;
 				const now = await scope(ctx.cwd, intent, signal, base);
@@ -224,7 +226,7 @@ export default function extension(pi: ExtensionAPI) {
 					"Review scope or Git state changed",
 				);
 				if (mode === "before-fix")
-					protectedPaths = await localChangePaths(now, signal);
+					protectedEdits = await captureReviewEdits(now, signal);
 				if (allowFix && now.tip !== previous.tip) {
 					await git(
 						now.root,
@@ -240,14 +242,10 @@ export default function extension(pi: ExtensionAPI) {
 						"Merge commits during remediation unsupported",
 					);
 					check(
-						!(await touchesLocalPaths(
-							previous,
-							now.tip,
-							protectedPaths,
-							signal,
-						)),
-						"A review commit touches a path with pre-existing local edits. Review cannot approve this push.",
+						protectedEdits,
+						"Missing local edit snapshot from before review changes",
 					);
+					await verifyReviewEdits(previous, now.tip, protectedEdits, signal);
 				}
 				return now;
 			};
@@ -258,7 +256,7 @@ export default function extension(pi: ExtensionAPI) {
 					? async (s) => {
 							if (await gitOperationInProgress(s.root, signal))
 								return "A Git operation is in progress; local changes were left alone.";
-							protectedPaths = await localChangePaths(s, signal);
+							protectedEdits = await captureReviewEdits(s, signal);
 						}
 					: undefined,
 				async create(s: Scope, purpose) {

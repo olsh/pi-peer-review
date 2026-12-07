@@ -18,8 +18,8 @@ import {
 	pushTarget,
 	pushTargetKey,
 	same,
-	localChangePaths,
-	touchesLocalPaths,
+	captureReviewEdits,
+	verifyReviewEdits,
 	hasCompoundPush,
 	intercept,
 	type Intent,
@@ -380,27 +380,88 @@ await test("local edits stay protected without requiring a clean checkout", asyn
 	for (const name of [staged, unstaged, untracked])
 		await writeFile(join(dir, name), "Unrelated local bytes\n");
 	await g("add", "--", staged);
-	const protectedPaths = await localChangePaths(original);
-	assert.deepEqual(protectedPaths, new Set([staged, unstaged, untracked]));
+	const protectedEdits = await captureReviewEdits(original);
+	assert.deepEqual(
+		protectedEdits.paths,
+		new Set([staged, unstaged, untracked]),
+	);
 	await writeFile(join(dir, "fix"), "Isolated fix\n");
 	await g("add", "--", "fix");
 	await g("commit", "--only", "-m", "isolated fix", "--", "fix");
-	const touches = async (names: ReadonlySet<string> = protectedPaths) =>
-		touchesLocalPaths(original, await g("rev-parse", "HEAD"), names);
-	assert.equal(await touches(), false);
+	const verify = async () =>
+		verifyReviewEdits(original, await g("rev-parse", "HEAD"), protectedEdits);
+	await verify();
+	await writeFile(join(dir, "fix"), "More unstaged fixes\n");
+	await assert.rejects(verify, /differs from the committed state/);
+	await g("restore", "--", "fix");
+	await g("add", "--", unstaged);
+	await assert.rejects(verify, /changed an index entry/);
+	await g("restore", "--staged", "--", unstaged);
+	await verify();
 	await g("commit", "-am", "accidental staged and unstaged files");
-	assert.equal(await touches(new Set([staged])), true);
-	assert.equal(await touches(new Set([unstaged])), true);
+	await assert.rejects(verify, /pre-existing local edits/);
 	await g("revert", "--no-edit", "HEAD");
-	assert.equal(
-		await touches(),
-		true,
+	await assert.rejects(
+		verify,
+		/pre-existing local edits/,
 		"a revert does not remove local bytes from outgoing history",
 	);
-	assert.equal(await touches(new Set([untracked])), false);
-	await g("add", "--", untracked);
-	await g("commit", "-m", "accidental untracked file");
-	assert.equal(await touches(new Set([untracked])), true);
+});
+await test("submodule worktree edits are protected without blocking other paths", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "pi review submodule edits "));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const source = join(dir, "source"),
+		work = join(dir, "work");
+	await git(dir, ["init", source]);
+	await git(source, [
+		"-c",
+		"user.name=Test",
+		"-c",
+		"user.email=test@example.invalid",
+		"commit",
+		"--allow-empty",
+		"-m",
+		"source",
+	]);
+	await git(dir, ["init", "-b", "main", work]);
+	const g = (...args: string[]) =>
+		git(work, [
+			"-c",
+			"user.name=Test",
+			"-c",
+			"user.email=test@example.invalid",
+			...args,
+		]);
+	await g(
+		"-c",
+		"protocol.file.allow=always",
+		"submodule",
+		"add",
+		source,
+		"nested",
+	);
+	await g("commit", "-m", "submodule fixture");
+	await writeFile(
+		join(work, "nested", "local"),
+		"Submodule work in progress\n",
+	);
+	const original = await scope(work, undefined);
+	const protectedEdits = await captureReviewEdits(original);
+	assert.deepEqual([...protectedEdits.paths], ["nested"]);
+	await writeFile(join(work, "fix"), "Isolated fix\n");
+	await g("add", "--", "fix");
+	await g("commit", "-m", "isolated fix");
+	await verifyReviewEdits(
+		original,
+		await g("rev-parse", "HEAD"),
+		protectedEdits,
+	);
+	await g("rm", "--cached", "nested");
+	await g("commit", "-m", "remove gitlink");
+	await assert.rejects(
+		verifyReviewEdits(original, await g("rev-parse", "HEAD"), protectedEdits),
+		/pre-existing local edits/,
+	);
 });
 await test("new branch review uses the fork and keeps the cached destination separate", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "pi review first "));

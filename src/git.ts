@@ -513,16 +513,16 @@ const pathListOptions = [
 	"--no-ext-diff",
 	"--no-textconv",
 ];
-export async function localChangePaths(scope: Scope, signal?: AbortSignal) {
+async function localChangePaths(root: string, signal?: AbortSignal) {
 	const output = await localGit(
-		scope.root,
+		root,
 		[
 			"status",
 			"--porcelain=v1",
 			"-z",
 			"--no-renames",
 			"--untracked-files=all",
-			"--ignore-submodules=dirty",
+			"--ignore-submodules=none",
 		],
 		signal,
 		false,
@@ -536,13 +536,28 @@ export async function localChangePaths(scope: Scope, signal?: AbortSignal) {
 			.map((row) => row.slice(3)),
 	);
 }
-export async function touchesLocalPaths(
-	before: Scope,
-	tip: string,
-	protectedPaths: ReadonlySet<string>,
+async function indexEntries(
+	root: string,
+	paths: ReadonlySet<string>,
 	signal?: AbortSignal,
 ) {
-	if (!protectedPaths.size || before.tip === tip) return false;
+	if (!paths.size) return "";
+	const output = await localGit(root, ["ls-files", "--stage", "-z"], signal);
+	return output
+		.split("\0")
+		.filter((row) => row && paths.has(row.slice(row.indexOf("\t") + 1)))
+		.join("\0");
+}
+export async function captureReviewEdits(scope: Scope, signal?: AbortSignal) {
+	const paths = await localChangePaths(scope.root, signal);
+	return { paths, index: await indexEntries(scope.root, paths, signal) };
+}
+export async function verifyReviewEdits(
+	before: Scope,
+	tip: string,
+	protectedEdits: Awaited<ReturnType<typeof captureReviewEdits>>,
+	signal?: AbortSignal,
+) {
 	// Inspect each outgoing commit: a revert does not remove a local file from history.
 	const output = await localGit(
 		before.root,
@@ -556,7 +571,21 @@ export async function touchesLocalPaths(
 		],
 		signal,
 	);
-	return output.split("\0").some((name) => protectedPaths.has(name));
+	const paths = output.split("\0").filter(Boolean);
+	check(
+		!paths.some((name) => protectedEdits.paths.has(name)),
+		"A review commit touches a path with pre-existing local edits. Review cannot approve this push.",
+	);
+	const dirty = await localChangePaths(before.root, signal);
+	check(
+		!paths.some((name) => dirty.has(name)),
+		"A path changed by review commits differs from the committed state. Commit the complete fix or cleanup before validation.",
+	);
+	check(
+		(await indexEntries(before.root, protectedEdits.paths, signal)) ===
+			protectedEdits.index,
+		"Review changed an index entry for a path with pre-existing local edits. Review cannot approve this push.",
+	);
 }
 const range = (base: string, tip: string) => (base ? `${base}..${tip}` : tip);
 
