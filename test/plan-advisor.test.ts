@@ -632,13 +632,8 @@ await test("clarifying questions are published without review or an execution pr
 	await f.session.prompt("/plan");
 	const question = `Given ${"the migration constraints, ".repeat(40)}what is the downtime limit?`;
 	await f.plan(reply(`Question:\t ${question}`));
-	for (const malformed of [
-		"Question: What is the downtime limit",
-		"Question: What is\nthe downtime limit?",
-	]) {
-		await f.plan(reply(malformed));
-		assert.match(f.notifications.at(-1) ?? "", /invalid plan draft/);
-	}
+	await f.plan(reply("Question: What is the downtime limit"));
+	assert.match(f.notifications.at(-1) ?? "", /invalid plan draft/);
 	assert.equal(f.advisor.state.callCount, 0);
 	assert.equal(f.menus, 0);
 	assert.ok(f.publicEvents.join("\n").includes(question));

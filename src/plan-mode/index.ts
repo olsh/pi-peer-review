@@ -458,11 +458,14 @@ export function installPlanMode(pi: ExtensionAPI) {
 			)
 				return fail(`${request} did not complete.`);
 			const calls = response.content.filter((part) => part.type === "toolCall");
-			if (
-				(response.stopReason === "toolUse" || response.stopReason === "stop") &&
-				calls.length &&
-				!revising
-			) {
+			if (calls.length) {
+				if (
+					revising ||
+					(response.stopReason !== "toolUse" && response.stopReason !== "stop")
+				)
+					return invalid(
+						"The reply contained tool calls where text was required.",
+					);
 				if (calls.some((call) => !tools.some(({ name }) => name === call.name)))
 					return fail("The planner requested an unavailable inspection tool.");
 				flow.calls = calls;
@@ -471,10 +474,6 @@ export function installPlanMode(pi: ExtensionAPI) {
 				flow.readiness = "inspect";
 				return "bridge";
 			}
-			if (calls.length)
-				return invalid(
-					"The reply contained tool calls where text was required.",
-				);
 			if (response.stopReason !== "stop")
 				return invalid("The provider reported tool use without a tool call.");
 			let raw: string;
