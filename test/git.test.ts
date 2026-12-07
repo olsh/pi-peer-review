@@ -18,6 +18,8 @@ import {
 	pushTarget,
 	pushTargetKey,
 	same,
+	stagedPaths,
+	touchedStagedPaths,
 	hasCompoundPush,
 	intercept,
 	type Intent,
@@ -360,6 +362,51 @@ await test("local bare remote: exact review scope, multiple commits, upstream an
 		"original",
 	);
 	assert.equal(await g("status", "--porcelain"), status);
+});
+await test("staged paths stay protected without requiring a clean checkout", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "pi review staged "));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const g = (...args: string[]) => git(dir, args);
+	await g("init", "-b", "main");
+	await g("config", "user.name", "Test");
+	await g("config", "user.email", "test@example.invalid");
+	await g("commit", "--allow-empty", "-m", "base");
+	const original = await scope(dir, undefined);
+	const local = "local staged file.txt";
+	await writeFile(join(dir, local), "Unrelated staged bytes\n");
+	await g("add", "--", local);
+	const protectedPaths = await stagedPaths(original);
+	assert.deepEqual([...protectedPaths], [local]);
+	await writeFile(join(dir, "fix"), "Isolated fix\n");
+	await g("add", "--", "fix");
+	await g("commit", "--only", "-m", "isolated fix", "--", "fix");
+	assert.equal(
+		await touchedStagedPaths(
+			original,
+			await g("rev-parse", "HEAD"),
+			protectedPaths,
+		),
+		false,
+	);
+	await g("commit", "-m", "accidental staged file");
+	assert.equal(
+		await touchedStagedPaths(
+			original,
+			await g("rev-parse", "HEAD"),
+			protectedPaths,
+		),
+		true,
+	);
+	await g("revert", "--no-edit", "HEAD");
+	assert.equal(
+		await touchedStagedPaths(
+			original,
+			await g("rev-parse", "HEAD"),
+			protectedPaths,
+		),
+		true,
+		"a revert does not remove staged bytes from outgoing history",
+	);
 });
 await test("new branch review uses the fork and keeps the cached destination separate", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "pi review first "));

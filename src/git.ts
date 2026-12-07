@@ -320,7 +320,7 @@ async function reviewFork(
 	}
 	return fork;
 }
-async function checkout(cwd: string, signal?: AbortSignal) {
+export async function branchCheckout(cwd: string, signal?: AbortSignal) {
 	const root = await realpath(
 		await localGit(cwd, ["rev-parse", "--show-toplevel"], signal),
 	);
@@ -343,7 +343,7 @@ export async function scope(
 	manualBase?: string,
 ): Promise<Scope> {
 	if (i) return pushScope(await pushTarget(cwd, i, signal), signal);
-	const { root, source } = await checkout(cwd, signal);
+	const { root, source } = await branchCheckout(cwd, signal);
 	const g = (a: string[]) => localGit(root, a, signal);
 	const tip = await g(["rev-parse", "--verify", source]);
 	if (manualBase) check(simple.test(manualBase), "Invalid base ref");
@@ -370,7 +370,7 @@ export async function pushTarget(
 	i: Intent,
 	signal?: AbortSignal,
 ): Promise<PushTarget> {
-	const { root, source } = await checkout(cwd, signal);
+	const { root, source } = await branchCheckout(cwd, signal);
 	const g = (a: string[]) => localGit(root, a, signal),
 		conf = (k: string) => config(root, k, signal);
 	const name = branch(source);
@@ -505,6 +505,42 @@ export const same = (a: Scope, b: Scope, allowTip = false) =>
 		(k) =>
 			(allowTip && k === "tip") || a[k as keyof Scope] === b[k as keyof Scope],
 	);
+const pathListOptions = [
+	"--name-only",
+	"-z",
+	"--no-renames",
+	"--ignore-submodules=none",
+	"--no-ext-diff",
+	"--no-textconv",
+];
+export async function stagedPaths(scope: Scope, signal?: AbortSignal) {
+	return new Set(
+		(
+			await localGit(
+				scope.root,
+				["diff", "--cached", ...pathListOptions, scope.tip, "--"],
+				signal,
+			)
+		)
+			.split("\0")
+			.filter(Boolean),
+	);
+}
+export async function touchedStagedPaths(
+	before: Scope,
+	tip: string,
+	protectedPaths: ReadonlySet<string>,
+	signal?: AbortSignal,
+) {
+	if (!protectedPaths.size || before.tip === tip) return false;
+	// Inspect each outgoing commit: a revert does not remove a staged file from history.
+	const output = await localGit(
+		before.root,
+		["log", "--format=", ...pathListOptions, `${before.tip}..${tip}`, "--"],
+		signal,
+	);
+	return output.split("\0").some((name) => protectedPaths.has(name));
+}
 const range = (base: string, tip: string) => (base ? `${base}..${tip}` : tip);
 
 export async function changesets(

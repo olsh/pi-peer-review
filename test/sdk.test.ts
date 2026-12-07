@@ -1280,6 +1280,52 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 		assert.equal(peer.state.callCount, beforeCleanup + 2);
 		assert.match(notifications.at(-1) ?? "", /Cleanups applied/);
 		assert.equal(await g("status", "--porcelain"), status);
+
+		const revokedPush = call("bash", {
+			command: "git push origin HEAD:refs/heads/revoked",
+		});
+		peer.setResponses([verdict(), noSuggestions]);
+		primary.setResponses([
+			revokedPush,
+			exchange({}),
+			(ctx) => {
+				assert.match(
+					JSON.stringify(ctx.messages.at(-1)),
+					/may now run the original git push/,
+				);
+				return reply("Ready, but not pushing yet.");
+			},
+		]);
+		await session.prompt("Start pre-push review but stop after approval");
+		peer.setResponses([
+			reply("", { stopReason: "error", errorMessage: "Fixture review failed" }),
+		]);
+		primary.setResponses([
+			call("peer_review", {}),
+			exchange({}),
+			reply("New review failed."),
+		]);
+		await session.prompt("Reassess the same branch before I push");
+		assert.match(notifications.at(-1) ?? "", /Peer review failed/);
+		primary.setResponses([
+			revokedPush,
+			async (ctx) => {
+				assert.match(
+					JSON.stringify(ctx.messages.at(-1)),
+					/Push deferred for peer review/,
+				);
+				assert.equal(await git(remote, ["branch", "--list", "revoked"]), "");
+				return exchange({});
+			},
+			revokedPush,
+			reply("Pushed after fresh approval."),
+		]);
+		peer.setResponses([verdict(), noSuggestions]);
+		await session.prompt("Push after fresh review");
+		assert.equal(
+			await git(remote, ["rev-parse", "refs/heads/revoked"]),
+			cleaned,
+		);
 	} finally {
 		await session.extensionRunner.emit({
 			type: "session_shutdown",

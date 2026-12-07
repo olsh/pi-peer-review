@@ -7,6 +7,7 @@ import {
 import { Type } from "typebox";
 import { defaults, load, modelFor, type TranscriptLogLevel } from "./config.ts";
 import {
+	branchCheckout,
 	diff,
 	localGit as git,
 	gitOperationInProgress,
@@ -21,6 +22,8 @@ import {
 	scope,
 	scopeStats,
 	simplificationDiff,
+	stagedPaths,
+	touchedStagedPaths,
 	type Intent,
 	type Scope,
 } from "./git.ts";
@@ -41,8 +44,10 @@ const modelLabel = (model: ExtensionContext["model"]) =>
 const count = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
 const costLabel = (cost: number) =>
 	cost > 0 ? `~$${cost.toFixed(3)}` : undefined;
+type Checkout = Pick<Scope, "root" | "source">;
 type Run = {
 	controller: AbortController;
+	checkout?: Checkout;
 	busy: boolean;
 	release?: () => Promise<void>;
 	wf?: Workflow;
@@ -59,7 +64,7 @@ export default function extension(pi: ExtensionAPI) {
 		resources: Resources | undefined,
 		pushAttempt: { id: string; target: string } | undefined,
 		failedThisTurn = false;
-	const approvedTargets = new Set<string>();
+	const approvedTargets = new Map<string, Checkout>();
 	const transcript = new Transcript();
 	const view = transcriptView(transcript);
 	const record = (
@@ -101,13 +106,19 @@ export default function extension(pi: ExtensionAPI) {
 		run = undefined;
 		if (failure) {
 			failedThisTurn = true;
+			for (const [key, { root, source }] of approvedTargets)
+				if (root === r.checkout?.root && source === r.checkout.source)
+					approvedTargets.delete(key);
 			if (r.wf && r.wf.phase !== "failed") r.wf.fail(failure);
 			if (!r.wf) record(r, "Result", `Failed · ${failure}`);
 		}
 		const handoff =
 			!failure && r.prePush && r.wf?.phase === "complete" && r.wf.scope;
 		if (handoff) {
-			approvedTargets.add(pushTargetKey(handoff));
+			approvedTargets.set(pushTargetKey(handoff), {
+				root: handoff.root,
+				source: handoff.source,
+			});
 			record(r, "Handoff", pushHandoff);
 		}
 		if (r.transcriptRun === transcript.runId) status(ctx, r);
@@ -164,6 +175,7 @@ export default function extension(pi: ExtensionAPI) {
 		ctx.ui.setStatus(statusKey, undefined);
 		const r: Run = {
 			controller: new AbortController(),
+			checkout: push?.scope,
 			busy: true,
 			reminders: 0,
 			reviewerCost: 0,
@@ -173,6 +185,8 @@ export default function extension(pi: ExtensionAPI) {
 		run = r;
 		const signal = r.controller.signal;
 		try {
+			if (!r.checkout && approvedTargets.size)
+				r.checkout = await branchCheckout(ctx.cwd, signal);
 			const cfg = await load(getAgentDir());
 			check(cfg, "Select a reviewer in /peer-review-settings first");
 			signal.throwIfAborted();
@@ -189,9 +203,11 @@ export default function extension(pi: ExtensionAPI) {
 			r.release = await lock(ctx.cwd);
 			const initial =
 				push?.scope ?? (await scope(ctx.cwd, undefined, signal, base));
+			r.checkout = initial;
 			if (cfg.ui?.autoShowTranscript) view.show(ctx);
 			const model = await modelFor(ctx, cfg);
 			signal.throwIfAborted();
+			let protectedPaths: ReadonlySet<string> = new Set();
 			const snapshot: Workflow["host"]["snapshot"] = async (mode) => {
 				const previous = r.wf?.scope ?? initial;
 				const now = await scope(ctx.cwd, intent, signal, base);
@@ -205,6 +221,8 @@ export default function extension(pi: ExtensionAPI) {
 					same(now, previous, allowFix),
 					"Review scope or Git state changed",
 				);
+				if (mode === "before-fix")
+					protectedPaths = await stagedPaths(now, signal);
 				if (allowFix && now.tip !== previous.tip) {
 					await git(
 						now.root,
@@ -219,6 +237,15 @@ export default function extension(pi: ExtensionAPI) {
 						)),
 						"Merge commits during remediation unsupported",
 					);
+					check(
+						!(await touchedStagedPaths(
+							previous,
+							now.tip,
+							protectedPaths,
+							signal,
+						)),
+						"A review commit includes a path that was already staged. Review cannot approve this push.",
+					);
 				}
 				return now;
 			};
@@ -229,6 +256,7 @@ export default function extension(pi: ExtensionAPI) {
 					? async (s) => {
 							if (await gitOperationInProgress(s.root, signal))
 								return "A Git operation is in progress; local changes were left alone.";
+							protectedPaths = await stagedPaths(s, signal);
 						}
 					: undefined,
 				async create(s: Scope, purpose) {
