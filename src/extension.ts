@@ -77,42 +77,49 @@ export default function extension(pi: ExtensionAPI) {
 		);
 	};
 	async function close(ctx: ExtensionContext, r: Run, reason?: string) {
-		if (run !== r) return;
-		if (reason) {
-			if (r.wf && r.wf.phase !== "failed") r.wf.fail(reason);
-			if (!r.wf) record(r, "Result", `Failed · ${reason}`);
-		}
-		const failure =
-			reason ?? (r.wf?.phase === "failed" ? r.wf.stopReason : undefined);
-		if (failure) failedThisTurn = true;
+		if (run !== r) return false;
+		r.busy = true;
 		r.wf?.dispose();
-		r.controller.abort();
 		try {
 			await r.release?.();
-			if (!failure && r.prePush && r.wf?.phase === "complete") {
-				reviewedPush = r.wf.scope;
-				record(r, "Handoff", pushHandoff);
-			}
-		} finally {
-			run = undefined;
-			if (r.transcriptRun === transcript.runId) status(ctx, r);
-			const cost = costLabel(r.reviewerCost);
-			const costText = cost ? ` · Reviewer ${cost}` : "";
-			const result = r.wf?.summary();
-			const advisory = result?.simplification;
-			const advisoryText =
-				advisory?.status === "complete"
-					? ` · ${count(advisory.suggestions.length, "simplification suggestion")}`
-					: advisory?.status === "unavailable"
-						? " · Simplification review unavailable"
-						: "";
-			const summary = failure
-				? `Peer review failed · ${failure}${costText}`
-				: result
-					? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed${advisoryText}${costText}\n${result.stopReason}${r.prePush && reviewedPush ? `\n${pushHandoff}` : ""}`
-					: "Review ended";
-			ctx.ui.notify(summary, failure ? "warning" : "info");
+		} catch (e) {
+			reason ??= error(e);
 		}
+		const signal = r.controller.signal;
+		if (signal.aborted) reason ??= error(signal.reason);
+		const failure =
+			reason ?? (r.wf?.phase === "failed" ? r.wf.stopReason : undefined);
+		r.controller.abort();
+		run = undefined;
+		if (failure) {
+			failedThisTurn = true;
+			if (r.wf && r.wf.phase !== "failed") r.wf.fail(failure);
+			if (!r.wf) record(r, "Result", `Failed · ${failure}`);
+		}
+		const handoff =
+			!failure && r.prePush && r.wf?.phase === "complete" && r.wf.scope;
+		if (handoff) {
+			reviewedPush = handoff;
+			record(r, "Handoff", pushHandoff);
+		}
+		if (r.transcriptRun === transcript.runId) status(ctx, r);
+		const cost = costLabel(r.reviewerCost);
+		const costText = cost ? ` · Reviewer ${cost}` : "";
+		const result = r.wf?.summary();
+		const advisory = result?.simplification;
+		const advisoryText =
+			advisory?.status === "complete"
+				? ` · ${count(advisory.suggestions.length, "simplification suggestion")}`
+				: advisory?.status === "unavailable"
+					? " · Simplification review unavailable"
+					: "";
+		const summary = failure
+			? `Peer review failed · ${failure}${costText}`
+			: result
+				? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed${advisoryText}${costText}\n${result.stopReason}${handoff ? `\n${pushHandoff}` : ""}`
+				: "Review ended";
+		ctx.ui.notify(summary, failure ? "warning" : "info");
+		return !!handoff;
 	}
 	async function cancel(ctx: ExtensionContext, reason: string) {
 		const r = run;
@@ -367,14 +374,13 @@ export default function extension(pi: ExtensionAPI) {
 		if (!intent || intent === "unsupported") return;
 		try {
 			if ((await load(getAgentDir()))?.triggers.beforePush === false) return;
+			const outgoing = await scope(ctx.cwd, intent);
+			if (!outgoing.endpoint) return;
 			check(!run, "Review already active; finish it before retrying");
 			check(
 				!failedThisTurn,
 				"Review did not complete. Do not retry automatically; the operator can push directly or request a fresh review.",
 			);
-			const outgoing = await scope(ctx.cwd, intent);
-			// Git owns no-op pushes and retries of the unchanged reviewed scope.
-			if (outgoing.old && outgoing.base === outgoing.tip) return;
 			if (reviewedPush && same(reviewedPush, outgoing)) return;
 			const next = await start(ctx, { intent, scope: outgoing });
 			return { block: true, reason: `Push deferred for peer review. ${next}` };
@@ -413,11 +419,12 @@ export default function extension(pi: ExtensionAPI) {
 			const out = await fn(r, w);
 			r.controller.signal.throwIfAborted();
 			r.reminders = 0;
-			if (w.phase === "complete" || w.phase === "failed") await close(ctx, r);
-			else status(ctx, r);
-			return r.prePush && w.phase === "complete"
-				? result(out, pushHandoff)
-				: result(out);
+			if (w.phase === "complete" || w.phase === "failed") {
+				const handoff = await close(ctx, r);
+				return handoff ? result(w.last, pushHandoff) : result(w.last);
+			}
+			status(ctx, r);
+			return result(out);
 		} catch (e) {
 			await close(ctx, r, error(e));
 			throw e;

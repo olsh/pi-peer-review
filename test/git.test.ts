@@ -87,6 +87,22 @@ await test("local bare remote: exact review scope, multiple commits, upstream an
 		false,
 	);
 	assert.equal(await git(remote, ["branch", "--list"]), "");
+	await g("config", "--add", "remote.origin.pushurl", remote);
+	await g("config", "--add", "remote.origin.pushurl", join(dir, "secondary"));
+	assert.equal((await scope(work, intent)).endpoint, "");
+	await g("config", "--unset-all", "remote.origin.pushurl");
+	for (const [key, value] of [
+		["push.followTags", "true"],
+		["push.recurseSubmodules", "on-demand"],
+		["submodule.recurse", "true"],
+	]) {
+		await g("config", key, value);
+		assert.equal((await scope(work, intent)).endpoint, "");
+		await g("config", "--unset", key);
+	}
+	await g("config", "push.recurseSubmodules", "check");
+	assert.equal((await scope(work, intent)).endpoint, b.endpoint);
+	await g("config", "--unset", "push.recurseSubmodules");
 	await g("push", "-u", "origin", `HEAD:${b.dest}`);
 	assert.equal(await git(remote, ["rev-parse", "refs/heads/reviewed"]), b.tip);
 	assert.equal(await g("config", "branch.main.merge"), "refs/heads/reviewed");

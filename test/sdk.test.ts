@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import fs, { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
@@ -426,29 +427,6 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 		assert.equal(renderPanel(), "");
 		assert.equal(footerStatus, "PR (test ~$0.048) 2/3: P0 1, P1 1");
 
-		await g("switch", "-c", "behind", initial);
-		let attemptedReview = false;
-		peer.setResponses([
-			() => {
-				attemptedReview = true;
-				return verdict();
-			},
-		]);
-		primary.setResponses([
-			call("bash", { command: "git push origin HEAD:refs/heads/reviewed" }),
-			(ctx) => {
-				assert.match(JSON.stringify(ctx), /non-fast-forward/);
-				return reply("No pending changes.");
-			},
-		]);
-		await session.prompt("Try pushing this behind-only branch");
-		assert.equal(attemptedReview, false);
-		assert.equal(
-			await git(remote, ["rev-parse", "refs/heads/reviewed"]),
-			final,
-		);
-		await g("switch", "main");
-
 		primary.setResponses([
 			() => {
 				assert.equal(footerStatus, undefined);
@@ -626,7 +604,7 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 		await g("branch", "--set-upstream-to=origin/up-to-date");
 		await git(remote, ["update-ref", "refs/heads/release", final]);
 		await g("fetch", "origin");
-		await g("config", "remote.origin.pushOption", "ci.skip");
+		await g("config", "push.pushOption", "ci.skip");
 		const releasePush = call("bash", {
 			command: "git push origin HEAD:refs/heads/release",
 		});
@@ -650,7 +628,7 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 					await git(remote, ["rev-parse", "refs/heads/release"]),
 					final,
 				);
-				await g("config", "--unset", "remote.origin.pushOption");
+				await g("config", "--unset", "push.pushOption");
 				return releasePush;
 			},
 			reply("Push retried without another review."),
@@ -929,6 +907,110 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 		await session.prompt("Run the unreviewed dry run");
 		assert.equal(peer.state.callCount, beforeDryRun);
 		assert.equal(await git(remote, ["branch", "--list", "operator"]), "");
+		await g("config", "push.followTags", "true");
+		primary.setResponses([
+			call("bash", { command: "git push origin HEAD:refs/heads/with-tags" }),
+			reply("Git handled the push outside automatic review."),
+		]);
+		await session.prompt("Run a push configured to follow tags");
+		assert.equal(peer.state.callCount, beforeDryRun);
+		assert.equal(
+			await git(remote, ["rev-parse", "refs/heads/with-tags"]),
+			await g("rev-parse", "HEAD"),
+		);
+		await g("config", "--unset", "push.followTags");
+
+		// An unchanged cached tracking tip does not prove the remote still exists.
+		const changedTip = await g("rev-parse", "HEAD");
+		assert.equal(await g("rev-parse", "origin/changed"), changedTip);
+		await git(remote, ["update-ref", "-d", "refs/heads/changed"]);
+		peer.setResponses([verdict()]);
+		primary.setResponses([
+			changedPush,
+			async () => {
+				assert.equal(await git(remote, ["branch", "--list", "changed"]), "");
+				return exchange({});
+			},
+			changedPush,
+			reply("Pushed after the review."),
+		]);
+		const beforeStaleReview = peer.state.callCount;
+		await session.prompt("Try a destination deleted behind the local cache");
+		assert.equal(peer.state.callCount, beforeStaleReview + 1);
+		assert.equal(
+			await git(remote, ["rev-parse", "refs/heads/changed"]),
+			changedTip,
+		);
+
+		let releaseStarted!: () => void;
+		let resumeRelease!: () => void;
+		const lockRelease = new Promise<void>((resolve) => {
+			releaseStarted = resolve;
+		});
+		const resume = new Promise<void>((resolve) => {
+			resumeRelease = resolve;
+		});
+		const nativeRmdir = fs.rmdir;
+		const mockedRmdir = t.mock.method(
+			fs,
+			"rmdir",
+			async (...args: Parameters<typeof nativeRmdir>) => {
+				if (String(args[0]).endsWith("pi-peer-review.lock")) {
+					releaseStarted();
+					await resume;
+				}
+				return nativeRmdir(...args);
+			},
+		);
+		syncBuiltinESMExports();
+		const cancelledPush = call("bash", {
+			command: "git push origin HEAD:refs/heads/cancelled",
+		});
+		peer.setResponses([verdict(), noSuggestions]);
+		primary.setResponses([
+			cancelledPush,
+			exchange({}),
+			(ctx) => {
+				const messages = JSON.stringify(ctx.messages.slice(-2));
+				assert.match(messages, /REVIEW_FAILED.*Cancelled by operator/);
+				assert.doesNotMatch(messages, /may now run the original git push/);
+				return cancelledPush;
+			},
+			(ctx) => {
+				assert.match(
+					JSON.stringify(ctx.messages.at(-1)),
+					/Do not retry automatically/,
+				);
+				return reply("Cancelled before handoff.");
+			},
+		]);
+		const cancelling = session.prompt(
+			"Start the review and cancel during lock release",
+		);
+		try {
+			await Promise.race([
+				lockRelease,
+				cancelling.then(() =>
+					assert.fail("Review settled before lock release"),
+				),
+			]);
+			await session.prompt("/peer-review-stop");
+		} finally {
+			resumeRelease();
+			await cancelling.finally(() => {
+				mockedRmdir.mock.restore();
+				syncBuiltinESMExports();
+			});
+		}
+		assert.match(
+			notifications.at(-1) ?? "",
+			/Peer review failed · Cancelled by operator/,
+		);
+		assert.equal(await git(remote, ["branch", "--list", "cancelled"]), "");
+		assert.match(
+			JSON.stringify(session.messages.at(-1)),
+			/Cancelled before handoff/,
+		);
 	} finally {
 		await session.extensionRunner.emit({
 			type: "session_shutdown",

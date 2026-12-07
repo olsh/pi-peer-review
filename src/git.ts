@@ -124,17 +124,28 @@ function trackingRefs(fetch: string, dest: string) {
 const branch = (v: string) => v.replace(/^refs\/heads\//, "");
 const fingerprint = (endpoint: string) =>
 	createHash("sha256").update(endpoint).digest("hex");
-async function pushEndpoint(
+async function branchPushEndpoint(
 	root: string,
 	remote: string,
 	signal?: AbortSignal,
 ) {
-	const endpoint = await localGit(
-		root,
-		["remote", "get-url", "--push", "--all", remote],
-		signal,
-	);
-	return fingerprint(endpoint);
+	const bool = (key: string) =>
+		localGit(root, ["config", "--type=bool", "--get", key], signal, true);
+	const [url, followTags, recurse, submoduleRecurse] = await Promise.all([
+		localGit(root, ["remote", "get-url", "--push", "--all", remote], signal),
+		bool("push.followTags"),
+		localGit(root, ["config", "--get", "push.recurseSubmodules"], signal, true),
+		bool("submodule.recurse"),
+	]);
+	// Only a single branch at one endpoint fits this review scope. Git remains
+	// free to execute any command that falls outside the automatic trigger.
+	const mode = recurse || (submoduleRecurse === "true" ? "on-demand" : "no");
+	return url &&
+		!url.includes("\n") &&
+		followTags !== "true" &&
+		["no", "check"].includes(mode)
+		? fingerprint(url)
+		: "";
 }
 async function emptyTree(cwd: string, signal?: AbortSignal) {
 	return (await localGit(
@@ -278,7 +289,7 @@ export async function scope(
 			(await g(["remote"])).split(/\r?\n/).includes(remote),
 		"Unknown or ambiguous named remote",
 	);
-	const endpoint = await pushEndpoint(root, remote, signal);
+	const endpoint = await branchPushEndpoint(root, remote, signal);
 	check(
 		i.dst || !(await conf(`remote.${remote}.push`)),
 		"Specify an explicit destination when the remote has configured push refspecs",
