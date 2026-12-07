@@ -23,8 +23,8 @@ import extension from "../src/extension.ts";
 import { git } from "../src/git.ts";
 import { save, defaults } from "../src/config.ts";
 import { message } from "../src/protocol.ts";
-// Real Pi agent loop, extension runner, hooks, MCP connection, primary shell and git transport. Only model responses are scripted.
-await test("native Pi: blocked push → independent MCP investigation → debate in retained sessions → tested fix → fresh round → bare remote", async (t) => {
+// Real Pi agent loop, extension runner, hooks, MCP connection, and primary shell. Only model responses are scripted.
+await test("native Pi: deferred push → independent MCP review → tested fix → fresh round → main session pushes", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "pi peer sdk ")),
 		work = join(dir, "work"),
 		home = join(dir, "agent"),
@@ -220,8 +220,11 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			return noSuggestions;
 		},
 	]);
+	const firstPush = call("bash", {
+		command: "git push -u origin HEAD:refs/heads/reviewed",
+	});
 	primary.setResponses([
-		call("bash", { command: "git push -u origin HEAD:refs/heads/reviewed" }),
+		firstPush,
 		async (ctx) => {
 			assert.ok(JSON.stringify(ctx).includes("investigation"));
 			assert.equal(footerStatus, "PR (test) 1/3");
@@ -261,12 +264,16 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 				}),
 			);
 		},
-		(ctx) => {
-			assert.ok(JSON.stringify(ctx).includes("PRIMARY_ONLY"));
+		async (ctx) => {
+			const messages = JSON.stringify(ctx);
+			assert.match(messages, /PRIMARY_ONLY/);
+			assert.match(messages, /may now run the original git push/);
 			assert.equal(footerStatus, "PR (test ~$0.048) 2/3: P0 1, P1 1");
+			assert.equal(await git(remote, ["branch", "--list"]), "");
 			checks.push("primary retained");
-			return reply("Finished.");
+			return firstPush;
 		},
+		reply("Finished."),
 	]);
 	const settingsManager = SettingsManager.inMemory({
 		retry: { enabled: false },
@@ -364,7 +371,10 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		});
 		await session.prompt("PRIMARY_ONLY push committed work");
 		assert.equal(footerStatus, "PR (test ~$0.048) 2/3: P0 1, P1 1");
-		assert.match(notifications.join("\n"), /Reviewer ~\$0\.048 · Push:/);
+		assert.match(
+			notifications.join("\n"),
+			/Reviewer ~\$0\.048[\s\S]+may now run the original git push/,
+		);
 		assert.equal(sawPartial, true);
 		assert.equal(
 			permissionNotices().length,
@@ -384,8 +394,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			renderPanel(),
 			/Simplification \(advisory\)[\s\S]+No simplification suggestions/,
 		);
-		pressPanel("\x1b[A");
-		pressPanel("\x1b[A");
+		for (let i = 0; i < 5; i++) pressPanel("\x1b[A");
 		assert.match(renderPanel(), /Author \(author\/test\)/);
 		assert.match(renderPanel(), /Reviewer \(reviewer\/test\)/);
 		assert.deepEqual(
@@ -412,6 +421,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			final,
 		);
 
+		assert.equal(await g("config", "branch.main.merge"), "refs/heads/reviewed");
 		await session.prompt("/peer-review transcript");
 		assert.equal(renderPanel(), "");
 		assert.equal(footerStatus, "PR (test ~$0.048) 2/3: P0 1, P1 1");
@@ -427,10 +437,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		primary.setResponses([
 			call("bash", { command: "git push origin HEAD:refs/heads/reviewed" }),
 			(ctx) => {
-				assert.match(
-					JSON.stringify(ctx),
-					/behind the destination; no pending commits to review/,
-				);
+				assert.match(JSON.stringify(ctx), /non-fast-forward/);
 				return reply("No pending changes.");
 			},
 		]);
@@ -588,7 +595,8 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			renderPanel(),
 			/Simplification \(advisory\)[\s\S]+Drop the test-only wrapper[\s\S]+value:1[\s\S]+Evidence: The fixture calls the helper directly/,
 		);
-		assert.match(renderPanel(), /Completed[\s\S]+manual; no push requested/);
+		assert.match(renderPanel(), /Completed/);
+		assert.doesNotMatch(renderPanel(), /Handoff/);
 		assert.doesNotMatch(
 			info,
 			/Listing committed files|Tool permissions|Git scope|Independent investigation|"overall_explanation"/,
@@ -619,13 +627,33 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		await git(remote, ["update-ref", "refs/heads/release", final]);
 		await g("fetch", "origin");
 		await g("config", "remote.origin.pushOption", "ci.skip");
+		const releasePush = call("bash", {
+			command: "git push origin HEAD:refs/heads/release",
+		});
 		primary.setResponses([
-			call("bash", { command: "git push origin HEAD:refs/heads/release" }),
-			async () => {
-				await g("config", "--unset", "remote.origin.pushOption");
-				return exchange({});
+			releasePush,
+			exchange({}),
+			async (ctx) => {
+				assert.match(JSON.stringify(ctx), /may now run the original git push/);
+				assert.equal(
+					await git(remote, ["rev-parse", "refs/heads/release"]),
+					final,
+				);
+				return releasePush;
 			},
-			reply("Reviewed without pushing."),
+			async (ctx) => {
+				assert.match(
+					JSON.stringify(ctx),
+					/receiving end does not support push options/,
+				);
+				assert.equal(
+					await git(remote, ["rev-parse", "refs/heads/release"]),
+					final,
+				);
+				await g("config", "--unset", "remote.origin.pushOption");
+				return releasePush;
+			},
+			reply("Push retried without another review."),
 		]);
 		let reviewedWithoutPushPlan = false;
 		peer.setResponses([
@@ -636,15 +664,17 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			},
 			noSuggestions,
 		]);
+		const beforeReleaseReview = peer.state.callCount;
 		await session.prompt(
-			"Review even if the configured push cannot be replayed",
+			"Review, then run the push with normal Git diagnostics",
 		);
 		assert.equal(reviewedWithoutPushPlan, true);
-		assert.match(
-			notifications.at(-1) ?? "",
-			/Automatic push does not support configured push options/,
+		assert.equal(peer.state.callCount, beforeReleaseReview + 2);
+		assert.match(notifications.at(-1) ?? "", /Peer review completed/);
+		assert.equal(
+			await git(remote, ["rev-parse", "refs/heads/release"]),
+			outgoing,
 		);
-		assert.equal(await git(remote, ["rev-parse", "refs/heads/release"]), final);
 		await g("branch", "--set-upstream-to=origin/reviewed");
 
 		primary.setResponses([
@@ -678,7 +708,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			final,
 		);
 
-		primary.setResponses([push, exchange({}), reply("Finished.")]);
+		primary.setResponses([push, exchange({}), push, reply("Finished.")]);
 		let reviewedCommittedOnly = false;
 		let advisoryInput: string | undefined;
 		peer.setResponses([
@@ -718,7 +748,7 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 		);
 		assert.match(
 			notifications.at(-1) ?? "",
-			/Simplification review unavailable · Push: pushed/,
+			/Simplification review unavailable[\s\S]+may now run the original git push/,
 		);
 		assert.equal(reviewedCommittedOnly, true);
 		assert.equal(
@@ -745,7 +775,15 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 				reviewer: { provider: "reviewer", model, thinkingLevel: "off" },
 			});
 		const promptPush = async () => {
-			primary.setResponses([push, exchange({}), reply("Finished.")]);
+			primary.setResponses([
+				push,
+				exchange({}),
+				(ctx) =>
+					JSON.stringify(ctx).includes("may now run the original git push")
+						? push
+						: reply("Stopped."),
+				reply("Finished."),
+			]);
 			await session.prompt("Review and push the large fixture");
 		};
 		await configure("small");
@@ -796,9 +834,13 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 
 		await git(remote, ["symbolic-ref", "HEAD", "refs/heads/reviewed"]);
 		await g("remote", "set-head", "origin", "-a");
+		const branchPush = call("bash", {
+			command: "git push origin HEAD:refs/heads/at-baseline",
+		});
 		primary.setResponses([
-			call("bash", { command: "git push origin HEAD:refs/heads/at-baseline" }),
+			branchPush,
 			exchange({}),
+			branchPush,
 			reply("Finished."),
 		]);
 		peer.setResponses([
@@ -821,6 +863,72 @@ await test("native Pi: blocked push → independent MCP investigation → debate
 			await git(remote, ["rev-parse", "refs/heads/at-baseline"]),
 			largeTip,
 		);
+
+		const changedPush = call("bash", {
+			command: "git push origin HEAD:refs/heads/changed",
+		});
+		primary.setResponses([
+			changedPush,
+			exchange({}),
+			async (ctx) => {
+				assert.match(JSON.stringify(ctx), /may now run the original git push/);
+				await writeFile(join(work, "handoff.txt"), "After first review\n");
+				await g("add", "handoff.txt");
+				await g(
+					"commit",
+					"--only",
+					"-m",
+					"Changed reviewed tip",
+					"--",
+					"handoff.txt",
+				);
+				return changedPush;
+			},
+			async (ctx) => {
+				assert.match(JSON.stringify(ctx), /Push deferred for peer review/);
+				assert.equal(await git(remote, ["branch", "--list", "changed"]), "");
+				return exchange({});
+			},
+			changedPush,
+			reply("Pushed the newly reviewed commit."),
+		]);
+		peer.setResponses([
+			verdict(),
+			(ctx) => {
+				assert.match(JSON.stringify(ctx), /\+After first review/);
+				return verdict();
+			},
+			noSuggestions,
+		]);
+		await session.prompt("Review again if HEAD changed before the push");
+		assert.equal(
+			await git(remote, ["rev-parse", "refs/heads/changed"]),
+			await g("rev-parse", "HEAD"),
+		);
+
+		assert.equal(
+			await session.extensionRunner.emitUserBash({
+				type: "user_bash",
+				cwd: work,
+				command: "git push origin HEAD:refs/heads/operator",
+				excludeFromContext: false,
+			}),
+			undefined,
+		);
+		primary.setResponses([
+			call("bash", {
+				command:
+					"git status --short && git push --dry-run origin HEAD:refs/heads/operator",
+			}),
+			(ctx) => {
+				assert.match(JSON.stringify(ctx), /\[new branch\]/);
+				return reply("Git handled the compound command.");
+			},
+		]);
+		const beforeDryRun = peer.state.callCount;
+		await session.prompt("Run the unreviewed dry run");
+		assert.equal(peer.state.callCount, beforeDryRun);
+		assert.equal(await git(remote, ["branch", "--list", "operator"]), "");
 	} finally {
 		await session.extensionRunner.emit({
 			type: "session_shutdown",

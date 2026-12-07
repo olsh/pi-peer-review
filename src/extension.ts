@@ -7,12 +7,10 @@ import {
 import { Type } from "typebox";
 import { defaults, load, modelFor, type TranscriptLogLevel } from "./config.ts";
 import {
-	checkTransport,
 	diff,
 	localGit as git,
 	intercept,
 	lock,
-	replay,
 	same,
 	scope,
 	scopeStats,
@@ -30,6 +28,8 @@ const error = (e: unknown) =>
 	e instanceof Error ? e.message : "Peer review failed";
 const statusKey = "peer-review";
 const scopeStatsBudgetMs = 2_000;
+const pushHandoff =
+	"Review complete. You may now run the original git push in the main session if still requested. Peer review has not pushed anything.";
 const modelLabel = (model: ExtensionContext["model"]) =>
 	model ? `${model.provider}/${model.id}` : undefined;
 const count = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
@@ -45,10 +45,12 @@ type Run = {
 	reminders: number;
 	reviewerCost: number;
 	transcriptRun: number;
+	prePush: boolean;
 };
 export default function extension(pi: ExtensionAPI) {
 	let run: Run | undefined,
 		resources: Resources | undefined,
+		reviewedPush: Scope | undefined,
 		failedThisTurn = false;
 	const transcript = new Transcript();
 	const view = transcriptView(transcript);
@@ -78,8 +80,7 @@ export default function extension(pi: ExtensionAPI) {
 		if (run !== r) return;
 		if (reason) {
 			if (r.wf && r.wf.phase !== "failed") r.wf.fail(reason);
-			if (!r.wf)
-				record(r, "Result", `Failed · ${reason}\nPush: not authorized`);
+			if (!r.wf) record(r, "Result", `Failed · ${reason}`);
 		}
 		const failure =
 			reason ?? (r.wf?.phase === "failed" ? r.wf.stopReason : undefined);
@@ -88,6 +89,10 @@ export default function extension(pi: ExtensionAPI) {
 		r.controller.abort();
 		try {
 			await r.release?.();
+			if (!failure && r.prePush && r.wf?.phase === "complete") {
+				reviewedPush = r.wf.scope;
+				record(r, "Handoff", pushHandoff);
+			}
 		} finally {
 			run = undefined;
 			if (r.transcriptRun === transcript.runId) status(ctx, r);
@@ -104,7 +109,7 @@ export default function extension(pi: ExtensionAPI) {
 			const summary = failure
 				? `Peer review failed · ${failure}${costText}`
 				: result
-					? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed${advisoryText}${costText} · Push: ${result.push}\n${result.stopReason}`
+					? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed${advisoryText}${costText}\n${result.stopReason}${r.prePush && reviewedPush ? `\n${pushHandoff}` : ""}`
 					: "Review ended";
 			ctx.ui.notify(summary, failure ? "warning" : "info");
 		}
@@ -117,18 +122,11 @@ export default function extension(pi: ExtensionAPI) {
 	}
 	async function start(
 		ctx: ExtensionContext,
-		intent?: Intent,
+		push?: { intent: Intent; scope: Scope },
 		base?: string,
-		operator = false,
 	) {
-		check(
-			!run,
-			"Review already active; do not start another or retry the push",
-		);
-		check(
-			operator || !failedThisTurn,
-			"Review failed or the push could not proceed this turn. Do not retry automatically; the operator can run !git push or send a fresh request.",
-		);
+		check(!run, "Review already active; finish it before retrying");
+		const intent = push?.intent;
 		const planState = ctx.sessionManager
 			.getBranch()
 			.findLast(
@@ -142,6 +140,7 @@ export default function extension(pi: ExtensionAPI) {
 			),
 			"Exit Plan Mode before starting peer review.",
 		);
+		reviewedPush = undefined;
 		transcript.reset(true);
 		ctx.ui.setStatus(statusKey, undefined);
 		const r: Run = {
@@ -150,6 +149,7 @@ export default function extension(pi: ExtensionAPI) {
 			reminders: 0,
 			reviewerCost: 0,
 			transcriptRun: transcript.runId,
+			prePush: !!push,
 		};
 		run = r;
 		const signal = r.controller.signal;
@@ -168,24 +168,8 @@ export default function extension(pi: ExtensionAPI) {
 				"debug",
 			);
 			r.release = await lock(ctx.cwd);
-			const initial = await scope(ctx.cwd, intent, signal, base);
-			const behind =
-				initial.old !== "" &&
-				initial.base === initial.tip &&
-				initial.old !== initial.tip;
-			if (
-				intent &&
-				(behind || (!intent.upstream && initial.old === initial.tip))
-			) {
-				const message = behind
-					? "Local branch is behind the destination; no pending commits to review. Update your branch before pushing."
-					: "Local remote-tracking ref already matches HEAD; nothing outgoing. Fetch if the ref is stale.";
-				record(r, "Result", message);
-				await close(ctx, r);
-				return message;
-			}
-			const transportError =
-				intent && (await checkTransport(initial, signal).catch(error));
+			const initial =
+				push?.scope ?? (await scope(ctx.cwd, undefined, signal, base));
 			if (cfg.ui?.autoShowTranscript) view.show(ctx);
 			const model = await modelFor(ctx, cfg);
 			signal.throwIfAborted();
@@ -308,14 +292,6 @@ export default function extension(pi: ExtensionAPI) {
 					);
 					return patch;
 				},
-				async finish(s) {
-					if (!intent) return "manual; no push requested";
-					if (transportError) {
-						failedThisTurn = true;
-						return `not attempted · ${transportError}`;
-					}
-					return replay(s, intent, signal);
-				},
 				note: (event) => {
 					if (r.transcriptRun === transcript.runId)
 						transcript.workflow(event, modelLabel(r.live?.model));
@@ -378,79 +354,33 @@ export default function extension(pi: ExtensionAPI) {
 		ctx.ui.setStatus(statusKey, undefined);
 		await cancel(ctx, "Session ended");
 		resources = undefined;
+		reviewedPush = undefined;
 	});
-	const trigger = async (
-		ctx: ExtensionContext,
-		command: string,
-		operator = false,
-	) => {
-		const i = intercept(command);
-		const verbs = i
-			? []
-			: Array.from(command.matchAll(/\bgit(?:\.exe)?[ \t]+([\w-]+)/gi), (m) =>
-					m[1].toLowerCase(),
-				);
-		if (!i && !verbs.length) return;
-		try {
-			if (!run && (await load(getAgentDir()))?.triggers.beforePush === false)
-				return;
-			if (!i) {
-				const aliases = await git(
-					ctx.cwd,
-					["config", "--name-only", "--get-regexp", "^alias\\."],
-					undefined,
-					true,
-				);
-				if (verbs.some((v) => aliases.split(/\r?\n/).includes(`alias.${v}`)))
-					return "Git aliases are not replayable while pre-push review is enabled; use the explicit Git command.";
-				return;
-			}
-			if (i === "unsupported")
-				throw new Error(
-					"Push blocked: use a standalone git push [remote [branch[:refs/heads/destination]]] from the repository, not a wrapper, compound command, or unsupported flag",
-				);
-			return await start(ctx, i, undefined, operator);
-		} catch (e) {
-			return error(e);
-		}
-	};
 	pi.on("tool_call", async (e, ctx) => {
-		const args = e.input as Record<string, unknown>;
+		const { command } = e.input as Record<string, unknown>;
 		if (
-			(e.toolName === "bash" || e.toolName === "powershell") &&
-			typeof args.command === "string"
-		) {
-			const reason = await trigger(ctx, args.command);
-			if (reason) return { block: true, reason };
-		} else if (/(?:^|[_.-])push(?:$|[_.-])/i.test(e.toolName)) {
-			try {
-				if (!run && (await load(getAgentDir()))?.triggers.beforePush === false)
-					return;
-			} catch {
-				/* invalid settings: stay closed */
-			}
-			return {
-				block: true,
-				reason: "Custom push tool not replayable. Use standalone git push.",
-			};
-		}
-	});
-	pi.on("user_bash", async (e, ctx) => {
-		const reason = await trigger(ctx, e.command, true);
-		if (!reason) return;
-		if (run?.wf && ctx.isIdle())
-			pi.sendMessage(
-				{ customType: "peer-review", display: false, content: run.wf.last },
-				{ triggerTurn: true },
+			(e.toolName !== "bash" && e.toolName !== "powershell") ||
+			typeof command !== "string"
+		)
+			return;
+		const intent = intercept(command);
+		if (!intent || intent === "unsupported") return;
+		try {
+			if ((await load(getAgentDir()))?.triggers.beforePush === false) return;
+			check(!run, "Review already active; finish it before retrying");
+			check(
+				!failedThisTurn,
+				"Review did not complete. Do not retry automatically; the operator can push directly or request a fresh review.",
 			);
-		return {
-			result: {
-				output: reason,
-				exitCode: 1,
-				cancelled: false,
-				truncated: false,
-			},
-		};
+			const outgoing = await scope(ctx.cwd, intent);
+			// Git owns no-op pushes and retries of the unchanged reviewed scope.
+			if (outgoing.old && outgoing.base === outgoing.tip) return;
+			if (reviewedPush && same(reviewedPush, outgoing)) return;
+			const next = await start(ctx, { intent, scope: outgoing });
+			return { block: true, reason: `Push deferred for peer review. ${next}` };
+		} catch (e) {
+			return { block: true, reason: error(e) };
+		}
 	});
 	pi.registerTool({
 		name: "peer_review",
@@ -485,7 +415,9 @@ export default function extension(pi: ExtensionAPI) {
 			r.reminders = 0;
 			if (w.phase === "complete" || w.phase === "failed") await close(ctx, r);
 			else status(ctx, r);
-			return result(out);
+			return r.prePush && w.phase === "complete"
+				? result(out, pushHandoff)
+				: result(out);
 		} catch (e) {
 			await close(ctx, r, error(e));
 			throw e;
@@ -540,7 +472,7 @@ export default function extension(pi: ExtensionAPI) {
 						{ command },
 						{ signal: r.controller.signal },
 					);
-					check(!outcome.isError, "Validation command failed; push is blocked");
+					check(!outcome.isError, "Validation command failed");
 					check(
 						same(before, await w.host.snapshot("fix")),
 						"Committed Git scope changed during tests",
@@ -566,7 +498,7 @@ export default function extension(pi: ExtensionAPI) {
 		},
 	});
 	pi.registerCommand("peer-review-stop", {
-		description: "Cancel active review; no push approval",
+		description: "Cancel the active review",
 		async handler(_a, ctx) {
 			await cancel(ctx, "Cancelled by operator");
 		},
@@ -595,12 +527,7 @@ export default function extension(pi: ExtensionAPI) {
 					return;
 				}
 				resources = ctx.getSystemPromptOptions();
-				const text = await start(
-					ctx,
-					undefined,
-					args.trim() || undefined,
-					true,
-				);
+				const text = await start(ctx, undefined, args.trim() || undefined);
 				pi.sendMessage(
 					{ customType: "peer-review", content: text, display: true },
 					{ triggerTurn: true },

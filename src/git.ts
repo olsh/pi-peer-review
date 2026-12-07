@@ -61,7 +61,7 @@ export interface Intent {
 	upstream: boolean;
 }
 const simple = /^[A-Za-z0-9_][A-Za-z0-9_./-]*$/;
-/** Recognize only a standalone push. Visible shell compositions are denied, never partially replayed. */
+/** Decode standalone branch pushes; flag other apparent pushes without interpreting them. */
 export function intercept(command: string): Intent | "unsupported" | undefined {
 	const normalized = command.trim().replace(/(['"])([\w./:-]+)\1/g, "$2");
 	if (
@@ -134,7 +134,7 @@ async function pushEndpoint(
 		["remote", "get-url", "--push", "--all", remote],
 		signal,
 	);
-	return endpoint && !/[\r\n]/.test(endpoint) ? fingerprint(endpoint) : "";
+	return fingerprint(endpoint);
 }
 async function emptyTree(cwd: string, signal?: AbortSignal) {
 	return (await localGit(
@@ -311,8 +311,7 @@ export async function scope(
 		}
 	}
 	await g(["check-ref-format", dest]);
-	// Use local tracking data for the review. The destination is verified only
-	// after review; stale cache entries cannot authorize transmission.
+	// Use local tracking data for review scope. Git checks the live remote when the primary pushes.
 	const fetch = await conf(`remote.${remote}.fetch`);
 	const mappings = trackingRefs(fetch, dest);
 	check(
@@ -445,69 +444,4 @@ export async function scopeStats(s: Scope, signal?: AbortSignal) {
 		if (del !== "-") deleted += Number(del);
 	}
 	return { commits: Number(count), files: rows.length, added, deleted };
-}
-export async function checkTransport(s: Scope, signal: AbortSignal) {
-	check(
-		(await localGit(
-			s.root,
-			["rev-parse", "--is-shallow-repository"],
-			signal,
-		)) === "false",
-		"Review finished, but a shallow checkout cannot authorize an automatic push.",
-	);
-	check(s.endpoint, "Automatic push requires exactly one push URL");
-	const conf = (k: string) => config(s.root, k, signal);
-	check(
-		!(await conf("push.pushOption")) &&
-			!(await conf(`remote.${s.remote}.pushOption`)),
-		"Automatic push does not support configured push options",
-	);
-	for (const k of [
-		"push.followTags",
-		"push.recurseSubmodules",
-		"submodule.recurse",
-	]) {
-		const v = await conf(k);
-		check(!v || ["no", "false", "off", "0"].includes(v), `Unsupported ${k}`);
-	}
-}
-
-export async function replay(s: Scope, i: Intent, signal: AbortSignal) {
-	check(
-		same(s, await scope(s.root, i, signal)),
-		"Outgoing state changed before push",
-	);
-	check(
-		!s.old || s.base === s.old,
-		"Review finished, but this push would not fast-forward. Update your branch before pushing; nothing was pushed.",
-	);
-	await checkTransport(s, signal);
-	signal.throwIfAborted();
-	// If old exists it is the reviewed merge base, so the lease only guards against races.
-	// An immutable source OID also prevents a concurrent local commit from hitching a ride.
-	await git(
-		s.root,
-		[
-			"push",
-			"--no-follow-tags",
-			"--recurse-submodules=no",
-			`--force-with-lease=${s.dest}:${s.old}`,
-			s.remote,
-			`${s.tip}:${s.dest}`,
-		],
-		signal,
-	);
-	if (i.upstream) {
-		try {
-			await git(s.root, [
-				"config",
-				`branch.${branch(s.source)}.remote`,
-				s.remote,
-			]);
-			await git(s.root, ["config", `branch.${branch(s.source)}.merge`, s.dest]);
-		} catch {
-			return "pushed; local upstream configuration failed";
-		}
-	}
-	return "pushed";
 }

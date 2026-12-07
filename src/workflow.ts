@@ -41,7 +41,6 @@ export interface Host {
 	snapshot(mode?: "before-fix" | "fix"): Promise<Scope>;
 	create(scope: Scope, purpose: ReviewPurpose): Reviewer | Promise<Reviewer>;
 	patch(scope: Scope, round: number, purpose: ReviewPurpose): Promise<string>;
-	finish(scope: Scope): Promise<string>;
 	note(event: WorkflowEvent): void;
 	signal: AbortSignal;
 }
@@ -87,7 +86,6 @@ export class Workflow {
 	validated?: { tip: string; command: string };
 	invalid = 0;
 	stopReason = "";
-	push = "not authorized";
 	last =
 		"Call peer_review_exchange with reply={} to begin independent investigation.";
 	constructor(cfg: Config, host: Host) {
@@ -136,7 +134,6 @@ export class Workflow {
 			validation: this.validations,
 			simplification: this.simplification,
 			stopReason: this.stopReason,
-			push: this.push,
 		};
 	}
 	private output(text: string) {
@@ -206,7 +203,6 @@ export class Workflow {
 		this.host.signal.throwIfAborted();
 		this.simplification = simplification;
 		this.host.note({ type: "simplification", result: simplification });
-		this.push = await this.host.finish(this.scope);
 		this.phase = "complete";
 		this.stopReason =
 			(more ? "Round limit reached" : "Continuation threshold not met") +
@@ -222,7 +218,7 @@ export class Workflow {
 			JSON.stringify(
 				message("REVIEW_COMPLETED", this.round, {
 					...this.summary(),
-					task: "Report the review outcome and any simplification suggestions separately. Suggestions are advisory; do not implement them without a new operator request. Do not retry the push.",
+					task: "Report the review outcome and any simplification suggestions separately. Suggestions are advisory; do not implement them without a new operator request.",
 				}),
 			),
 		);

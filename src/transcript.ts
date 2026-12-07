@@ -175,10 +175,7 @@ export class Transcript {
 				this.add("Review status", event.text, { level: "debug" });
 				break;
 			case "dispute":
-				this.add(
-					"Dispute",
-					`Unresolved disputes: ${event.ids.join(", ")}. Push is blocked.`,
-				);
+				this.add("Dispute", `Unresolved disputes: ${event.ids.join(", ")}.`);
 				break;
 			case "reviewer-retry":
 				this.clearPreview();
@@ -278,7 +275,6 @@ export class Transcript {
 						`${event.phase === "complete" ? "Completed" : "Failed"} · ${s.stopReason}`,
 						`${s.rounds}/${s.started} rounds completed · ${s.findings} ${s.findings === 1 ? "finding" : "findings"}${priorities ? ` (${priorities})` : ""}`,
 						`${s.confirmed} confirmed · ${s.withdrawn} withdrawn · ${s.disputed} disputed · ${s.fixed} fixed`,
-						`Push: ${s.push}`,
 					].join("\n"),
 				);
 				break;

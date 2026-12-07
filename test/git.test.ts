@@ -13,7 +13,6 @@ import {
 	lock,
 	diff,
 	simplificationDiff,
-	replay,
 	same,
 	intercept,
 	type Intent,
@@ -25,7 +24,7 @@ const intent: Intent = {
 	dst: "refs/heads/reviewed",
 	upstream: true,
 };
-await test("local bare remote: exact approval, multiple commits, races, upstream and locks", async (t) => {
+await test("local bare remote: exact review scope, multiple commits, upstream and locks", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "pi review git "));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	process.env.GIT_CONFIG_GLOBAL = join(dir, "empty");
@@ -59,9 +58,6 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 		/explicit refs\/heads/,
 	);
 	const s = new AbortController().signal;
-	await g("config", "--add", "remote.origin.pushOption", "ci.skip");
-	await assert.rejects(replay(await scope(work, intent), intent, s), /options/);
-	await g("config", "--unset-all", "remote.origin.pushOption");
 	await g("config", "remote.origin.push", "refs/heads/main:refs/heads/release");
 	await assert.rejects(
 		scope(work, { remote: "origin", src: "main", upstream: false }),
@@ -81,12 +77,17 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	const b = await scope(work, intent);
 	assert.equal(same(a, b), false);
 	assert.equal(same(a, b, true), true);
-	await assert.rejects(replay(a, intent, s));
-	await assert.rejects(replay(b, { ...intent, dst: "refs/heads/other" }, s));
+	assert.equal(
+		same(b, await scope(work, { ...intent, dst: "refs/heads/other" })),
+		false,
+	);
 	await g("remote", "add", "other", remote);
-	await assert.rejects(replay(b, { ...intent, remote: "other" }, s));
+	assert.equal(
+		same(b, await scope(work, { ...intent, remote: "other" })),
+		false,
+	);
 	assert.equal(await git(remote, ["branch", "--list"]), "");
-	assert.equal(await replay(b, intent, s), "pushed");
+	await g("push", "-u", "origin", `HEAD:${b.dest}`);
 	assert.equal(await git(remote, ["rev-parse", "refs/heads/reviewed"]), b.tip);
 	assert.equal(await g("config", "branch.main.merge"), "refs/heads/reviewed");
 	await g(
@@ -100,7 +101,7 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	await commit("third");
 
 	// A destination created at an advanced main must not prevent review of the
-	// pending topic patch, but the extension must not overwrite that destination.
+	// pending topic patch.
 	await g("switch", "-c", "diverged", b.tip);
 	await commit("remote-only");
 	await g("push", "other", "HEAD:refs/heads/diverged");
@@ -119,10 +120,6 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	assert.equal(
 		await diff(await scope(work, undefined, s, "other/diverged")),
 		pending,
-	);
-	await assert.rejects(
-		replay(divergent, divergentIntent, s),
-		/would not fast-forward/,
 	);
 	assert.equal(await git(remote, ["rev-parse", divergent.dest]), divergent.old);
 	const shallow = join(dir, "shallow");
@@ -243,13 +240,11 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	try {
 		assert.deepEqual(await scope(work, { upstream: false }), c);
 		assert.match(await diff(c), /\+third/);
-		await assert.rejects(replay(c, { upstream: false }, s), /Git push failed/);
 	} finally {
 		await rename(offline, remote);
 	}
 	await git(remote, ["update-ref", c.dest, a.tip, b.tip]);
 	assert.deepEqual(await scope(work, { upstream: false }), c);
-	await assert.rejects(replay(c, { upstream: false }, s), /Git push failed/);
 	assert.equal(await git(remote, ["rev-parse", c.dest]), a.tip);
 	await g("fetch", "origin");
 	await writeFile(join(work, "dirty"), "untracked-only\n");
@@ -276,7 +271,7 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 		[external, { path: join(work, "original"), content: "original" }],
 	);
 	assert.doesNotMatch(await diff(dirty), /(?:untracked|staged|unstaged)-only/);
-	assert.equal(await replay(dirty, intent, s), "pushed");
+	await g("push", "origin", `HEAD:${dirty.dest}`);
 	assert.equal(await git(remote, ["rev-parse", dirty.dest]), c.tip);
 	assert.equal(
 		await git(remote, ["show", `${dirty.dest}:original`]),
@@ -284,7 +279,7 @@ await test("local bare remote: exact approval, multiple commits, races, upstream
 	);
 	assert.equal(await g("status", "--porcelain"), status);
 });
-await test("first push reviews only the topic but still leases an absent destination", async (t) => {
+await test("new branch review uses the fork and keeps the cached destination separate", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "pi review first "));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const remote = join(dir, "remote"),
@@ -321,7 +316,6 @@ await test("first push reviews only the topic but still leases an absent destina
 		dst: `refs/heads/${name}`,
 		upstream: false,
 	});
-	const signal = new AbortController().signal;
 	const atBaseline = newBranch("at-baseline");
 	const empty = await scope(work, atBaseline);
 	assert.equal(empty.base, empty.tip);
@@ -329,7 +323,7 @@ await test("first push reviews only the topic but still leases an absent destina
 	assert.equal(await diff(empty), "");
 	assert.equal(await changesets(empty, 0), "");
 	assert.equal((await scopeStats(empty)).commits, 0);
-	assert.equal(await replay(empty, atBaseline, signal), "pushed");
+	await g("push", "origin", `HEAD:${empty.dest}`);
 	assert.equal(await git(remote, ["rev-parse", empty.dest]), baseline);
 
 	await g("switch", "-c", "topic");
@@ -359,11 +353,9 @@ await test("first push reviews only the topic but still leases an absent destina
 		deleted: 0,
 	});
 
-	// Another clone creates the destination at an ancestor of the reviewed tip.
-	// It would fast-forward without the empty lease. Do not fetch this change.
+	// The review scope is local until the new destination is fetched.
 	await git(other, ["push", "origin", `${baseline}:${pending.dest}`]);
 	assert.deepEqual(await scope(work, topic), pending);
-	await assert.rejects(replay(pending, topic, signal), /Git push failed/);
 	assert.equal(await git(remote, ["rev-parse", pending.dest]), baseline);
 
 	await g("switch", "--orphan", "unrelated");

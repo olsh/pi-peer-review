@@ -1459,19 +1459,18 @@ await test("replay restores selection, keeps clean printed text and preserves no
 	assert.match(sent, /"toolCallId":"legacy-read"/);
 });
 
-await test("manual and intercepted push reviews stop at the shared Plan Mode guard", async (t) => {
+await test("Plan Mode still prevents starting a peer review without intercepting operator pushes", async (t) => {
 	const f = await setup(t, "package");
 	await f.session.prompt("/plan");
 	await f.session.prompt("/peer-review");
 	assert.match(f.notifications.at(-1) ?? "", /Exit Plan Mode/);
-	const blocked = await f.session.extensionRunner.emitUserBash({
+	const intercepted = await f.session.extensionRunner.emitUserBash({
 		type: "user_bash",
 		cwd: f.cwd,
 		command: "git push",
 		excludeFromContext: false,
 	});
-	assert.equal(blocked?.result?.exitCode, 1);
-	assert.match(blocked.result.output, /Exit Plan Mode/);
+	assert.equal(intercepted, undefined);
 	assert.equal(f.primary.state.callCount, 0);
 });
 

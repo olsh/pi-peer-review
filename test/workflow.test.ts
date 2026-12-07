@@ -72,7 +72,6 @@ function rig(responses: unknown[], maxRounds = 3, maxDebateTurns = 2) {
 	const purposes: ReviewPurpose[] = [];
 	const transcript = new Transcript();
 	let tip = "a",
-		pushes = 0,
 		disposals = 0;
 	const ctl = new AbortController();
 	const w = new Workflow(
@@ -104,10 +103,6 @@ function rig(responses: unknown[], maxRounds = 3, maxDebateTurns = 2) {
 				purpose === "simplification"
 					? samplePatch
 					: `all changes base..${s.tip}`,
-			finish: async () => {
-				pushes++;
-				return "pushed";
-			},
 			note: (event) => transcript.workflow(event),
 		},
 	);
@@ -117,7 +112,7 @@ function rig(responses: unknown[], maxRounds = 3, maxDebateTurns = 2) {
 		snapshots,
 		purposes,
 		transcript,
-		counts: () => [pushes, disposals],
+		disposals: () => disposals,
 		validate() {
 			tip = "b";
 			w.validated = { tip, command: "test sample" };
@@ -141,7 +136,6 @@ for (const ps of [[0], [1], [2], [3], [3, 0, 2]])
 		);
 		assert.match(request, /smallest fix supported by the evidence/);
 		assert.equal(r.w.phase, "remediate");
-		assert.equal(r.counts()[0], 0);
 		r.validate();
 		await r.w.step(
 			message("FIX_RESULT", 1, {
@@ -174,7 +168,7 @@ for (const ps of [[0], [1], [2], [3], [3, 0, 2]])
 			status: "complete",
 			suggestions: [sampleSuggestion],
 		});
-		assert.deepEqual(r.counts(), [1, r.snapshots.length]);
+		assert.equal(r.disposals(), r.snapshots.length);
 	});
 await test("withdrawn high severity does not continue", async () => {
 	const r = rig([
@@ -278,9 +272,8 @@ await test("a hypothetical city alias is not confirmed by repeating it", async (
 	assert.equal(r.w.phase, "failed");
 	assert.equal(r.w.summary().disputed, 1);
 	assert.equal(r.w.summary().confirmed, 0);
-	assert.equal(r.counts()[0], 0);
 });
-await test("dispute remains visible; still fix undisputed findings and never push", async () => {
+await test("dispute remains visible; still fix undisputed findings", async () => {
 	const r = rig(
 		[
 			verdict([0, 3]),
@@ -316,10 +309,9 @@ await test("dispute remains visible; still fix undisputed findings and never pus
 	assert.equal(r.w.summary().fixed, 1);
 	assert.deepEqual(r.purposes, ["correctness"]);
 	assert.equal(r.w.phase, "failed");
-	assert.equal(r.counts()[0], 0);
 	assert.match(
 		r.transcript.snapshot(),
-		/Unresolved disputes: R1F1[\s\S]+Failed · Debate limit[\s\S]+Push: not authorized/,
+		/Unresolved disputes: R1F1[\s\S]+Failed · Debate limit/,
 	);
 	assert.doesNotMatch(r.transcript.snapshot(), /Revised finding/);
 	assert.doesNotMatch(r.snapshots[0][1], /"revision"/);
@@ -350,7 +342,7 @@ await test("a failed fix stays visible in the transcript", async () => {
 		r.transcript.snapshot(),
 		/Author · Round 1 fix report\nR1F1 · failed[\s\S]+Validation\nReported failed on b\nContract test still fails/,
 	);
-	assert.equal(r.counts()[0], 0);
+	assert.notEqual(r.w.phase, "complete");
 });
 await test("final round still remediates and missing validation blocks completion", async () => {
 	for (const valid of [false, true]) {
@@ -381,7 +373,7 @@ await test("final round still remediates and missing validation blocks completio
 			await p;
 			assert.match(r.w.stopReason, /not had another/);
 		} else await assert.rejects(p, /tested fix/);
-		assert.equal(r.counts()[0], Number(valid));
+		assert.equal(r.w.phase === "complete", valid);
 	}
 });
 await test("malformed output has one recovery; aborted workflow cannot finish", async () => {
@@ -401,7 +393,7 @@ await test("malformed output has one recovery; aborted workflow cannot finish", 
 	const stopped = rig([]);
 	stopped.ctl.abort();
 	await assert.rejects(stopped.w.step({}));
-	assert.equal(stopped.counts()[0], 0);
+	assert.notEqual(stopped.w.phase, "complete");
 });
 await test("advisory schema limits the pass to three evidenced suggestions", () => {
 	assert.deepEqual(parseSuggestions(emptyAdvisory, samplePatch), []);
@@ -475,7 +467,7 @@ await test("suggestions must point to an actual tip-side hunk; a bad location ge
 	assert.throws(() => parseAt("old name", 7), /tip-side/);
 	assert.throws(() => parseAt("deleted", 1), /tip-side/);
 });
-await test("invalid advisory output is reported separately and does not block an otherwise approved push", async () => {
+await test("invalid advisory output is reported separately and does not fail the review", async () => {
 	const r = rig([verdict([]), {}, verdict([])]);
 	r.transcript.configure("debug", "p/m");
 	const result = JSON.parse(await r.w.step({}));
@@ -483,14 +475,14 @@ await test("invalid advisory output is reported separately and does not block an
 	assert.equal(result.payload.findings, 0);
 	assert.deepEqual(result.payload.simplification, { status: "unavailable" });
 	assert.equal(r.snapshots[1].length, 2);
-	assert.deepEqual(r.counts(), [1, 2]);
+	assert.equal(r.disposals(), 2);
 	assert.match(
 		r.transcript.snapshot(),
 		/Simplification review · Reviewer reply was invalid/,
 	);
 	assert.match(
 		r.transcript.snapshot(),
-		/Simplification review unavailable[\s\S]+Push: pushed/,
+		/Simplification review unavailable[\s\S]+Completed/,
 	);
 });
 await test("an empty final net diff skips the simplification model call", async () => {
@@ -499,9 +491,9 @@ await test("an empty final net diff skips the simplification model call", async 
 	await r.w.step({});
 	assert.deepEqual(r.purposes, ["correctness"]);
 	assert.deepEqual(r.w.summary().simplification, { status: "no-changes" });
-	assert.deepEqual(r.counts(), [1, 1]);
+	assert.equal(r.disposals(), 1);
 });
-await test("a cancellation or changed Git scope during the advisory pass prevents push", async () => {
+await test("a cancellation or changed Git scope during the advisory pass prevents completion", async () => {
 	for (const cancel of [true, false]) {
 		const r = rig([verdict([]), emptyAdvisory]);
 		const create = r.w.host.create;
@@ -527,7 +519,8 @@ await test("a cancellation or changed Git scope during the advisory pass prevent
 			r.w.step({}),
 			cancel ? /Cancelled/ : /Git state changed/,
 		);
-		assert.deepEqual(r.counts(), [0, 2]);
+		assert.notEqual(r.w.phase, "complete");
+		assert.equal(r.disposals(), 2);
 	}
 });
 await test("an author response needs structured evidence and a decision consistent with its question", async () => {

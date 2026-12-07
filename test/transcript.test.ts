@@ -126,7 +126,7 @@ await test("info keeps discussion and disputes without tool activity or raw repl
 			"Scope · Round 1\n3 commits, 5 files, +756/-123",
 			"Author (provider/author-model) · Round 1\nR1F1 · needs evidence\nChecked: Read the caller.\nEstablishes: No current caller passes the input.\nOpen question: Which supported caller passes it?",
 			"Reviewer (provider/reviewer-model) · Round 1\nR1F1 · confirm\nChecked the caller.",
-			"Dispute\nUnresolved disputes: R1F1. Push is blocked.",
+			"Dispute\nUnresolved disputes: R1F1.",
 		].join("\n\n"),
 	);
 });

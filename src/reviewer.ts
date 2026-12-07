@@ -32,8 +32,8 @@ const rubric = readFileSync(
 	new URL("../docs/vendor/rubric.md", import.meta.url),
 	"utf8",
 );
-export const result = (text: string) => ({
-	content: [{ type: "text" as const, text }],
+export const result = (...blocks: string[]) => ({
+	content: blocks.map((text) => ({ type: "text" as const, text })),
 	details: undefined,
 });
 // Use the reviewer's committed-tree readers, not the primary's live-workspace tools.
