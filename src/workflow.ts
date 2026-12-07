@@ -296,25 +296,22 @@ export class Workflow {
 			return this.repair(e);
 		}
 		this.invalid = 0;
-		if (report.status === "skipped") {
-			await this.host.snapshot();
-			this.host.signal.throwIfAborted();
-			this.cleanup = report;
-			this.host.note({ type: "cleanup", report });
-			return this.complete();
-		}
-		const scope = await this.host.snapshot("fix");
-		this.host.signal.throwIfAborted();
-		const tested = this.testedCommit(scope, report.head);
-		check(
-			tested,
-			"Missing tested cleanup commit or Git scope changed after cleanup validation",
+		const scope = await this.host.snapshot(
+			report.status === "applied" ? "fix" : undefined,
 		);
-		this.validations.push(`${tested.command}: ${report.validation}`);
+		this.host.signal.throwIfAborted();
+		if (report.status === "applied") {
+			const tested = this.testedCommit(scope, report.head);
+			check(
+				tested,
+				"Missing tested cleanup commit or Git scope changed after cleanup validation",
+			);
+			this.validations.push(`${tested.command}: ${report.validation}`);
+			this.scope = scope;
+		}
 		this.cleanup = { status: report.status, summary: report.summary };
 		this.host.note({ type: "cleanup", report });
-		this.scope = scope;
-		// Finish the active workflow on this exact validated tip, without another review.
+		// Finish the active workflow without restarting review.
 		return this.complete();
 	}
 	async step(value: unknown) {

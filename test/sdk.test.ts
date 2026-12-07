@@ -1046,29 +1046,45 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 			changedTip,
 		);
 
-		const nativeRealpath = fs.realpath;
-		let preflightStarted!: () => void;
-		let resumePreflight!: () => void;
-		const preflightReady = new Promise<void>((resolve) => {
-			preflightStarted = resolve;
-		});
-		const preflightResume = new Promise<void>((resolve) => {
-			resumePreflight = resolve;
-		});
-		const mockRealpath = t.mock.method(
-			fs,
-			"realpath",
-			async (...args: Parameters<typeof nativeRealpath>) => {
-				if (
-					String(args[0]).replaceAll("\\", "/") === work.replaceAll("\\", "/")
-				) {
-					preflightStarted();
-					await preflightResume;
-				}
-				return nativeRealpath(...args);
-			},
-		);
-		syncBuiltinESMExports();
+		const cancelDuringCheckoutLookup = async (prompt: string) => {
+			const nativeRealpath = fs.realpath;
+			let lookupStarted!: () => void;
+			let resumeLookup!: () => void;
+			const lookupReady = new Promise<void>((resolve) => {
+				lookupStarted = resolve;
+			});
+			const lookupResume = new Promise<void>((resolve) => {
+				resumeLookup = resolve;
+			});
+			const mockRealpath = t.mock.method(
+				fs,
+				"realpath",
+				async (...args: Parameters<typeof nativeRealpath>) => {
+					if (
+						String(args[0]).replaceAll("\\", "/") === work.replaceAll("\\", "/")
+					) {
+						lookupStarted();
+						await lookupResume;
+					}
+					return nativeRealpath(...args);
+				},
+			);
+			syncBuiltinESMExports();
+			const lookupRun = session.prompt(prompt);
+			try {
+				await Promise.race([
+					lookupReady,
+					lookupRun.then(() => assert.fail("Checkout lookup was not paused")),
+				]);
+				await session.prompt("/peer-review-stop");
+			} finally {
+				resumeLookup();
+				await lookupRun.finally(() => {
+					mockRealpath.mock.restore();
+					syncBuiltinESMExports();
+				});
+			}
+		};
 		primary.setResponses([
 			call("bash", { command: "git push origin HEAD:refs/heads/preflight" }),
 			(ctx) => {
@@ -1079,20 +1095,7 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 			},
 		]);
 		const beforePreflightReview = peer.state.callCount;
-		const preflightRun = session.prompt("Cancel during the Git scope lookup");
-		try {
-			await Promise.race([
-				preflightReady,
-				preflightRun.then(() => assert.fail("Scope lookup was not paused")),
-			]);
-			await session.prompt("/peer-review-stop");
-		} finally {
-			resumePreflight();
-			await preflightRun.finally(() => {
-				mockRealpath.mock.restore();
-				syncBuiltinESMExports();
-			});
-		}
+		await cancelDuringCheckoutLookup("Cancel during the Git scope lookup");
 		assert.equal(peer.state.callCount, beforePreflightReview);
 		assert.equal(await git(remote, ["branch", "--list", "preflight"]), "");
 		assert.match(
@@ -1331,48 +1334,13 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 		);
 
 		await approveWithoutPushing(revokedPush);
-		let discoveryStarted!: () => void;
-		let resumeDiscovery!: () => void;
-		const startedDiscovery = new Promise<void>((resolve) => {
-			discoveryStarted = resolve;
-		});
-		const resumeLookup = new Promise<void>((resolve) => {
-			resumeDiscovery = resolve;
-		});
-		const pauseCheckout = t.mock.method(
-			fs,
-			"realpath",
-			async (...args: Parameters<typeof fs.realpath>) => {
-				if (
-					String(args[0]).replaceAll("\\", "/") === work.replaceAll("\\", "/")
-				) {
-					discoveryStarted();
-					await resumeLookup;
-				}
-				return nativeRealpath(...args);
-			},
-		);
-		syncBuiltinESMExports();
 		primary.setResponses([
 			call("peer_review", {}),
 			reply("Stopped during setup."),
 		]);
-		const lookupRun = session.prompt(
+		await cancelDuringCheckoutLookup(
 			"Reassess again, then cancel during checkout discovery",
 		);
-		try {
-			await Promise.race([
-				startedDiscovery,
-				lookupRun.then(() => assert.fail("Checkout lookup was not paused")),
-			]);
-			await session.prompt("/peer-review-stop");
-		} finally {
-			resumeDiscovery();
-			await lookupRun.finally(() => {
-				pauseCheckout.mock.restore();
-				syncBuiltinESMExports();
-			});
-		}
 		assert.match(notifications.at(-1) ?? "", /Cancelled by operator/);
 		primary.setResponses([
 			revokedPush,
