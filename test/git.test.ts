@@ -592,7 +592,7 @@ await test("direct compound pushes are distinguished from literal text and stand
 		"git push --dry-run origin main;",
 		"git push --dry-run origin main\n# only a comment",
 		"git switch push; git status",
-		"args=(git push origin main); printf '%s\\n' \"${args[@]}\"",
+		"args=(git push origin main); declare -p args",
 		"args=(git push origin main",
 		"printf '%s\\n' 'sample; git push origin main'",
 		"git status # ; git push origin main\ngit diff",
