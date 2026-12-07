@@ -14,7 +14,8 @@
   },
   "pi": {
     "extensions": [
-      "./src/extension.ts"
+      "./src/extension.ts",
+      "./src/plan-mode/index.ts"
     ]
   },
   "scripts": {

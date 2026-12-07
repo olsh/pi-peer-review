@@ -21,7 +21,7 @@ Once a correctness review reaches successful completion, the workflow takes the 
 
 ## Automatic Plan Advisor
 
-- `src/plan-mode/` adapts Pi's MIT-licensed `packages/coding-agent/examples/extensions/plan-mode` at **800bd82733d8ef7bbface0d9dc687b9bb857af19** (1.8.0). Its entry point is deliberately excluded from the default package manifest so existing `/plan` installs are not replaced or double-loaded. It can also run by itself.
+- `src/plan-mode/` adapts Pi's MIT-licensed `packages/coding-agent/examples/extensions/plan-mode` at **800bd82733d8ef7bbface0d9dc687b9bb857af19** (1.8.0). The package manifest loads its entry point by default alongside the reviewer. It can also run by itself. Operators with another `/plan` extension can disable either copy in Pi.
 - `/plan-advisor-settings` stores a separate toggle and model choice. The versioned format interprets legacy settings as Off, keeping the model but not the old workspace grants. There is no Codex rubric, remediation, or push authorization in this path.
 - A temporary virtual route restores the primary selection before Pi runs its request context filters. A session-unique in-process adapter sees the filtered transcript and makes each author request privately. The model-only bridge provides permission-checked nested tools. Its private evidence and the revision prompt are projected in memory before system-aware filtering; only public control flow reaches the host stream. The advisor uses a fresh bounded native Pi `Agent`.
 - Plan Mode publishes a single diff (plain `−`/`+` in RPC and print) or shows a failure status. Model history and execution use the clean plan. Neither an advisor response nor an error authorizes execution.

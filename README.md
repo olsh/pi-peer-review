@@ -12,7 +12,7 @@ Give Git read access to the private `olsh/pi-peer-review` repository first (for 
 pi install git:github.com/olsh/pi-peer-review@v0.1.0
 ```
 
-Restart Pi or `/reload`. For local development, from the checkout use `npm ci` and `pi install .` (or `pi -e .` for one invocation). Use `pi list` to see the installed source. To uninstall, `pi remove git:github.com/olsh/pi-peer-review@v0.1.0` or `pi remove <local-source>`; restart/reload. Optionally delete `peer-review.json` from the Pi agent directory. There is no registry publication or hook installed by the package.
+Restart Pi or `/reload`. For local development, from the checkout use `npm ci` and `pi install .` (or `pi -e .` for one invocation). Use `pi list` to see the installed source. To uninstall, `pi remove git:github.com/olsh/pi-peer-review@v0.1.0` or `pi remove <local-source>`; restart/reload. Optionally delete `peer-review.json` and `plan-advisor.json` from the Pi agent directory. There is no registry publication or hook installed by the package.
 
 ## Settings
 
@@ -36,11 +36,11 @@ The user-level file is `<Pi agent directory>/peer-review.json` (normally `~/.pi/
 
 New settings automatically share callable tools marked read-only by Pi, subject to the exclusions below. Older settings keep their `readOnlyTools` list as an additional limit (no tools if omitted or empty). If a listed tool is unavailable or no longer eligible, review stops and `/peer-review permissions` names it. To switch to automatic sharing, open **Read-only tool sharing** in `/peer-review-settings`, confirm the migration, then select **Save**. Ordinary edits leave the legacy allowlist in place. To restrict what the reviewer can access, hide tools or disable untrusted MCP servers in Pi. Do not put credentials in this file. A repository cannot opt itself out via a project-local settings file.
 
-## Optional: automatic Plan Advisor
+## Plan Mode and Plan Advisor
 
-[Plan Mode](src/plan-mode/README.md) is not loaded by default. Disable other copies before trying `pi -e ./src/plan-mode/index.ts`. To load it permanently, add its absolute path to `extensions` in the Pi agent directory’s `settings.json`, then reload.
+[Plan Mode](src/plan-mode/README.md) loads with `pi-peer-review`; no separate install is needed. If you previously added `src/plan-mode/index.ts` to your Pi settings, remove that manual entry. If you use another Plan Mode extension, disable one copy to avoid conflicting `/plan` commands. You can disable the bundled entry with `pi config`.
 
-`/plan-advisor-settings` has a **Model** picker and an **On/Off** switch. Legacy settings retain their model and start Off. With the advisor On, the draft and permitted workspace evidence can be sent to that provider, including uncommitted content. Native inspection is automatic; Pi permissions still apply. The primary can use active Bash to draft the plan, but the advisor cannot.
+Automatic advisor feedback is off by default. Run `/plan-advisor-settings` to select a **Model**, then reopen it and set **Advisor → On**. Legacy settings retain their model and start Off. With the advisor On, the draft and permitted workspace evidence can be sent to that provider, including uncommitted content. Native inspection is automatic; Pi permissions still apply. The primary can use active Bash to draft the plan, but the advisor cannot.
 
 `/plan` shows one final plan with deletions struck through and additions highlighted. The draft and critique stay private, and only **Execute** starts work on the clean plan. See the [Plan Mode README](src/plan-mode/README.md) for tool scope and data sharing.
 

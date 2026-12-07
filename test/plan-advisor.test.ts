@@ -61,9 +61,8 @@ const names = (ctx: TranscriptContext) =>
 type Provider = ReturnType<typeof fauxProvider>;
 async function setup(
 	t: TestContext,
-	withPlan = true,
+	source: "standalone" | "package" = "standalone",
 	advisorWindow?: number,
-	withReview = false,
 ) {
 	const dir = await mkdtemp(join(tmpdir(), "pi-private-plan-"));
 	const cwd = join(dir, "workspace");
@@ -89,7 +88,10 @@ async function setup(
 	const runtime = await ModelRuntime.create({ refreshOnCreate: false });
 	runtime.registerNativeProvider(primary.provider);
 	runtime.registerNativeProvider(advisor.provider);
-	const settings = SettingsManager.inMemory({ retry: { enabled: false } });
+	const settings = SettingsManager.inMemory({
+		retry: { enabled: false },
+		packages: source === "package" ? [root] : [],
+	});
 	const sessionManager = SessionManager.inMemory(cwd);
 	let session: Awaited<ReturnType<typeof createAgentSession>>["session"];
 	const calls: { name: string; parent?: string; path: unknown }[] = [];
@@ -140,11 +142,13 @@ async function setup(
 	const loader = new DefaultResourceLoader({
 		cwd,
 		agentDir: home,
-		noExtensions: true,
+		noExtensions: source === "standalone",
 		settingsManager: settings,
-		additionalExtensionPaths: withPlan
-			? [...(withReview ? [root] : []), inject, entry, redact]
-			: [root],
+		additionalExtensionPaths: [
+			inject,
+			...(source === "standalone" ? [entry] : []),
+			redact,
+		],
 		extensionFactories: [
 			(pi) => {
 				pi.on("tool_call", (event) => {
@@ -339,10 +343,22 @@ async function setup(
 	};
 }
 
-await test("the default package does not load optional Plan Mode", async (t) => {
-	const { session } = await setup(t, false);
-	assert.ok(session.extensionRunner.getCommand("peer-review"));
-	assert.equal(session.extensionRunner.getCommand("plan"), undefined);
+await test("installing the package exposes Plan Advisor settings without enabling feedback", async (t) => {
+	const f = await setup(t, "package");
+	assert.ok(f.session.extensionRunner.getCommand("peer-review"));
+	assert.ok(f.session.extensionRunner.getCommand("plan"));
+	assert.ok(f.session.extensionRunner.getCommand("plan-advisor-settings"));
+	await f.selectModel("test");
+	assert.deepEqual(f.settingsOptions, ["Advisor: Off", "Model: not selected"]);
+	assert.deepEqual(await loadAdvisor(f.home), {
+		version: 2,
+		enabled: false,
+		model: f.model,
+	});
+	await f.session.prompt("/plan");
+	await f.plan(reply(draft));
+	assert.equal(f.menus, 1);
+	assert.equal(f.advisor.state.callCount, 0);
 });
 
 await test("settings have only toggle and model; legacy On keeps its model but cannot share tools", async (t) => {
@@ -1283,7 +1299,7 @@ await test("advisor-directed revision cannot dispatch tools", async (t) => {
 });
 
 await test("large plans reach the advisor without a local context estimate and can be published", async (t) => {
-	const f = await setup(t, true, 1500);
+	const f = await setup(t, "standalone", 1500);
 	await f.enable();
 	await f.session.prompt("/plan");
 	const longDraft = `Plan:\n1. **Verify.**\n${"   Check this fixture.\n".repeat(3500).trimEnd()}`;
@@ -1416,7 +1432,7 @@ await test("replay restores selection, keeps clean printed text and preserves no
 });
 
 await test("manual and intercepted push reviews stop at the shared Plan Mode guard", async (t) => {
-	const f = await setup(t, true, undefined, true);
+	const f = await setup(t, "package");
 	await f.session.prompt("/plan");
 	await f.session.prompt("/peer-review");
 	assert.match(f.notifications.at(-1) ?? "", /Exit Plan Mode/);

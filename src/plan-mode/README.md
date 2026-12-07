@@ -1,9 +1,9 @@
 # Plan Mode Extension
 
-Adapted from Pi 1.8.0’s [Plan Mode](https://github.com/earendil-works/pi/tree/800bd82733d8ef7bbface0d9dc687b9bb857af19/packages/coding-agent/examples/extensions/plan-mode) under the [MIT license](LICENSE). See the [package README](../../README.md#optional-automatic-plan-advisor) for installation.
+Adapted from Pi 1.8.0’s [Plan Mode](https://github.com/earendil-works/pi/tree/800bd82733d8ef7bbface0d9dc687b9bb857af19/packages/coding-agent/examples/extensions/plan-mode) under the [MIT license](LICENSE). Loaded by default with `pi-peer-review`. See the [package README](../../README.md#plan-mode-and-plan-advisor) for configuration.
 
 - Run `/plan` (Ctrl+Alt+P or `--plan`) and request a numbered plan. `/plan <goal>` supplies a separate goal. Bold step titles become progress labels.
-- Use `/plan-advisor-settings` to select a model and turn the advisor On. Legacy settings keep their model but start Off.
+- Automatic feedback is off by default. Use `/plan-advisor-settings` to select a model and turn the advisor On. Legacy settings keep their model but start Off.
 - **Execute**, **Stay**, and **Refine** operate on the clean plan. `/todos` shows progress. Standalone `<!-- [DONE:n] -->` comments (or legacy `[DONE:n]`) mark steps complete and update the checklist. Mode and progress follow the active branch.
 
 ## Revisions and warnings
