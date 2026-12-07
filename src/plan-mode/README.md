@@ -12,7 +12,7 @@ When the advisor prompts a revision, Plan Mode aligns corresponding steps and co
 
 Plan Mode adds no per-run request, context, evidence, or time budgets. Pi and the selected providers still enforce their own limits, and you can cancel a run at any time.
 
-An invalid-draft warning means Plan Mode did not accept the primary planner’s reply. It does not mean the advisor rejected it. The warning reports the validation failure (for example, a missing `Plan:` heading or duplicate step numbers) without quoting the private reply. Failed, interrupted, and output-limited requests have separate messages. Warnings omit provider diagnostics. An invalid draft or an unsuccessful or cancelled review or revision never offers a plan for execution.
+An invalid-draft warning means Plan Mode did not accept the primary planner’s reply. It does not mean the advisor rejected it. The expected format is an unfenced `Plan:` heading with top-level numbered steps. Standalone Markdown variants such as `## Plan` and `**Plan**:` also work. The warning reports the validation failure (for example, a missing heading or duplicate step numbers) without quoting the private reply. Failed, interrupted, and output-limited requests have separate messages. Warnings omit provider diagnostics. An invalid draft or an unsuccessful or cancelled review or revision never offers a plan for execution.
 
 ## Tools and data
 

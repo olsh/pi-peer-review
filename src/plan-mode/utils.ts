@@ -11,8 +11,10 @@ export interface Plan {
 	steps: TodoItem[];
 }
 
-const planHeading =
-	/^[ \t]{0,3}(?:#{1,6}[ \t]+)?(?:\*\*)?Plan:(?:\*\*)?[ \t]*$/i;
+const planLabel = /^ {0,3}(?:Plan:|(\*\*|__)Plan:\1|(\*\*|__)Plan\2:?)[ \t]*$/i;
+// Markdown headings can omit the colon and add closing hashes.
+const markdownPlanHeading =
+	/^ {0,3}#{1,6}[ \t]+(?:Plan:?|(\*\*|__)Plan:\1|(\*\*|__)Plan\2:?)(?:[ \t]+#+)?[ \t]*$/i;
 const stepLine = /^([ \t]*)(\d{1,9})[.)]([ \t]+)(\S.*)$/;
 const fence = /^([ \t]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?)(`{3,}|~{3,})(.*)$/;
 const metadata = /^ {0,3}(?:Goal|Constraints):[ \t]+\S/i;
@@ -50,7 +52,10 @@ export function parsePlanBlock(
 	const lines = message.split(/\r?\n/);
 	const prose = new Set(proseLines(lines));
 	let heading = -1;
-	for (const i of prose) if (planHeading.test(lines[i])) heading = i;
+	for (const i of prose) {
+		if (planLabel.test(lines[i]) || markdownPlanHeading.test(lines[i]))
+			heading = i;
+	}
 	if (heading < 0)
 		return {
 			error: "Expected a standalone Plan: heading outside a code block.",

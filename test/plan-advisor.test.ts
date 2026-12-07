@@ -8,7 +8,11 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { getCurrentTools, type TranscriptContext } from "@earendil-works/pi-ai";
+import {
+	getCurrentSystemPrompt,
+	getCurrentTools,
+	type TranscriptContext,
+} from "@earendil-works/pi-ai";
 import {
 	fauxAssistantMessage as reply,
 	fauxProvider,
@@ -29,7 +33,10 @@ import { Markdown } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { localGit } from "../src/git.ts";
 import { loadAdvisor } from "../src/plan-mode/advisor.ts";
-import { planMessage } from "../src/plan-mode/plan-display.ts";
+import {
+	cleanPlanMessage,
+	planMessage,
+} from "../src/plan-mode/plan-display.ts";
 import {
 	batchTool,
 	gitTool,
@@ -547,6 +554,30 @@ await test("streams no draft or critique, publishes one diff, and executes only 
 					entry.type === "custom" && entry.customType === "plan-complete",
 			).length,
 		1,
+	);
+});
+
+await test("the primary receives an unfenced plan example and Markdown headings work in both draft and revision", async (t) => {
+	const f = await setup(t);
+	await f.enable();
+	await f.session.prompt("/plan");
+	const markdownDraft = draft.replace("Plan:", "## Plan");
+	const markdownRevision = revised.replace("## Plan:", "**Plan**:");
+	const author = (plan: string) => (ctx: TranscriptContext) => {
+		assert.match(getCurrentSystemPrompt(ctx.messages), /^Plan:\n1\. \*\*/m);
+		return reply(plan);
+	};
+	f.advisor.setResponses([approve(concern)]);
+	await f.plan(author(markdownDraft), author(markdownRevision));
+	assert.equal(f.advisor.state.callCount, 1, f.notifications.join("\n"));
+	assert.equal(f.menus, 1, f.notifications.join("\n"));
+	const final = f.session.sessionManager.getBranch().at(-1);
+	assert.ok(
+		final?.type === "custom_message" && final.customType === "plan-final",
+	);
+	assert.equal(
+		cleanPlanMessage(final.content, final.details),
+		markdownRevision,
 	);
 });
 
@@ -1729,6 +1760,34 @@ await test("plan parsing preserves short steps, exact action text and identifier
 		),
 		undefined,
 	);
+});
+
+await test("plan heading variants preserve source Markdown without accepting fenced examples or unrelated headings", () => {
+	for (const heading of [
+		"Plan:",
+		"**Plan:**",
+		"**Plan**:",
+		"__Plan__:",
+		"## Plan",
+		"## **Plan:** ##",
+		"### Plan: ###",
+	]) {
+		const text = `${heading}\n\n1. Build`;
+		assert.deepEqual(extractPlan(text), {
+			text,
+			steps: [{ step: 1, text: "Build", completed: false }],
+		});
+		assert.equal(extractPlan(`\`\`\`markdown\n${text}\n\`\`\``), undefined);
+		assert.equal(extractPlan(`${heading}\n- Not a numbered step`), undefined);
+	}
+	for (const heading of [
+		"Plan",
+		"## Rollout Plan",
+		"## Plan: draft",
+		"> ## Plan",
+	]) {
+		assert.equal(extractPlan(`${heading}\n1. Build`), undefined);
+	}
 });
 
 await test("streamed completion markers respect line endings and fences across chunks", () => {

@@ -63,7 +63,13 @@ const progressInstructions = `As soon as you finish a step, report what you comp
 
 Use the exact step number and keep the comment delimiters. Do not put the marker in thinking or a code block, and do not save up markers for the final reply. End with a short summary of changes and verification, not a list of markers.`;
 const drafting = `You are in Plan Mode. Plan the latest user request using the conversation and available tools. Use Bash only to inspect the workspace. Do not make changes or execute the plan. If plan_batch is available, use {} to list inspection tools. If you cannot verify something, note your assumption.
-Return only a complete plan under a Plan: heading, with optional Goal: and Constraints: lines followed by a numbered list. Start each step with a short, specific bold action title. Keep raw diagnostic output and private context out of the plan.
+Return only the complete plan. Write the literal line Plan: by itself. Do not wrap the plan in a code fence. After the heading, add optional Goal: and Constraints: lines, then a top-level numbered list with short, specific bold action titles. Use this format:
+
+Plan:
+1. **Inspect the affected code.** Identify the callers.
+2. **Verify the change.** Run the focused tests.
+
+Keep raw diagnostic output and private context out of the plan.
 If you cannot draft without an answer from the user, instead return just one short paragraph starting with Question: and ending in a question mark.`;
 const questionType = "plan-question";
 const bridgeResult = "Planning run ended.";
@@ -977,7 +983,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 						...(dispatching &&
 							i === 0 &&
 							!flow?.result && {
-								content: `${typeof message.content === "string" ? message.content : message.content.map(({ text }) => text).join("\n")}\n\n${drafting}${flow?.concerns ? "\nRevise the draft in one pass using the private evidence and critique. Do not call tools, implement the plan, or quote the feedback. Return only the complete final Plan: block." : ""}`,
+								content: `${typeof message.content === "string" ? message.content : message.content.map(({ text }) => text).join("\n")}\n\n${drafting}${flow?.concerns ? "\nRevise the draft in one pass using the private evidence and critique. Do not call tools, implement the plan, or quote the feedback. Return only the complete revised plan in the format above." : ""}`,
 							}),
 						toolsAdded: message.toolsAdded?.filter(({ name }) =>
 							dispatching
