@@ -250,15 +250,20 @@ export class Transcript {
 				}
 				break;
 			}
-			case "cleanup":
+			case "cleanup": {
+				const { report } = event;
 				this.add(
 					"Cleanups",
-					`${event.status === "applied" ? "Applied" : "Skipped"} · ${event.summary}`,
-					{
-						role: "author",
-					},
+					`${report.status === "applied" ? "Applied" : "Skipped"} · ${report.summary}`,
+					{ role: "author" },
 				);
+				if (report.status === "applied")
+					this.add(
+						"Validation",
+						`Reported passed on ${report.head.slice(0, 12)}\n${report.validation}`,
+					);
 				break;
+			}
 			case "fixes":
 				for (const { id, status, evidence } of event.report.items)
 					this.add(

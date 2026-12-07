@@ -9,6 +9,7 @@ import { defaults, load, modelFor, type TranscriptLogLevel } from "./config.ts";
 import {
 	diff,
 	localGit as git,
+	gitOperationInProgress,
 	hasCompoundPush,
 	intercept,
 	lock,
@@ -234,7 +235,14 @@ export default function extension(pi: ExtensionAPI) {
 			r.wf = new Workflow(cfg, {
 				signal,
 				snapshot,
-				canCleanup: push ? (s) => isClean(s.root) : undefined,
+				cleanupBlocker: push
+					? async (s) => {
+							if (await gitOperationInProgress(s.root, signal))
+								return "A Git operation is in progress; local changes were left alone.";
+							if (!(await isClean(s.root)))
+								return "Checkout is dirty; local changes were left alone.";
+						}
+					: undefined,
 				async create(s: Scope, purpose) {
 					const live = r.live;
 					check(live && resources, "Missing live Pi tool or resource context");

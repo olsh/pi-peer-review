@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import {
 	git,
 	localGit,
+	gitOperationInProgress,
 	changesets,
 	scope,
 	scopeStats,
@@ -26,6 +27,44 @@ const intent: Intent = {
 	dst: "refs/heads/reviewed",
 	upstream: true,
 };
+await test("a clean linked worktree can have a Git operation in progress", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "pi review operation "));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const work = join(dir, "work");
+	const linked = join(dir, "linked");
+	const run = (cwd: string, args: string[]) =>
+		git(cwd, args, undefined, false, {
+			GIT_CONFIG_GLOBAL: join(dir, "empty"),
+			GIT_CONFIG_NOSYSTEM: "1",
+		});
+	await run(dir, ["init", "-b", "main", work]);
+	const g = (...args: string[]) => run(work, args);
+	const l = (...args: string[]) => run(linked, args);
+	await g("config", "user.name", "Test");
+	await g("config", "user.email", "test@example.invalid");
+	await g("commit", "--allow-empty", "-m", "base");
+	await g("worktree", "add", "-b", "linked", linked);
+	await g("commit", "--allow-empty", "-m", "main");
+	await l("commit", "--allow-empty", "-m", "linked");
+	await l("merge", "--no-ff", "--no-commit", "main");
+	assert.equal(
+		await l(
+			"status",
+			"--porcelain",
+			"--untracked-files=normal",
+			"--ignore-submodules=none",
+		),
+		"",
+	);
+	assert.equal(await gitOperationInProgress(linked), true);
+	assert.equal(
+		await gitOperationInProgress(work),
+		false,
+		"do not share the linked worktree's operation state",
+	);
+	await l("merge", "--abort");
+	assert.equal(await gitOperationInProgress(linked), false);
+});
 await test("local bare remote: exact review scope, multiple commits, upstream and locks", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "pi review git "));
 	t.after(() => rm(dir, { recursive: true, force: true }));

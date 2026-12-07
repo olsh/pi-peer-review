@@ -490,7 +490,7 @@ await test("tested cleanup gets a fresh correctness review even at the first rou
 		[verdict([]), { suggestions: [sampleSuggestion] }, verdict([])],
 		1,
 	);
-	r.w.host.canCleanup = async () => true;
+	r.w.host.cleanupBlocker = async () => undefined;
 	const request = JSON.parse(await r.w.step({}));
 	assert.equal(request.type, "CLEANUP_REQUEST");
 	assert.deepEqual(request.payload.suggestions, [sampleSuggestion]);
@@ -509,6 +509,10 @@ await test("tested cleanup gets a fresh correctness review even at the first rou
 		/fresh correctness review/,
 	);
 	assert.equal(r.w.phase, "investigate");
+	assert.match(
+		r.transcript.snapshot(),
+		/Validation\nReported passed on b\nPassed/,
+	);
 	assert.equal(r.w.roundLimit, 2);
 	const result = JSON.parse(await r.w.step({}));
 	assert.equal(result.type, "REVIEW_COMPLETED");
@@ -528,7 +532,8 @@ await test("tested cleanup gets a fresh correctness review even at the first rou
 await test("a dirty checkout or unsupported suggestions keep the original reviewed commit", async () => {
 	for (const ready of [false, true]) {
 		const r = rig([verdict([]), { suggestions: [sampleSuggestion] }]);
-		r.w.host.canCleanup = async () => ready;
+		r.w.host.cleanupBlocker = async () =>
+			ready ? undefined : "Checkout is dirty.";
 		let output = await r.w.step({});
 		if (ready) {
 			assert.equal(r.w.phase, "cleanup");
@@ -546,10 +551,40 @@ await test("a dirty checkout or unsupported suggestions keep the original review
 		assert.deepEqual(r.purposes, ["correctness", "simplification"]);
 	}
 });
+await test("failed eligibility checks skip cleanup but do not bypass the snapshot or cancellation", async () => {
+	for (const result of ["same scope", "changed scope", "cancelled"]) {
+		const r = rig([verdict([]), { suggestions: [sampleSuggestion] }]);
+		const snapshot = r.w.host.snapshot;
+		let checked = false;
+		r.w.host.cleanupBlocker = async () => {
+			checked = true;
+			if (result === "cancelled") r.ctl.abort(new Error("Cancelled"));
+			throw new Error("PRIVATE_STATUS_DIAGNOSTIC");
+		};
+		r.w.host.snapshot = async (mode) => {
+			if (checked && result === "changed scope")
+				throw new Error("Scope changed");
+			return snapshot(mode);
+		};
+		const completion = r.w.step({});
+		if (result === "same scope") {
+			const output = await completion;
+			assert.equal(JSON.parse(output).type, "REVIEW_COMPLETED");
+			assert.match(output, /Could not verify checkout state/);
+			assert.doesNotMatch(output, /PRIVATE_STATUS_DIAGNOSTIC/);
+		} else {
+			await assert.rejects(
+				completion,
+				result === "cancelled" ? /Cancelled/ : /Scope changed/,
+			);
+			assert.notEqual(r.w.phase, "complete");
+		}
+	}
+});
 await test("cleanup cannot complete with a forged validation or a changed tip on skip", async () => {
 	for (const status of ["applied", "skipped"] as const) {
 		const r = rig([verdict([]), { suggestions: [sampleSuggestion] }]);
-		r.w.host.canCleanup = async () => true;
+		r.w.host.cleanupBlocker = async () => undefined;
 		await r.w.step({});
 		r.validate();
 		r.w.validated = undefined;

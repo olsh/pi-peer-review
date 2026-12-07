@@ -62,7 +62,7 @@ The primary can call `peer_review` with an optional `base`. `peer_review_exchang
 
 Manual and pre-push reviews automatically run a separate simplification pass once the correctness review and any fixes are complete. A fresh reviewer using the same configured model inspects the final committed net diff and reports up to three evidence-backed suggestions: duplicate tests, redundant checks, unneeded code, or a simpler way to preserve behavior. Empty diffs skip the pass, and no suggestions is a normal result.
 
-Suggestions appear in their own advisory section in `/peer-review transcript`. They carry no severity and do not affect the correctness verdict. Manual review only reports them. For a deferred push, the primary checks the suggestions and applies small, worthwhile edits only if they preserve behavior and meaningful test coverage. It skips uncertain suggestions and leaves a dirty checkout alone. If the pass fails, the result says it was unavailable.
+Suggestions appear in their own advisory section in `/peer-review transcript`. They carry no severity and do not affect the correctness verdict. Manual review only reports them. For a deferred push, the primary checks the suggestions and applies small, worthwhile edits only if they preserve behavior and meaningful test coverage. It skips uncertain suggestions and leaves the checkout alone if it's dirty, has a Git operation in progress, or can't be checked safely. If the pass fails, the result says it was unavailable.
 
 ### Automatic pre-push review
 

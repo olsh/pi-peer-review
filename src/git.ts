@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdir, rmdir, realpath, readFile } from "node:fs/promises";
+import { lstat, mkdir, rmdir, realpath, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -53,6 +53,39 @@ export async function lock(cwd: string) {
 		);
 	}
 	return () => rmdir(path);
+}
+// Per-worktree operation state can be present even when porcelain status is empty.
+const operationMarkers = [
+	"MERGE_HEAD",
+	"CHERRY_PICK_HEAD",
+	"REVERT_HEAD",
+	"rebase-merge",
+	"rebase-apply",
+	"sequencer",
+	"BISECT_START",
+];
+export async function gitOperationInProgress(
+	cwd: string,
+	signal?: AbortSignal,
+) {
+	const gitDir = await localGit(
+		cwd,
+		["rev-parse", "--absolute-git-dir"],
+		signal,
+	);
+	const present = await Promise.all(
+		operationMarkers.map(async (name) => {
+			try {
+				await lstat(resolve(gitDir, name));
+				return true;
+			} catch (e) {
+				if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
+				throw e;
+			}
+		}),
+	);
+	signal?.throwIfAborted();
+	return present.some(Boolean);
 }
 export interface Intent {
 	remote?: string;

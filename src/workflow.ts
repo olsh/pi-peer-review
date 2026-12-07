@@ -30,7 +30,7 @@ export type WorkflowEvent =
 	| { type: "dispute"; ids: string[] }
 	| { type: "reviewer-retry"; round: number; purpose?: ReviewPurpose }
 	| { type: "simplification"; result: SimplificationResult }
-	| { type: "cleanup"; status: "applied" | "skipped"; summary: string }
+	| { type: "cleanup"; report: ReturnType<typeof cleanupResult> }
 	| { type: "findings"; round: number; items: Finding[]; explanation: string }
 	| { type: "author"; round: number; items: ReturnType<typeof author> }
 	| { type: "reviewer"; round: number; items: ReturnType<typeof replies> }
@@ -44,8 +44,8 @@ export interface Host {
 	snapshot(mode?: "before-fix" | "fix"): Promise<Scope>;
 	create(scope: Scope, purpose: ReviewPurpose): Reviewer | Promise<Reviewer>;
 	patch(scope: Scope, round: number, purpose: ReviewPurpose): Promise<string>;
-	/** Only provided for a deferred push. Returns false for a dirty checkout. */
-	canCleanup?(scope: Scope): Promise<boolean>;
+	/** Only provided for a deferred push. Returns a reason not to edit the checkout. */
+	cleanupBlocker?(scope: Scope): Promise<string | undefined>;
 	note(event: WorkflowEvent): void;
 	signal: AbortSignal;
 }
@@ -209,22 +209,29 @@ export class Workflow {
 			const simplification = await this.simplify(this.scope);
 			const suggestions =
 				simplification.status === "complete" ? simplification.suggestions : [];
-			const ready = suggestions.length
-				? await this.host.canCleanup?.(this.scope)
-				: undefined;
+			const considerCleanup =
+				suggestions.length > 0 && !!this.host.cleanupBlocker;
+			let blocker: string | undefined;
+			if (considerCleanup) {
+				try {
+					blocker = await this.host.cleanupBlocker?.(this.scope);
+				} catch {
+					// Don't let an optional inspection with no usable result block a reviewed push.
+					blocker =
+						"Could not verify checkout state; local changes were left alone.";
+				}
+			}
 			// Git-state changes or cancellation during the advisory pass fail the workflow.
 			this.host.signal.throwIfAborted();
 			await this.host.snapshot();
 			this.host.signal.throwIfAborted();
 			this.simplification = simplification;
 			this.host.note({ type: "simplification", result: simplification });
-			if (ready) return this.cleanupRequest(suggestions);
-			if (ready === false) {
-				this.cleanup = {
-					status: "skipped",
-					summary: "Checkout is dirty; local changes were left alone.",
-				};
-				this.host.note({ type: "cleanup", ...this.cleanup });
+			if (considerCleanup) {
+				if (!blocker) return this.cleanupRequest(suggestions);
+				const report = { status: "skipped" as const, summary: blocker };
+				this.cleanup = report;
+				this.host.note({ type: "cleanup", report });
 			}
 		}
 		return this.complete();
@@ -289,7 +296,7 @@ export class Workflow {
 			await this.host.snapshot();
 			this.host.signal.throwIfAborted();
 			this.cleanup = report;
-			this.host.note({ type: "cleanup", ...report });
+			this.host.note({ type: "cleanup", report });
 			return this.complete();
 		}
 		const scope = await this.host.snapshot("fix");
@@ -302,7 +309,7 @@ export class Workflow {
 		);
 		this.validations.push(`${this.validated.command}: ${report.validation}`);
 		this.cleanup = { status: report.status, summary: report.summary };
-		this.host.note({ type: "cleanup", ...this.cleanup });
+		this.host.note({ type: "cleanup", report });
 		this.scope = scope;
 		// A changed tip needs its own correctness review even if the first sequence hit its limit.
 		this.cleanupRoundOffset = this.round;
