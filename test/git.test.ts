@@ -13,6 +13,7 @@ import {
 	lock,
 	diff,
 	simplificationDiff,
+	PushOutsideReview,
 	same,
 	intercept,
 	type Intent,
@@ -87,9 +88,24 @@ await test("local bare remote: exact review scope, multiple commits, upstream an
 		false,
 	);
 	assert.equal(await git(remote, ["branch", "--list"]), "");
+	await g("update-ref", "refs/tags/HEAD", a.tip);
+	await g("config", "core.warnAmbiguousRefs", "false");
+	await assert.rejects(scope(work, intent), /Ambiguous local source name/);
+	assert.equal((await scope(work, { ...intent, src: b.source })).tip, b.tip);
+	await g("update-ref", "-d", "refs/tags/HEAD");
+	await g("config", "--unset", "core.warnAmbiguousRefs");
 	await g("config", "--add", "remote.origin.pushurl", remote);
 	await g("config", "--add", "remote.origin.pushurl", join(dir, "secondary"));
-	assert.equal((await scope(work, intent)).endpoint, "");
+	await g(
+		"config",
+		"remote.origin.push",
+		"refs/heads/main:refs/heads/reviewed",
+	);
+	await assert.rejects(
+		scope(work, { remote: "origin", upstream: false }),
+		PushOutsideReview,
+	);
+	await g("config", "--unset", "remote.origin.push");
 	await g("config", "--unset-all", "remote.origin.pushurl");
 	for (const [key, value] of [
 		["push.followTags", "true"],
@@ -97,7 +113,7 @@ await test("local bare remote: exact review scope, multiple commits, upstream an
 		["submodule.recurse", "true"],
 	]) {
 		await g("config", key, value);
-		assert.equal((await scope(work, intent)).endpoint, "");
+		await assert.rejects(scope(work, intent), PushOutsideReview);
 		await g("config", "--unset", key);
 	}
 	await g("config", "push.recurseSubmodules", "check");

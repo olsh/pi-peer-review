@@ -122,6 +122,7 @@ function trackingRefs(fetch: string, dest: string) {
 	return [...mapped];
 }
 const branch = (v: string) => v.replace(/^refs\/heads\//, "");
+export class PushOutsideReview extends Error {}
 const fingerprint = (endpoint: string) =>
 	createHash("sha256").update(endpoint).digest("hex");
 async function branchPushEndpoint(
@@ -263,20 +264,6 @@ export async function scope(
 			historyBase: oid,
 		};
 	}
-	check(
-		!i.dst || i.dst.startsWith("refs/heads/"),
-		"Use an explicit refs/heads/... destination after the colon",
-	);
-	check(
-		!i.src || i.src === source || i.src === name || i.src === "HEAD",
-		"Only the checked-out branch can be remediated",
-	);
-	if (i.src === name)
-		check(
-			(await g(["rev-parse", "--verify", "--symbolic-full-name", name])) ===
-				source,
-			"Ambiguous local source name; use HEAD",
-		);
 	const tracked = await conf(`branch.${name}.remote`);
 	const remote =
 		i.remote ||
@@ -290,6 +277,28 @@ export async function scope(
 		"Unknown or ambiguous named remote",
 	);
 	const endpoint = await branchPushEndpoint(root, remote, signal);
+	if (!endpoint)
+		throw new PushOutsideReview("Push is not limited to one branch and URL");
+	check(
+		!i.dst || i.dst.startsWith("refs/heads/"),
+		"Use an explicit refs/heads/... destination after the colon",
+	);
+	check(
+		!i.src || i.src === source || i.src === name || i.src === "HEAD",
+		"Only the checked-out branch can be remediated",
+	);
+	if (i.src === name || i.src === "HEAD")
+		check(
+			(await g([
+				"-c",
+				"core.warnAmbiguousRefs=true",
+				"rev-parse",
+				"--verify",
+				"--symbolic-full-name",
+				i.src,
+			])) === source,
+			"Ambiguous local source name; use the full refs/heads/... source",
+		);
 	check(
 		i.dst || !(await conf(`remote.${remote}.push`)),
 		"Specify an explicit destination when the remote has configured push refspecs",

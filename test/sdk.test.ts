@@ -919,6 +919,28 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 			await g("rev-parse", "HEAD"),
 		);
 		await g("config", "--unset", "push.followTags");
+		const otherRemote = join(dir, "secondary");
+		await git(dir, ["init", "--bare", otherRemote]);
+		await g("config", "--add", "remote.origin.pushurl", remote);
+		await g("config", "--add", "remote.origin.pushurl", otherRemote);
+		await g(
+			"config",
+			"remote.origin.push",
+			"refs/heads/main:refs/heads/fanout",
+		);
+		primary.setResponses([
+			call("bash", { command: "git push origin" }),
+			reply("Git handled the configured destinations."),
+		]);
+		await session.prompt("Use the configured Git destinations");
+		assert.equal(peer.state.callCount, beforeDryRun);
+		for (const endpoint of [remote, otherRemote])
+			assert.equal(
+				await git(endpoint, ["rev-parse", "refs/heads/fanout"]),
+				await g("rev-parse", "HEAD"),
+			);
+		await g("config", "--unset", "remote.origin.push");
+		await g("config", "--unset-all", "remote.origin.pushurl");
 
 		// An unchanged cached tracking tip does not prove the remote still exists.
 		const changedTip = await g("rev-parse", "HEAD");
@@ -940,6 +962,60 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 		assert.equal(
 			await git(remote, ["rev-parse", "refs/heads/changed"]),
 			changedTip,
+		);
+
+		const nativeRealpath = fs.realpath;
+		let preflightStarted!: () => void;
+		let resumePreflight!: () => void;
+		const preflightReady = new Promise<void>((resolve) => {
+			preflightStarted = resolve;
+		});
+		const preflightResume = new Promise<void>((resolve) => {
+			resumePreflight = resolve;
+		});
+		const mockRealpath = t.mock.method(
+			fs,
+			"realpath",
+			async (...args: Parameters<typeof nativeRealpath>) => {
+				if (
+					String(args[0]).replaceAll("\\", "/") === work.replaceAll("\\", "/")
+				) {
+					preflightStarted();
+					await preflightResume;
+				}
+				return nativeRealpath(...args);
+			},
+		);
+		syncBuiltinESMExports();
+		primary.setResponses([
+			call("bash", { command: "git push origin HEAD:refs/heads/preflight" }),
+			(ctx) => {
+				const messages = JSON.stringify(ctx.messages.at(-1));
+				assert.match(messages, /Cancelled by operator/);
+				assert.doesNotMatch(messages, /investigation|may now run/);
+				return reply("Cancelled before review started.");
+			},
+		]);
+		const beforePreflightReview = peer.state.callCount;
+		const preflightRun = session.prompt("Cancel during the Git scope lookup");
+		try {
+			await Promise.race([
+				preflightReady,
+				preflightRun.then(() => assert.fail("Scope lookup was not paused")),
+			]);
+			await session.prompt("/peer-review-stop");
+		} finally {
+			resumePreflight();
+			await preflightRun.finally(() => {
+				mockRealpath.mock.restore();
+				syncBuiltinESMExports();
+			});
+		}
+		assert.equal(peer.state.callCount, beforePreflightReview);
+		assert.equal(await git(remote, ["branch", "--list", "preflight"]), "");
+		assert.match(
+			JSON.stringify(session.messages.at(-1)),
+			/Cancelled before review started/,
 		);
 
 		let releaseStarted!: () => void;

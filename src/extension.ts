@@ -11,6 +11,7 @@ import {
 	localGit as git,
 	intercept,
 	lock,
+	PushOutsideReview,
 	same,
 	scope,
 	scopeStats,
@@ -49,6 +50,7 @@ type Run = {
 };
 export default function extension(pi: ExtensionAPI) {
 	let run: Run | undefined,
+		preflight: AbortController | undefined,
 		resources: Resources | undefined,
 		reviewedPush: Scope | undefined,
 		failedThisTurn = false;
@@ -122,9 +124,11 @@ export default function extension(pi: ExtensionAPI) {
 		return !!handoff;
 	}
 	async function cancel(ctx: ExtensionContext, reason: string) {
+		const cancellation = new Error(reason);
+		preflight?.abort(cancellation);
 		const r = run;
 		if (!r) return;
-		r.controller.abort(new Error(reason));
+		r.controller.abort(cancellation);
 		if (!r.busy) await close(ctx, r, reason);
 	}
 	async function start(
@@ -372,20 +376,35 @@ export default function extension(pi: ExtensionAPI) {
 			return;
 		const intent = intercept(command);
 		if (!intent || intent === "unsupported") return;
+		if (preflight)
+			return { block: true, reason: "Already checking the scope of a push" };
+		const checking = new AbortController();
+		preflight = checking;
+		const { signal } = checking;
 		try {
-			if ((await load(getAgentDir()))?.triggers.beforePush === false) return;
-			const outgoing = await scope(ctx.cwd, intent);
-			if (!outgoing.endpoint) return;
+			const cfg = await load(getAgentDir());
+			signal.throwIfAborted();
+			if (cfg?.triggers.beforePush === false) return;
+			const outgoing = await scope(ctx.cwd, intent, signal);
+			signal.throwIfAborted();
 			check(!run, "Review already active; finish it before retrying");
 			check(
 				!failedThisTurn,
 				"Review did not complete. Do not retry automatically; the operator can push directly or request a fresh review.",
 			);
 			if (reviewedPush && same(reviewedPush, outgoing)) return;
+			preflight = undefined;
 			const next = await start(ctx, { intent, scope: outgoing });
 			return { block: true, reason: `Push deferred for peer review. ${next}` };
 		} catch (e) {
-			return { block: true, reason: error(e) };
+			if (signal.aborted) {
+				failedThisTurn = true;
+				return { block: true, reason: error(signal.reason) };
+			}
+			if (!(e instanceof PushOutsideReview))
+				return { block: true, reason: error(e) };
+		} finally {
+			if (preflight === checking) preflight = undefined;
 		}
 	});
 	pi.registerTool({
