@@ -82,6 +82,41 @@ export function intercept(command: string): Intent | "unsupported" | undefined {
 		return "unsupported";
 	return { remote: pos[0], src: refs?.[0], dst: refs?.[1], upstream };
 }
+
+const directPush =
+	/^[ \t\r]*(?:git(?:\.exe)?|"git(?:\.exe)?"|'git(?:\.exe)?')[ \t]+(?:push|"push"|'push')(?=$|[\s<>])/i;
+
+/** Recognize direct pushes at common shell command boundaries, not shell programs in general. */
+export function hasCompoundPush(command: string, shell: "bash" | "powershell") {
+	const text = command.trim();
+	const syntax =
+		shell === "powershell"
+			? /<#[\s\S]*?#>|@'\r?\n[\s\S]*?^'@|@"\r?\n[\s\S]*?^"@|'(?:''|[^'])*'|"(?:`[\s\S]|[^"`])*"|`(?:\r?\n|[\s\S])|(?<![^\s;&|()])#[^\r\n]*|[;&|()\n]/gm
+			: /'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\(?:\r?\n|[\s\S])|(?<![^\s;&|()])#[^\r\n]*|(?<!<)<<(-?)[ \t]*(['"]?)([\w-]+)\2|[;&|()\n]/g;
+	const heredocs: { delimiter: string; stripTabs: boolean }[] = [];
+	let start = 0;
+	for (let match = syntax.exec(text); match; match = syntax.exec(text)) {
+		const [token, dash, , delimiter] = match;
+		if (delimiter) heredocs.push({ delimiter, stripTabs: dash === "-" });
+		if (token.length !== 1 || !";&|()\n".includes(token)) continue;
+		if (directPush.test(text.slice(start, match.index))) return true;
+		start = syntax.lastIndex;
+		if (token !== "\n") continue;
+		// Here-doc bodies are data, not commands. Resume after each delimiter.
+		for (const { delimiter, stripTabs } of heredocs.splice(0)) {
+			while (start < text.length) {
+				const newline = text.indexOf("\n", start);
+				const end = newline === -1 ? text.length : newline;
+				const line = text.slice(start, end).replace(/\r$/, "");
+				start = newline === -1 ? text.length : newline + 1;
+				if ((stripTabs ? line.replace(/^\t+/, "") : line) === delimiter) break;
+			}
+		}
+		syntax.lastIndex = start;
+	}
+	return start > 0 && directPush.test(text.slice(start));
+}
+
 export interface Scope {
 	root: string;
 	source: string;

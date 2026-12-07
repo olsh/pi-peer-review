@@ -9,6 +9,7 @@ import { defaults, load, modelFor, type TranscriptLogLevel } from "./config.ts";
 import {
 	diff,
 	localGit as git,
+	hasCompoundPush,
 	intercept,
 	lock,
 	PushOutsideReview,
@@ -375,7 +376,11 @@ export default function extension(pi: ExtensionAPI) {
 		)
 			return;
 		const intent = intercept(command);
-		if (!intent || intent === "unsupported") return;
+		if (
+			!intent ||
+			(intent === "unsupported" && !hasCompoundPush(command, e.toolName))
+		)
+			return;
 		if (preflight)
 			return { block: true, reason: "Already checking the scope of a push" };
 		const checking = new AbortController();
@@ -385,6 +390,12 @@ export default function extension(pi: ExtensionAPI) {
 			const cfg = await load(getAgentDir());
 			signal.throwIfAborted();
 			if (cfg?.triggers.beforePush === false) return;
+			if (intent === "unsupported")
+				return {
+					block: true,
+					reason:
+						"Compound push blocked before any commands ran. Run other commands separately, then use a standalone git push from the repository to start peer review.",
+				};
 			const outgoing = await scope(ctx.cwd, intent, signal);
 			signal.throwIfAborted();
 			check(!run, "Review already active; finish it before retrying");

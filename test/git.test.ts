@@ -15,6 +15,7 @@ import {
 	simplificationDiff,
 	PushOutsideReview,
 	same,
+	hasCompoundPush,
 	intercept,
 	type Intent,
 } from "../src/git.ts";
@@ -569,4 +570,34 @@ await test("shell interpretation is restricted to a standalone supported refspec
 		dst: "topic",
 		upstream: true,
 	});
+});
+
+await test("direct compound pushes are distinguished from literal text and standalone pushes", () => {
+	for (const command of [
+		"set -e\ngit fetch origin\ngit add .\ngit commit -m 'change'\ngit push origin main",
+		'git status && "git.exe" "push" origin main',
+		"git push origin main; echo done",
+		"git add .; (git push origin main)",
+		"node <<'JS'; git push origin main\nexample\nJS",
+		"node <<-'JS'\n\tdata\n\tJS\ngit push origin main",
+	])
+		assert.equal(hasCompoundPush(command, "bash"), true, command);
+	for (const command of [
+		"git push origin main",
+		"git push --dry-run origin main",
+		"git switch push; git status",
+		"printf '%s\\n' 'sample; git push origin main'",
+		"git status # ; git push origin main\ngit diff",
+		"node <<'JS'\nexample\ngit push origin main\nJS\ngit status",
+	])
+		assert.equal(hasCompoundPush(command, "bash"), false, command);
+	assert.equal(
+		hasCompoundPush("git status\r\n& 'git.exe' push origin main", "powershell"),
+		true,
+	);
+	for (const command of [
+		"Write-Output @'\ngit push origin main\n'@",
+		"git status\n<#\ngit push origin main\n#>\ngit diff",
+	])
+		assert.equal(hasCompoundPush(command, "powershell"), false, command);
 });

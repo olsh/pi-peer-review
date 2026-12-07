@@ -884,23 +884,48 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 			await g("rev-parse", "HEAD"),
 		);
 
+		const compound =
+			"git commit --allow-empty -m 'Compound fixture'\ngit push origin HEAD:refs/heads/changed";
+		const beforeCompoundRemote = await git(remote, [
+			"rev-parse",
+			"refs/heads/changed",
+		]);
 		assert.equal(
 			await session.extensionRunner.emitUserBash({
 				type: "user_bash",
 				cwd: work,
-				command: "git push origin HEAD:refs/heads/operator",
+				command: compound,
 				excludeFromContext: false,
 			}),
 			undefined,
 		);
+		const beforeCompound = peer.state.callCount;
+		const beforeCompoundTip = await g("rev-parse", "HEAD");
+		primary.setResponses([
+			call("bash", { command: compound }),
+			(ctx) => {
+				assert.match(
+					JSON.stringify(ctx),
+					/Compound push blocked before any commands ran.*standalone git push/,
+				);
+				return reply("The commit and push must run separately.");
+			},
+		]);
+		await session.prompt("Try to commit and push in one call");
+		assert.equal(peer.state.callCount, beforeCompound);
+		assert.equal(await g("rev-parse", "HEAD"), beforeCompoundTip);
+		assert.equal(
+			await git(remote, ["rev-parse", "refs/heads/changed"]),
+			beforeCompoundRemote,
+		);
+
 		primary.setResponses([
 			call("bash", {
-				command:
-					"git status --short && git push --dry-run origin HEAD:refs/heads/operator",
+				command: "git push --dry-run origin HEAD:refs/heads/operator",
 			}),
 			(ctx) => {
 				assert.match(JSON.stringify(ctx), /\[new branch\]/);
-				return reply("Git handled the compound command.");
+				return reply("Git handled the standalone dry run.");
 			},
 		]);
 		const beforeDryRun = peer.state.callCount;
