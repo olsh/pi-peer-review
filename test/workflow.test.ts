@@ -485,11 +485,8 @@ await test("invalid advisory output is reported separately and does not fail the
 		/Simplification review unavailable[\s\S]+Completed/,
 	);
 });
-await test("tested cleanup gets a fresh correctness review even at the first round limit", async () => {
-	const r = rig(
-		[verdict([]), { suggestions: [sampleSuggestion] }, verdict([])],
-		1,
-	);
+await test("tested cleanup completes the review on the exact cleanup tip without another round", async () => {
+	const r = rig([verdict([]), { suggestions: [sampleSuggestion] }], 1);
 	r.w.host.cleanupBlocker = async () => undefined;
 	const request = JSON.parse(await r.w.step({}));
 	assert.equal(request.type, "CLEANUP_REQUEST");
@@ -497,7 +494,7 @@ await test("tested cleanup gets a fresh correctness review even at the first rou
 	assert.equal(r.w.phase, "cleanup");
 	assert.doesNotMatch(r.transcript.snapshot(), /Completed/);
 	r.validate();
-	assert.match(
+	const result = JSON.parse(
 		await r.w.step(
 			message("CLEANUP_RESULT", 1, {
 				status: "applied",
@@ -506,34 +503,32 @@ await test("tested cleanup gets a fresh correctness review even at the first rou
 				validation: "Passed",
 			}),
 		),
-		/fresh correctness review/,
 	);
-	assert.equal(r.w.phase, "investigate");
+	assert.equal(r.w.phase, "complete");
+	assert.equal(r.w.scope?.tip, "b");
 	assert.match(
 		r.transcript.snapshot(),
 		/Validation\nReported passed on b\nPassed/,
 	);
-	assert.equal(r.w.roundLimit, 2);
-	const result = JSON.parse(await r.w.step({}));
 	assert.equal(result.type, "REVIEW_COMPLETED");
+	assert.equal(result.payload.rounds, 1);
+	assert.match(
+		result.payload.stopReason,
+		/validated without another independent review/,
+	);
 	assert.deepEqual(result.payload.cleanup, {
 		status: "applied",
 		summary: "Kept only the parameterized test.",
 	});
 	assert.deepEqual(result.payload.validation, ["test sample: Passed"]);
-	assert.match(r.snapshots[2][0], /base\.\.b/);
-	assert.deepEqual(r.purposes, [
-		"correctness",
-		"simplification",
-		"correctness",
-	]);
-	assert.equal(r.disposals(), 3);
+	assert.deepEqual(r.purposes, ["correctness", "simplification"]);
+	assert.equal(r.disposals(), 2);
 });
-await test("a dirty checkout or unsupported suggestions keep the original reviewed commit", async () => {
+await test("a pending Git operation or unsupported suggestions keep the original reviewed commit", async () => {
 	for (const ready of [false, true]) {
 		const r = rig([verdict([]), { suggestions: [sampleSuggestion] }]);
 		r.w.host.cleanupBlocker = async () =>
-			ready ? undefined : "Checkout is dirty.";
+			ready ? undefined : "A Git operation is in progress.";
 		let output = await r.w.step({});
 		if (ready) {
 			assert.equal(r.w.phase, "cleanup");
@@ -581,29 +576,29 @@ await test("failed eligibility checks skip cleanup but do not bypass the snapsho
 		}
 	}
 });
-await test("cleanup cannot complete with a forged validation or a changed tip on skip", async () => {
-	for (const status of ["applied", "skipped"] as const) {
+await test("cleanup cannot complete with missing or stale validation or a changed tip on skip", async () => {
+	for (const mode of ["untested", "stale", "skipped"] as const) {
 		const r = rig([verdict([]), { suggestions: [sampleSuggestion] }]);
 		r.w.host.cleanupBlocker = async () => undefined;
 		await r.w.step({});
 		r.validate();
-		r.w.validated = undefined;
+		if (mode === "untested") r.w.validated = undefined;
 		const snapshot = r.w.host.snapshot;
-		r.w.host.snapshot = async (mode) => {
-			const now = await snapshot(mode);
-			if (!mode && now.tip !== r.w.scope?.tip) throw new Error("Scope changed");
-			return now;
+		r.w.host.snapshot = async (kind) => {
+			const now = await snapshot(kind);
+			if (!kind && now.tip !== r.w.scope?.tip) throw new Error("Scope changed");
+			return mode === "stale" ? { ...now, tip: "c" } : now;
 		};
 		await assert.rejects(
 			r.w.step(
 				message("CLEANUP_RESULT", 1, {
-					status,
-					head: "b",
+					status: mode === "skipped" ? "skipped" : "applied",
+					head: mode === "stale" ? "c" : "b",
 					summary: "Claimed result",
 					validation: "Claimed tests",
 				}),
 			),
-			status === "applied" ? /Missing tested cleanup commit/ : /Scope changed/,
+			mode === "skipped" ? /Scope changed/ : /Missing tested cleanup commit/,
 		);
 		assert.notEqual(r.w.phase, "complete");
 	}

@@ -187,18 +187,27 @@ export function hasCompoundPush(command: string, shell: "bash" | "powershell") {
 	return count(fragment(text.length));
 }
 
-export interface Scope {
+export interface PushTarget {
 	root: string;
 	source: string;
-	tip: string;
-	base: string;
-	historyBase: string;
 	remote: string;
 	dest: string;
-	old: string;
 	endpoint: string;
 	upstream: boolean;
 }
+export interface Scope extends PushTarget {
+	tip: string;
+	base: string;
+	historyBase: string;
+	old: string;
+}
+export const pushTargetKey = ({
+	root,
+	source,
+	remote,
+	dest,
+	endpoint,
+}: PushTarget) => JSON.stringify([root, source, remote, dest, endpoint]);
 const config = (root: string, key: string, s?: AbortSignal) =>
 	localGit(root, ["config", "--get-all", key], s, true);
 
@@ -311,64 +320,60 @@ async function reviewFork(
 	}
 	return fork;
 }
+async function checkout(cwd: string, signal?: AbortSignal) {
+	const root = await realpath(
+		await localGit(cwd, ["rev-parse", "--show-toplevel"], signal),
+	);
+	const source = await localGit(root, ["symbolic-ref", "HEAD"], signal);
+	check(source.startsWith("refs/heads/"), "A checked-out branch is required");
+	return { root, source };
+}
+function commit(root: string, ref: string, signal?: AbortSignal) {
+	return localGit(
+		root,
+		["rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
+		signal,
+		true,
+	);
+}
 export async function scope(
 	cwd: string,
 	i: Intent | undefined,
 	signal?: AbortSignal,
 	manualBase?: string,
 ): Promise<Scope> {
-	const root = await realpath(
-		await localGit(cwd, ["rev-parse", "--show-toplevel"], signal),
-	);
-	const g = (a: string[]) => localGit(root, a, signal),
-		conf = (k: string) => config(root, k, signal),
-		commit = (ref: string) =>
-			localGit(
-				root,
-				["rev-parse", "--verify", "--quiet", `${ref}^{commit}`],
-				signal,
-				true,
-			);
-	const exactCommit = async (ref: string) => {
-		// Revision lookup can DWIM even a fully qualified but missing ref name.
-		const rows = await g([
-			"for-each-ref",
-			"--format=%(refname) %(objectname)",
-			"--",
-			ref,
-		]);
-		const prefix = `${ref} `;
-		const match = rows.split("\n").find((row) => row.startsWith(prefix));
-		return match ? commit(match.slice(prefix.length)) : "";
-	};
-	const source = await g(["symbolic-ref", "HEAD"]);
-	check(source.startsWith("refs/heads/"), "A checked-out branch is required");
-	const name = branch(source),
-		tip = await g(["rev-parse", "--verify", source]);
-	const common = {
+	if (i) return pushScope(await pushTarget(cwd, i, signal), signal);
+	const { root, source } = await checkout(cwd, signal);
+	const g = (a: string[]) => localGit(root, a, signal);
+	const tip = await g(["rev-parse", "--verify", source]);
+	if (manualBase) check(simple.test(manualBase), "Invalid base ref");
+	const ref =
+		manualBase || (await g(["for-each-ref", "--format=%(upstream)", source]));
+	const oid = ref ? await commit(root, ref, signal) : "";
+	check(!manualBase || oid, "Review base not found in this checkout");
+	const fork = await reviewFork(root, tip, oid, signal);
+	return {
 		root,
 		source,
 		tip,
 		remote: "",
 		dest: "",
-		old: "",
 		endpoint: "",
 		upstream: false,
+		old: oid,
+		base: fork || (await emptyTree(root, signal)),
+		historyBase: oid,
 	};
-	if (!i) {
-		if (manualBase) check(simple.test(manualBase), "Invalid base ref");
-		const ref =
-			manualBase || (await g(["for-each-ref", "--format=%(upstream)", source]));
-		const oid = ref ? await commit(ref) : "";
-		check(!manualBase || oid, "Review base not found in this checkout");
-		const fork = await reviewFork(root, tip, oid, signal);
-		return {
-			...common,
-			old: oid,
-			base: fork || (await emptyTree(root, signal)),
-			historyBase: oid,
-		};
-	}
+}
+export async function pushTarget(
+	cwd: string,
+	i: Intent,
+	signal?: AbortSignal,
+): Promise<PushTarget> {
+	const { root, source } = await checkout(cwd, signal);
+	const g = (a: string[]) => localGit(root, a, signal),
+		conf = (k: string) => config(root, k, signal);
+	const name = branch(source);
 	const tracked = await conf(`branch.${name}.remote`);
 	const remote =
 		i.remote ||
@@ -436,8 +441,29 @@ export async function scope(
 		}
 	}
 	await g(["check-ref-format", dest]);
+	return { root, source, remote, dest, endpoint, upstream: i.upstream };
+}
+export async function pushScope(
+	target: PushTarget,
+	signal?: AbortSignal,
+): Promise<Scope> {
+	const { root, source, remote, dest } = target;
+	const g = (a: string[]) => localGit(root, a, signal);
+	const tip = await g(["rev-parse", "--verify", source]);
+	const exactCommit = async (ref: string) => {
+		// Revision lookup can DWIM even a fully qualified but missing ref name.
+		const rows = await g([
+			"for-each-ref",
+			"--format=%(refname) %(objectname)",
+			"--",
+			ref,
+		]);
+		const prefix = `${ref} `;
+		const match = rows.split("\n").find((row) => row.startsWith(prefix));
+		return match ? commit(root, match.slice(prefix.length), signal) : "";
+	};
 	// Use local tracking data for review scope. Git checks the live remote when the primary pushes.
-	const fetch = await conf(`remote.${remote}.fetch`);
+	const fetch = await config(root, `remote.${remote}.fetch`, signal);
 	const mappings = trackingRefs(fetch, dest);
 	check(
 		mappings.length < 2,
@@ -467,14 +493,11 @@ export async function scope(
 	}
 	const fork = await reviewFork(root, tip, baseline, signal);
 	return {
-		...common,
-		remote,
-		dest,
+		...target,
+		tip,
 		old,
 		base: fork || (await emptyTree(root, signal)),
 		historyBase: old || fork,
-		endpoint,
-		upstream: i.upstream,
 	};
 }
 export const same = (a: Scope, b: Scope, allowTip = false) =>

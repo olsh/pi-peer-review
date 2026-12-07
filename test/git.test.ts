@@ -15,6 +15,8 @@ import {
 	diff,
 	simplificationDiff,
 	PushOutsideReview,
+	pushTarget,
+	pushTargetKey,
 	same,
 	hasCompoundPush,
 	intercept,
@@ -118,10 +120,18 @@ await test("local bare remote: exact review scope, multiple commits, upstream an
 	const b = await scope(work, intent);
 	assert.equal(same(a, b), false);
 	assert.equal(same(a, b, true), true);
+	const approved = pushTargetKey(a);
 	assert.equal(
-		same(b, await scope(work, { ...intent, dst: "refs/heads/other" })),
-		false,
+		pushTargetKey(b),
+		approved,
+		"a new commit does not revoke approval",
 	);
+	const otherBranch = await scope(work, { ...intent, dst: "refs/heads/other" });
+	assert.equal(same(b, otherBranch), false);
+	assert.notEqual(pushTargetKey(otherBranch), approved);
+	await g("remote", "set-url", "--push", "origin", join(dir, "different"));
+	assert.notEqual(pushTargetKey(await pushTarget(work, intent)), approved);
+	await g("config", "--unset", "remote.origin.pushurl");
 	await g("remote", "add", "other", remote);
 	assert.equal(
 		same(b, await scope(work, { ...intent, remote: "other" })),

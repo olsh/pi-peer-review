@@ -580,8 +580,7 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 			/Listing committed files|Tool permissions|Git scope|Independent investigation|"overall_explanation"/,
 		);
 
-		// Dirty files don't block review, but staged changes must not be swept into
-		// a fix commit. A failed review suppresses automatic retries for this turn.
+		// Dirty files don't block review or validation; the primary must leave them alone.
 		await writeFile(join(work, "value"), "STAGED_ONLY\n");
 		await g("add", "value");
 		await writeFile(join(work, "value"), "WORKTREE_ONLY\n");
@@ -655,22 +654,60 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 		);
 		await g("branch", "--set-upstream-to=origin/reviewed");
 
+		await writeFile(join(work, "isolated-fix"), "wrong\n");
+		await g("add", "isolated-fix");
+		await g(
+			"commit",
+			"--only",
+			"-m",
+			"Introduce isolated fixture",
+			"--",
+			"isolated-fix",
+		);
+		const dirtyPush = call("bash", {
+			command: "git push origin HEAD:refs/heads/dirty-fix",
+		});
 		primary.setResponses([
-			push,
+			dirtyPush,
 			exchange({}),
 			exchange(
 				message("AUTHOR_RESPONSE", 1, {
 					items: [{ id, decision: "accept", evidence: authorEvidence }],
 				}),
 			),
-			push,
 			(ctx) => {
-				assert.match(JSON.stringify(ctx), /Do not retry automatically/);
-				return reply("Stopped after review failure.");
+				assert.match(JSON.stringify(ctx.messages.at(-1)), /FIX_REQUEST/);
+				return call("bash", {
+					command:
+						"echo right > isolated-fix && git commit --only -m fix -- isolated-fix",
+				});
 			},
+			call("peer_review_validate", { command: "grep -qx right isolated-fix" }),
+			async (ctx) => {
+				assert.match(JSON.stringify(ctx.messages.at(-1)), /Submit FIX_RESULT/);
+				assert.equal(await g("status", "--porcelain"), status);
+				return exchange(
+					message("FIX_RESULT", 1, {
+						items: [{ id, status: "fixed", evidence }],
+						head: await g("rev-parse", "HEAD"),
+						passed: true,
+						validation: "Fixture test passed",
+					}),
+				);
+			},
+			dirtyPush,
+			reply("Pushed the isolated fix, with unrelated edits intact."),
 		]);
 		peer.setResponses([
-			verdict(body),
+			verdict({
+				...body,
+				priority: 3,
+				title: "[P3] Fix the isolated fixture",
+				code_location: {
+					...body.code_location,
+					absolute_file_path: join(work, "isolated-fix"),
+				},
+			}),
 			reply(
 				JSON.stringify(
 					message("REVIEWER_RESPONSE", 1, {
@@ -678,9 +715,16 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 					}),
 				),
 			),
+			noSuggestions,
 		]);
-		await session.prompt("Push the committed changes");
-		assert.match(notifications.at(-1) ?? "", /checkout is dirty/);
+		await session.prompt(
+			"Review and push just the committed work, preserving staged edits",
+		);
+		assert.match(notifications.at(-1) ?? "", /Peer review completed/);
+		assert.equal(
+			await git(remote, ["show", "refs/heads/dirty-fix:isolated-fix"]),
+			"right",
+		);
 		assert.equal(
 			await git(remote, ["rev-parse", "refs/heads/reviewed"]),
 			final,
@@ -862,23 +906,36 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 				);
 				return changedPush;
 			},
-			async (ctx) => {
-				assert.match(JSON.stringify(ctx), /Push deferred for peer review/);
-				assert.equal(await git(remote, ["branch", "--list", "changed"]), "");
+			async () => {
+				assert.equal(
+					await git(remote, ["rev-parse", "refs/heads/changed"]),
+					await g("rev-parse", "HEAD"),
+				);
+				await g(
+					"commit",
+					"--allow-empty",
+					"--only",
+					"-m",
+					"After successful push",
+				);
+				return changedPush;
+			},
+			(ctx) => {
+				assert.match(
+					JSON.stringify(ctx.messages.at(-1)),
+					/Push deferred for peer review/,
+				);
 				return exchange({});
 			},
 			changedPush,
-			reply("Pushed the newly reviewed commit."),
+			reply("Pushed after new review."),
 		]);
-		peer.setResponses([
-			verdict(),
-			(ctx) => {
-				assert.match(JSON.stringify(ctx), /\+After first review/);
-				return verdict();
-			},
-			noSuggestions,
-		]);
-		await session.prompt("Review again if HEAD changed before the push");
+		peer.setResponses([verdict(), verdict()]);
+		const beforeChanged = peer.state.callCount;
+		await session.prompt(
+			"Allow new commits before the approved push, but review again after success",
+		);
+		assert.equal(peer.state.callCount, beforeChanged + 2);
 		assert.equal(
 			await git(remote, ["rev-parse", "refs/heads/changed"]),
 			await g("rev-parse", "HEAD"),
@@ -1113,22 +1170,21 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 			/Cancelled before handoff/,
 		);
 
-		// Start a separate clean push round to exercise optional cleanup on a bare remote.
-		await g("restore", "--staged", "--worktree", "--", "value");
-		await g("restore", "--staged", "--", ".gitattributes");
-		await g("config", "--unset", "diff.orderFile");
-		await Promise.all(
-			["scratch", ".gitattributes", ".diff-order"].map((name) =>
-				rm(join(work, name)),
-			),
-		);
-		assert.equal(await g("status", "--porcelain"), "");
+		// Optional cleanup must also work without touching the dirty checkout's other changes.
+		assert.equal(await g("status", "--porcelain"), status);
 		await writeFile(
 			join(work, "cleanup-example.txt"),
 			"keep fixture row\nkeep fixture row\n",
 		);
 		await g("add", "cleanup-example.txt");
-		await g("commit", "-m", "Add duplicate fixture row");
+		await g(
+			"commit",
+			"--only",
+			"-m",
+			"Add duplicate fixture row",
+			"--",
+			"cleanup-example.txt",
+		);
 		const uncleaned = await g("rev-parse", "HEAD");
 		const cleanupPush = call("bash", {
 			command: "git push origin HEAD:refs/heads/cleaned",
@@ -1156,17 +1212,6 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 					}),
 				);
 			},
-			async (ctx) => {
-				await ensureUnpushed();
-				const text = JSON.stringify(ctx);
-				assert.match(text, /REVIEW_REQUEST/);
-				assert.equal(text.match(/\+keep fixture row/g)?.length, 1, text);
-				assert.doesNotMatch(
-					text,
-					/CLEANUP_REQUEST|Drop the duplicate fixture row/,
-				);
-				return verdict();
-			},
 		]);
 		primary.setResponses([
 			cleanupPush,
@@ -1185,7 +1230,7 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 				);
 				return call("bash", {
 					command:
-						"echo keep fixture row > cleanup-example.txt && git add cleanup-example.txt && git commit -m cleanup",
+						"echo keep fixture row > cleanup-example.txt && git commit --only -m cleanup -- cleanup-example.txt",
 				});
 			},
 			call("peer_review_validate", {
@@ -1209,18 +1254,15 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 			async (ctx) => {
 				await ensureUnpushed();
 				const text = JSON.stringify(ctx.messages.at(-1));
-				assert.match(text, /fresh correctness review/);
-				assert.doesNotMatch(text, /may now run the original git push/);
-				return exchange({});
-			},
-			(ctx) => {
+				assert.match(text, /REVIEW_COMPLETED/);
 				assert.match(
-					JSON.stringify(ctx.messages.at(-1)),
-					/may now run the original git push/,
+					text,
+					/cleanup commit validated without another independent review/,
 				);
+				assert.match(text, /may now run the original git push/);
 				return cleanupPush;
 			},
-			reply("Pushed after cleanup and review."),
+			reply("Pushed after cleanup validation."),
 		]);
 		const beforeCleanup = peer.state.callCount;
 		const beforeMessages = session.messages.length;
@@ -1235,8 +1277,9 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 			await git(remote, ["rev-parse", "refs/heads/cleaned"]),
 			cleaned,
 		);
-		assert.equal(peer.state.callCount, beforeCleanup + 3);
+		assert.equal(peer.state.callCount, beforeCleanup + 2);
 		assert.match(notifications.at(-1) ?? "", /Cleanups applied/);
+		assert.equal(await g("status", "--porcelain"), status);
 	} finally {
 		await session.extensionRunner.emit({
 			type: "session_shutdown",

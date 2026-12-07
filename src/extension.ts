@@ -14,6 +14,9 @@ import {
 	intercept,
 	lock,
 	PushOutsideReview,
+	pushScope,
+	pushTarget,
+	pushTargetKey,
 	same,
 	scope,
 	scopeStats,
@@ -54,8 +57,9 @@ export default function extension(pi: ExtensionAPI) {
 	let run: Run | undefined,
 		preflight: AbortController | undefined,
 		resources: Resources | undefined,
-		reviewedPush: Scope | undefined,
+		pushAttempt: { id: string; target: string } | undefined,
 		failedThisTurn = false;
+	const approvedTargets = new Set<string>();
 	const transcript = new Transcript();
 	const view = transcriptView(transcript);
 	const record = (
@@ -77,7 +81,7 @@ export default function extension(pi: ExtensionAPI) {
 			.join(", ");
 		ctx.ui.setStatus(
 			statusKey,
-			`PR (${w.cfg.reviewer.model}${cost ? ` ${cost}` : ""}) ${w.round}/${w.roundLimit}${counts ? `: ${counts}` : ""}`,
+			`PR (${w.cfg.reviewer.model}${cost ? ` ${cost}` : ""}) ${w.round}/${w.cfg.review.maxRounds}${counts ? `: ${counts}` : ""}`,
 		);
 	};
 	async function close(ctx: ExtensionContext, r: Run, reason?: string) {
@@ -103,7 +107,7 @@ export default function extension(pi: ExtensionAPI) {
 		const handoff =
 			!failure && r.prePush && r.wf?.phase === "complete" && r.wf.scope;
 		if (handoff) {
-			reviewedPush = handoff;
+			approvedTargets.add(pushTargetKey(handoff));
 			record(r, "Handoff", pushHandoff);
 		}
 		if (r.transcriptRun === transcript.runId) status(ctx, r);
@@ -156,7 +160,6 @@ export default function extension(pi: ExtensionAPI) {
 			),
 			"Exit Plan Mode before starting peer review.",
 		);
-		reviewedPush = undefined;
 		transcript.reset(true);
 		ctx.ui.setStatus(statusKey, undefined);
 		const r: Run = {
@@ -189,27 +192,14 @@ export default function extension(pi: ExtensionAPI) {
 			if (cfg.ui?.autoShowTranscript) view.show(ctx);
 			const model = await modelFor(ctx, cfg);
 			signal.throwIfAborted();
-			const isClean = async (root: string) =>
-				!(await git(
-					root,
-					[
-						"status",
-						"--porcelain",
-						"--untracked-files=normal",
-						"--ignore-submodules=none",
-					],
-					signal,
-				));
 			const snapshot: Workflow["host"]["snapshot"] = async (mode) => {
 				const previous = r.wf?.scope ?? initial;
 				const now = await scope(ctx.cwd, intent, signal, base);
 				const allowFix = mode === "fix";
-				if (mode === "before-fix" || allowFix)
+				if (mode === "before-fix")
 					check(
-						await isClean(now.root),
-						r.wf?.phase === "cleanup"
-							? "Cleanup validation requires a clean checkout."
-							: "Confirmed findings need fixes, but the checkout is dirty. Preserve local changes separately before retrying.",
+						!(await gitOperationInProgress(now.root, signal)),
+						"Finish the in-progress Git operation before starting review fixes.",
 					);
 				check(
 					same(now, previous, allowFix),
@@ -239,8 +229,6 @@ export default function extension(pi: ExtensionAPI) {
 					? async (s) => {
 							if (await gitOperationInProgress(s.root, signal))
 								return "A Git operation is in progress; local changes were left alone.";
-							if (!(await isClean(s.root)))
-								return "Checkout is dirty; local changes were left alone.";
 						}
 					: undefined,
 				async create(s: Scope, purpose) {
@@ -373,6 +361,7 @@ export default function extension(pi: ExtensionAPI) {
 		};
 	});
 	pi.on("agent_settled", async (e, ctx) => {
+		pushAttempt = undefined;
 		if (e.aborted || (run && !run.busy))
 			await cancel(ctx, "Primary session stopped before review completed");
 	});
@@ -382,7 +371,13 @@ export default function extension(pi: ExtensionAPI) {
 		ctx.ui.setStatus(statusKey, undefined);
 		await cancel(ctx, "Session ended");
 		resources = undefined;
-		reviewedPush = undefined;
+		pushAttempt = undefined;
+		approvedTargets.clear();
+	});
+	pi.on("tool_execution_end", (e) => {
+		if (!pushAttempt || e.toolCallId !== pushAttempt.id) return;
+		if (!e.isError) approvedTargets.delete(pushAttempt.target);
+		pushAttempt = undefined;
 	});
 	pi.on("tool_call", async (e, ctx) => {
 		const { command } = e.input as Record<string, unknown>;
@@ -412,14 +407,24 @@ export default function extension(pi: ExtensionAPI) {
 					reason:
 						"Compound push blocked before any commands ran. Run other commands separately, then use a standalone git push from the repository to start peer review.",
 				};
-			const outgoing = await scope(ctx.cwd, intent, signal);
+			const target = await pushTarget(ctx.cwd, intent, signal);
 			signal.throwIfAborted();
 			check(!run, "Review already active; finish it before retrying");
 			check(
 				!failedThisTurn,
 				"Review did not complete. Do not retry automatically; the operator can push directly or request a fresh review.",
 			);
-			if (reviewedPush && same(reviewedPush, outgoing)) return;
+			check(
+				!pushAttempt,
+				"An approved push is already running; wait for its result.",
+			);
+			const key = pushTargetKey(target);
+			if (approvedTargets.has(key)) {
+				pushAttempt = { id: e.toolCallId, target: key };
+				return;
+			}
+			const outgoing = await pushScope(target, signal);
+			signal.throwIfAborted();
 			preflight = undefined;
 			const next = await start(ctx, { intent, scope: outgoing });
 			return { block: true, reason: `Push deferred for peer review. ${next}` };
@@ -497,7 +502,7 @@ export default function extension(pi: ExtensionAPI) {
 		name: "peer_review_validate",
 		label: "Validate review changes",
 		description:
-			"Run appropriate tests via the primary shell on the clean committed fix or cleanup state. Select a test command whose exit status reports success/failure. Do not include secrets.",
+			"Run appropriate tests via the primary shell after committing fixes or cleanups. Tests run in the current checkout, so unrelated local edits can affect results. Select a test command whose exit status reports success/failure. Do not include secrets.",
 		parameters: Type.Object({
 			command: Type.String(),
 			shell: Type.Optional(

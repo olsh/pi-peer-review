@@ -87,7 +87,6 @@ export class Workflow {
 	validations: string[] = [];
 	simplification: SimplificationResult = { status: "not-run" };
 	private cleanup?: { status: "applied" | "skipped"; summary: string };
-	private cleanupRoundOffset = 0;
 	current: Finding[] = [];
 	agent?: Reviewer;
 	scope?: Scope;
@@ -99,9 +98,6 @@ export class Workflow {
 	constructor(cfg: Config, host: Host) {
 		this.cfg = cfg;
 		this.host = host;
-	}
-	get roundLimit() {
-		return this.cleanupRoundOffset + this.cfg.review.maxRounds;
 	}
 	dispose() {
 		this.agent?.dispose();
@@ -192,7 +188,7 @@ export class Workflow {
 				"Debate limit reached with disputed findings; user resolution required",
 			);
 		const more = repeat(this.current, this.cfg.review.continueThreshold);
-		if (more && this.round < this.roundLimit) {
+		if (more && this.round < this.cfg.review.maxRounds) {
 			this.nextRound();
 			this.host.note({
 				type: "status",
@@ -204,35 +200,32 @@ export class Workflow {
 		}
 		this.scope = await this.host.snapshot();
 		this.host.signal.throwIfAborted();
-		// A cleanup's verification runs ordinary correctness rounds, never another advisory pass.
-		if (this.simplification.status === "not-run") {
-			const simplification = await this.simplify(this.scope);
-			const suggestions =
-				simplification.status === "complete" ? simplification.suggestions : [];
-			const considerCleanup =
-				suggestions.length > 0 && !!this.host.cleanupBlocker;
-			let blocker: string | undefined;
-			if (considerCleanup) {
-				try {
-					blocker = await this.host.cleanupBlocker?.(this.scope);
-				} catch {
-					// Don't let an optional inspection with no usable result block a reviewed push.
-					blocker =
-						"Could not verify checkout state; local changes were left alone.";
-				}
+		const simplification = await this.simplify(this.scope);
+		const suggestions =
+			simplification.status === "complete" ? simplification.suggestions : [];
+		const considerCleanup =
+			suggestions.length > 0 && !!this.host.cleanupBlocker;
+		let blocker: string | undefined;
+		if (considerCleanup) {
+			try {
+				blocker = await this.host.cleanupBlocker?.(this.scope);
+			} catch {
+				// Don't let an optional inspection with no usable result block a reviewed push.
+				blocker =
+					"Could not verify checkout state; local changes were left alone.";
 			}
-			// Git-state changes or cancellation during the advisory pass fail the workflow.
-			this.host.signal.throwIfAborted();
-			await this.host.snapshot();
-			this.host.signal.throwIfAborted();
-			this.simplification = simplification;
-			this.host.note({ type: "simplification", result: simplification });
-			if (considerCleanup) {
-				if (!blocker) return this.cleanupRequest(suggestions);
-				const report = { status: "skipped" as const, summary: blocker };
-				this.cleanup = report;
-				this.host.note({ type: "cleanup", report });
-			}
+		}
+		// Git-state changes or cancellation during the advisory pass fail the workflow.
+		this.host.signal.throwIfAborted();
+		await this.host.snapshot();
+		this.host.signal.throwIfAborted();
+		this.simplification = simplification;
+		this.host.note({ type: "simplification", result: simplification });
+		if (considerCleanup) {
+			if (!blocker) return this.cleanupRequest(suggestions);
+			const report = { status: "skipped" as const, summary: blocker };
+			this.cleanup = report;
+			this.host.note({ type: "cleanup", report });
 		}
 		return this.complete();
 	}
@@ -243,6 +236,9 @@ export class Workflow {
 			(more ? "Round limit reached" : "Continuation threshold not met") +
 			(this.current.some((f) => f.fix === "fixed")
 				? "; final fixes have not had another independent full review"
+				: "") +
+			(this.cleanup?.status === "applied"
+				? "; cleanup commit validated without another independent review"
 				: "");
 		this.host.note({
 			type: "outcome",
@@ -276,8 +272,8 @@ export class Workflow {
 				message("CLEANUP_REQUEST", this.round, {
 					suggestions,
 					task: [
-						"Independently verify each suggestion. Apply the small, reasonable cleanups you can substantiate as preserving application behavior and meaningful test coverage. Skip uncertain, risky, or unrelated changes. Do not edit a dirty checkout or mix unrelated changes into the cleanup.",
-						"If applying any, make an additive cleanup commit (no amend/rebase), then run peer_review_validate with appropriate tests on the clean committed state. Do not push. In summary, explain what you applied or skipped and why. If validation fails, stop and report; do not claim a successful cleanup.",
+						"Independently verify each suggestion. Apply the small, reasonable cleanups you can substantiate as preserving application behavior and meaningful test coverage. Skip uncertain, risky, or unrelated changes. Do not overwrite, stage, or commit unrelated local edits. Skip a cleanup if you cannot isolate it from existing edits.",
+						"If applying any, make an additive cleanup commit (no amend/rebase), then run peer_review_validate with appropriate tests in the current checkout. Do not push. In summary, explain what you applied or skipped and why. If validation fails, stop and report; do not claim a successful cleanup.",
 						`Call peer_review_exchange with reply={version:1,type:"CLEANUP_RESULT",round:${this.round},payload:{status:"applied",summary:"...",head:"<full tested commit>",validation:"results"}} or payload:{status:"skipped",summary:"why none were safe or worthwhile"} if you made no cleanup commit.`,
 					].join(" "),
 				}),
@@ -318,13 +314,8 @@ export class Workflow {
 		this.cleanup = { status: report.status, summary: report.summary };
 		this.host.note({ type: "cleanup", report });
 		this.scope = scope;
-		// A changed tip needs its own correctness review even if the first sequence hit its limit.
-		this.cleanupRoundOffset = this.round;
-		this.nextRound();
-		const next =
-			"Validated cleanups require a fresh correctness review before pushing.";
-		this.host.note({ type: "status", text: next });
-		return this.output(`${next} Call peer_review_exchange with reply={}.`);
+		// Finish the active workflow on this exact validated tip, without another review.
+		return this.complete();
 	}
 	async step(value: unknown) {
 		check(
@@ -446,7 +437,7 @@ export class Workflow {
 				message("FIX_REQUEST", this.round, {
 					items: todo,
 					debate: answer,
-					task: `Fix every confirmed defect, regardless of priority. Use the smallest fix supported by the evidence; confirming a defect does not endorse the reviewer's proposed remedy or speculative extensions. Commit only the fixes as new commits (no amend/rebase); leave unrelated local edits and staged changes alone. Do not push. Run peer_review_validate with appropriate tests on the clean committed fix state. Then call peer_review_exchange with reply={version:1,type:"FIX_RESULT",round:${this.round},payload:{items:[{id,status:"fixed"|"failed",evidence:"..."}],head:"<full tested commit>",passed:true|false,validation:"results"}}.`,
+					task: `Fix every confirmed defect, regardless of priority. Use the smallest fix supported by the evidence; confirming a defect does not endorse the reviewer's proposed remedy or speculative extensions. Commit only the fixes as new commits (no amend/rebase); leave unrelated local edits and staged changes alone. If you cannot isolate a fix from existing changes, report the blocker instead of overwriting or committing those changes. Do not push. Run peer_review_validate with appropriate tests in the current checkout. Then call peer_review_exchange with reply={version:1,type:"FIX_RESULT",round:${this.round},payload:{items:[{id,status:"fixed"|"failed",evidence:"..."}],head:"<full tested commit>",passed:true|false,validation:"results"}}.`,
 				}),
 			),
 		);
