@@ -16,6 +16,7 @@ const planLabel = /^ {0,3}(?:Plan:|(\*\*|__)Plan:\1|(\*\*|__)Plan\2:?)[ \t]*$/i;
 const markdownPlanHeading =
 	/^ {0,3}#{1,6}[ \t]+(?:Plan:?|(\*\*|__)Plan:\1|(\*\*|__)Plan\2:?)(?:[ \t]+#+)?[ \t]*$/i;
 const stepLine = /^([ \t]*)(\d{1,9})[.)]([ \t]+)(\S.*)$/;
+const listItemPrefix = /^ {0,3}(?:[-+*]|\d{1,9}[.)]) +(?=\S)/;
 const fence = /^([ \t]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?)(`{3,}|~{3,})(.*)$/;
 const metadata = /^ {0,3}(?:Goal|Constraints):[ \t]+\S/i;
 const sectionHeading =
@@ -45,17 +46,37 @@ function* proseLines(lines: readonly string[]) {
 	for (let i = 0; i < lines.length; i++) if (isProse(lines[i])) yield i;
 }
 
+function isPlanHeading(line: string): boolean {
+	return planLabel.test(line) || markdownPlanHeading.test(line);
+}
+
+function findPlanHeading(lines: readonly string[], prose: ReadonlySet<number>) {
+	let heading = -1;
+	let listBodyIndent = Infinity;
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i];
+		// A blank line does not end a list item. Headers indented to its
+		// content column are part of that item, not standalone plan headings.
+		if (
+			!line.trim() ||
+			(line.match(/^[ \t]*/)?.[0].length ?? 0) >= listBodyIndent
+		)
+			continue;
+		listBodyIndent = Infinity;
+		if (!prose.has(i)) continue;
+		if (isPlanHeading(line)) heading = i;
+		listBodyIndent = listItemPrefix.exec(line)?.[0].length ?? Infinity;
+	}
+	return heading;
+}
+
 /** Parse a plan; diagnostics must not quote the private reply. */
 export function parsePlanBlock(
 	message: string,
 ): { plan: Plan; starts: number[] } | { error: string } {
 	const lines = message.split(/\r?\n/);
 	const prose = new Set(proseLines(lines));
-	let heading = -1;
-	for (const i of prose) {
-		if (planLabel.test(lines[i]) || markdownPlanHeading.test(lines[i]))
-			heading = i;
-	}
+	const heading = findPlanHeading(lines, prose);
 	if (heading < 0)
 		return {
 			error: "Expected a standalone Plan: heading outside a code block.",
@@ -91,6 +112,7 @@ export function parsePlanBlock(
 				stepLine.test(paragraph) ||
 				otherBlock.test(paragraph) ||
 				sectionHeading.test(paragraph) ||
+				isPlanHeading(paragraph) ||
 				thematicBreak.test(paragraph)
 			) {
 				nestedIndent = indent.length;

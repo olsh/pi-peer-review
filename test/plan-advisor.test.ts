@@ -1790,6 +1790,31 @@ await test("plan heading variants preserve source Markdown without accepting fen
 	}
 });
 
+await test("nested plan headings do not replace a standalone plan or promote its substeps", () => {
+	const nested =
+		"\n\n   ## Plan\n\n   1. Replay updates.\n   2. Verify the replica.";
+	const text = `Plan:\n1. Back up the data.\n2. Migrate the data.${nested}`;
+	assert.deepEqual(extractPlan(text), {
+		text,
+		steps: [
+			{ step: 1, text: "Back up the data.", completed: false },
+			{ step: 2, text: "Migrate the data.", completed: false },
+		],
+	});
+	assert.deepEqual(
+		extractPlan(text.replace("## Plan", "**Plan**:"))?.steps,
+		extractPlan(text)?.steps,
+	);
+	assert.equal(extractPlan(`1. Example only.${nested}`), undefined);
+	assert.equal(
+		extractPlan("- Example only.\n  ## Plan\n  1. Substep"),
+		undefined,
+	);
+
+	const final = "## Plan\n1. Verify the migration.";
+	assert.equal(extractPlan(`${text}\n\n  ${final}`)?.text, final);
+});
+
 await test("streamed completion markers respect line endings and fences across chunks", () => {
 	const scanner = new CompletionScanner();
 	assert.deepEqual(scanner.push("[DONE:9]"), []);
