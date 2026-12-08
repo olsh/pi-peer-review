@@ -222,17 +222,21 @@ export class Transcript {
 			case "status":
 				this.add("Review status", event.text, { level: "debug" });
 				break;
-			case "dispute":
-				this.add(
-					"Unresolved disputes",
-					event.ids
-						.map((id) => {
-							const { title, reference } = this.findingHeading(id);
-							return reference ? `${title} — ${reference}` : title;
-						})
-						.join("\n"),
-				);
+			case "dispute": {
+				const label = "Unresolved disputes";
+				let text = "";
+				for (const id of event.ids) {
+					const { title, reference } = this.findingHeading(id);
+					const line = reference ? `${title} — ${reference}` : title;
+					if (text && text.length + 1 + line.length > maxText) {
+						this.add(label, text);
+						text = "";
+					}
+					text = text ? `${text}\n${line}` : line;
+				}
+				if (text) this.add(label, text);
 				break;
+			}
 			case "reviewer-retry":
 				this.clearPreview();
 				this.add(

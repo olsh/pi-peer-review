@@ -224,6 +224,32 @@ await test("finding titles follow revisions into replies and fix reports", () =>
 	);
 });
 
+await test("long dispute lists preserve every finding reference", () => {
+	const transcript = new Transcript();
+	const items = Array.from({ length: 32 }, (_, i) => ({
+		...timeoutFinding,
+		id: `R2F${i + 1}`,
+		title: `${timeoutFinding.title} ${"word ".repeat(50)}`,
+	}));
+	transcript.workflow({
+		type: "findings",
+		round: 2,
+		items,
+		explanation: "Review findings.",
+	});
+	transcript.workflow({ type: "dispute", ids: items.map(({ id }) => id) });
+	const disputes = transcript.history.filter(
+		({ label }) => label === "Unresolved disputes",
+	);
+	assert.ok(disputes.length > 1);
+	const lines = disputes.flatMap(({ text }) => text.split("\n"));
+	assert.equal(lines.length, items.length);
+	for (const [i, line] of lines.entries()) {
+		assert.ok(line.startsWith("Missing timeout on retry"));
+		assert.ok(line.endsWith(`Round 2 · Finding ${i + 1} · P2`));
+	}
+});
+
 for (const Tui of [TuiMainScreen, TuiAltScreen]) {
 	await test(`${Tui.name}: scripted live overlay redraws, pauses, follows, and restores focus`, async () => {
 		const transcript = new Transcript();
