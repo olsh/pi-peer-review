@@ -1,18 +1,18 @@
 # pi-peer-review
 
-**Same environment. Independent context. Different perspective.** A private Pi package that reviews a committed change, lets its author challenge the reviewer, validates fixes, and suggests simplifications. It can start a review before an agent push, but never publishes anything itself. No other AI CLI, service, credentials store, Docker, GitHub API or tmux is used by the extension. The Git remote need not be GitHub.
+**Same environment. Independent context. Different perspective.** A Pi package that reviews a committed change, lets its author challenge the reviewer, validates fixes, and suggests simplifications. It can start a review before an agent push, but never publishes anything itself. No other AI CLI, service, credentials store, Docker, GitHub API or tmux is used by the extension. The Git remote need not be GitHub.
 
 ## Install
 
 Requires Pi **1.8.0** APIs, Node 22.19+ (development/CI uses 24), Git on PATH, and an authenticated Pi provider. Supports native Windows, Linux and macOS. On Windows install Git for Windows; WSL isn't needed. The primary needs a callable Pi shell for validating fixes. A reviewer needs no shell.
 
-Give Git read access to the private `olsh/pi-peer-review` repository first (for example, `gh auth login` followed by `gh auth setup-git`, or your Git credential manager). Do not embed a token in a URL. Then use Pi's Git package installer:
+Install directly from GitHub using Pi's Git package installer:
 
 ```sh
-pi install git:github.com/olsh/pi-peer-review@v0.1.0
+pi install git:github.com/olsh/pi-peer-review
 ```
 
-Restart Pi or `/reload`. For local development, from the checkout use `npm ci` and `pi install .` (or `pi -e .` for one invocation). Use `pi list` to see the installed source. To uninstall, `pi remove git:github.com/olsh/pi-peer-review@v0.1.0` or `pi remove <local-source>`; restart/reload. Optionally delete `peer-review.json` and `plan-advisor.json` from the Pi agent directory. There is no registry publication or hook installed by the package.
+Restart Pi or `/reload`. For local development, from the checkout use `npm ci` and `pi install .` (or `pi -e .` for one invocation). Use `pi list` to see the installed source. To uninstall, `pi remove git:github.com/olsh/pi-peer-review` or `pi remove <local-source>`; restart/reload. Optionally delete `peer-review.json` and `plan-advisor.json` from the Pi agent directory. There is no registry publication or hook installed by the package.
 
 ## Settings
 

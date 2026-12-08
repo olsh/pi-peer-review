@@ -9,5 +9,5 @@
 - Defer supported agent pushes for review, then hand off the reviewed scope to the main session. Do not execute or rewrite pushes, or intercept operator commands. Avoid recursive review and push loops. Never automatically amend or rewrite history.
 - Support native Windows and Linux (and macOS where Pi supports it). Prefer argv-based Git invocation over shell parsing or platform-specific commands.
 - Keep protocol, Git and workflow policy testable without model calls. Test boundary cases using temporary repositories and bare remotes.
-- Keep GitHub private. Never expose or commit secrets, personal configuration, or sensitive review transcripts.
+- Never expose or commit secrets, personal configuration, or sensitive review transcripts.
 - Run tests, type checking and linting before declaring work complete. Do not describe mocked tests as live-provider verification.
