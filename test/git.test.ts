@@ -783,6 +783,17 @@ await test("shell interpretation is restricted to a standalone supported refspec
 			upstream: false,
 		},
 	);
+	assert.deepEqual(intercept('git -C "../Alice’s repo" push', "powershell"), {
+		directory: "../Alice’s repo",
+		remote: undefined,
+		src: undefined,
+		dst: undefined,
+		upstream: false,
+	});
+	assert.equal(
+		intercept('git -C "../repo ”B”" push', "powershell"),
+		"unsupported",
+	);
 	assert.equal(intercept("git status"), undefined);
 	assert.deepEqual(intercept(' git.exe   push -u "origin" HEAD:topic '), {
 		remote: "origin",
@@ -832,6 +843,7 @@ await test("direct compound pushes are distinguished from literal text and stand
 		"cd repo && git push",
 		'git -C "repo B" push && echo done',
 		"git status; & 'git.exe' -C 'repo B' push",
+		`git -C '${"''".repeat(128)}repo' status; git push`,
 	])
 		assert.equal(hasCompoundPush(command, "powershell"), true, command);
 	for (const command of [

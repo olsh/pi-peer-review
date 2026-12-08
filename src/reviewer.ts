@@ -141,11 +141,11 @@ export async function reviewContext(
 		const globalRoot = await canonicalDir(resolve(crossCheckoutAgentDir));
 		for (const file of files ?? []) {
 			if (!isAbsolute(file.path)) continue;
-			const path = resolve(
-				await canonicalDir(dirname(file.path)),
-				basename(file.path),
-			);
-			if (treePath(globalRoot, path)) context.push(file);
+			if (
+				projectInstructions.includes(basename(file.path)) &&
+				!relative(globalRoot, await canonicalDir(dirname(file.path)))
+			)
+				context.push(file);
 		}
 		for (const rel of projectInstructions) {
 			const file = await committedContext(resolve(scope.root, rel), rel);

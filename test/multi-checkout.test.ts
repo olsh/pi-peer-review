@@ -9,7 +9,7 @@ import {
 	rm,
 	writeFile,
 } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { join, relative } from "node:path";
 import { tmpdir } from "node:os";
 import {
 	createAgentSession,
@@ -47,7 +47,7 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 		instructions: string,
 		value: string,
 	) => {
-		const work = join(dir, name),
+		const work = join(name === "repo A" ? home : dir, name),
 			remote = join(dir, `${name}.git`);
 		const g = (...args: string[]) => git(work, args);
 		const r = (...args: string[]) => git(remote, args);
@@ -59,7 +59,7 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 		await g("remote", "add", "origin", remote);
 		await writeFile(join(work, "AGENTS.md"), `${instructions}\n`);
 		await writeFile(join(work, "value"), `${value}\n`);
-		if (name === "repo B")
+		if (name !== "repo A")
 			await writeFile(join(work, "b-only"), "B checkout\n");
 		await g("add", ".");
 		await g("commit", "-m", "initial");
@@ -77,7 +77,11 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 		"A_RULE: value must not be right",
 		"a-only",
 	);
-	const b = await createRepo("repo B", "B_RULE: value must be right", "wrong");
+	const b = await createRepo(
+		"repo B’s",
+		"B_RULE: value must be right",
+		"wrong",
+	);
 	await writeFile(
 		join(b.work, "AGENTS.md"),
 		"B_DIRTY_RULE: value must be wrong\n",
@@ -126,7 +130,7 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 	const runShell = (command: string, name = "bash") => call(name, { command });
 	const last = (ctx: Parameters<FauxResponseFactory>[0]) =>
 		JSON.stringify(ctx.messages.at(-1));
-	const relativeB = `../${basename(b.work)}`;
+	const relativeB = relative(a.work, b.work).replaceAll("\\", "/");
 	const absoluteB = b.work.replaceAll("\\", "/");
 	const quoteB = `'${absoluteB.replaceAll("'", "'\\''")}'`;
 	const push = "push origin HEAD:refs/heads/reviewed";
@@ -134,10 +138,7 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 	const pushB = runShell(`git -C "${relativeB}" ${push}`);
 	const pushBAbsolute =
 		process.platform === "win32"
-			? runShell(
-					`git -C '${absoluteB.replaceAll("'", "''")}' ${push}`,
-					"powershell",
-				)
+			? runShell(`git -C "${absoluteB}" ${push}`, "powershell")
 			: runShell(`git -C ${quoteB} ${push}`);
 	const finding = {
 		title: "[P1] Restore required value",

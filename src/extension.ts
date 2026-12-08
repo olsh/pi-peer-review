@@ -492,7 +492,7 @@ export default function extension(pi: ExtensionAPI) {
 					!/^\/(?!\/)/.test(intent.directory ?? ""),
 				'Use a relative path or a native absolute path such as git -C "C:/path/to/repo" push in Git Bash on Windows.',
 			);
-			checkout = await branchCheckout(ctx.cwd, undefined, intent.directory);
+			checkout = await branchCheckout(ctx.cwd, signal, intent.directory);
 			signal.throwIfAborted();
 			const target = await resolvePushTarget(checkout, intent, signal);
 			signal.throwIfAborted();

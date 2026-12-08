@@ -102,7 +102,7 @@ const pushWord = `(?:push|"push"|'push')`;
 const cOption = `(?:-C|"-C"|'-C')`;
 const pathWord = {
 	bash: String.raw`(?:[\p{L}\p{N}_.:/-]+|'[^'\r\n\x00]*'|"(?:\\\\|\\(?![\\"$\x60\r\n])|[^\\"$\x60!\r\n\x00])*")`,
-	powershell: String.raw`(?:[\p{L}\p{N}_.:/\\-]+|'(?:''|[^'\r\n\x00])*'|"[^"$\x60\r\n\x00]*")`,
+	powershell: String.raw`(?:[\p{L}\p{N}_.:/\\-]+|'(?:''|[^'‘’\r\n\x00])*'|"[^"“”$\x60\r\n\x00]*")`,
 };
 const pushArgs = String.raw`(?:[\w./:-]+|'[\w./:-]+'|"[\w./:-]+")`;
 const standalone = (shell: Shell) =>
@@ -125,7 +125,6 @@ export function intercept(
 	const [, path, tail] = m;
 	let directory: string | undefined;
 	if (path !== undefined) {
-		if (shell === "powershell" && /[‘’“”]/u.test(path)) return "unsupported";
 		directory = /^["']/.test(path) ? path.slice(1, -1) : path;
 		if (shell === "powershell" && path.startsWith("'"))
 			directory = directory.replaceAll("''", "'");
@@ -151,16 +150,37 @@ export function intercept(
 
 // Accept a broader directory token for detection than for approval. For example,
 // a compound command using a variable or escaped spaces must not execute either.
-const directPush = {
-	bash: new RegExp(
-		String.raw`^${gitWord}[ \t]+(?:${cOption}[ \t]+(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^'"\\\s])+[ \t]+)*${pushWord}(?=$|[\s<>])`,
-		"i",
-	),
-	powershell: new RegExp(
-		String.raw`^${gitWord}[ \t]+(?:${cOption}[ \t]+(?:'(?:''|[^'])*'|"(?:\x60[\s\S]|[^"\x60])*"|\x60[\s\S]|[^'"\x60\s])+[ \t]+)*${pushWord}(?=$|[\s<>])`,
-		"i",
-	),
-};
+const gitPrefix = new RegExp(String.raw`^${gitWord}[ \t]+`, "i");
+const directoryOption = new RegExp(String.raw`${cOption}[ \t]+`, "iy");
+const pushPrefix = new RegExp(String.raw`${pushWord}(?=$|[\s<>])`, "iy");
+function directPush(code: string, shell: Shell) {
+	const prefix = gitPrefix.exec(code)?.[0];
+	if (!prefix) return false;
+	const bash = shell === "bash";
+	const escapeChar = bash ? "\\" : "`";
+	let i = prefix.length;
+	while (true) {
+		directoryOption.lastIndex = i;
+		if (!directoryOption.test(code)) break;
+		let quote: string | undefined;
+		const start = directoryOption.lastIndex;
+		for (i = start; i < code.length; i++) {
+			const char = code[i];
+			if (char === escapeChar && quote !== "'") i++;
+			else if (quote) {
+				if (char === quote) {
+					if (!bash && quote === "'" && code[i + 1] === quote) i++;
+					else quote = undefined;
+				}
+			} else if (char === '"' || char === "'") quote = char;
+			else if (/\s/.test(char)) break;
+		}
+		if (quote || i === start || !/[ \t]/.test(code[i] ?? "")) return false;
+		while (code[i] === " " || code[i] === "\t") i++;
+	}
+	pushPrefix.lastIndex = i;
+	return pushPrefix.test(code);
+}
 
 /** Recognize direct pushes at common shell command boundaries, not shell programs in general. */
 export function hasCompoundPush(command: string, shell: Shell) {
@@ -179,7 +199,7 @@ export function hasCompoundPush(command: string, shell: Shell) {
 	const count = (code: string) => {
 		if (code) {
 			commands++;
-			push ||= directPush[shell].test(code);
+			push ||= directPush(code, shell);
 		}
 		return commands > 1 && push;
 	};
