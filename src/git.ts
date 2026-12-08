@@ -92,35 +92,78 @@ export interface Intent {
 	src?: string;
 	dst?: string;
 	upstream: boolean;
+	directory?: string;
 }
+export type Shell = "bash" | "powershell";
 const simple = /^[A-Za-z0-9_][A-Za-z0-9_./-]*$/;
-/** Decode standalone branch pushes; flag other apparent pushes without interpreting them. */
-export function intercept(command: string): Intent | "unsupported" | undefined {
-	const normalized = command.trim().replace(/(['"])([\w./:-]+)\1/g, "$2");
-	if (
-		!/\bgit(?:\.exe)?\b/i.test(normalized) ||
-		!/(?:^|[^\w])push\b/i.test(normalized)
-	)
-		return;
-	const m = /^git(?:\.exe)?[ \t]+push(?:[ \t]+([\w./: \t-]+))?$/i.exec(
-		normalized,
+const gitName = String.raw`[gG][iI][tT](?:\.[eE][xX][eE])?`;
+const gitWord = `(?:${gitName}|"${gitName}"|'${gitName}')`;
+const pushWord = `(?:push|"push"|'push')`;
+const cOption = `(?:-C|"-C"|'-C')`;
+const pathWord = {
+	bash: String.raw`(?:[\p{L}\p{N}_.:/-]+|'[^'\r\n\x00]*'|"(?:\\\\|\\(?![\\"$\x60\r\n])|[^\\"$\x60!\r\n\x00])*")`,
+	powershell: String.raw`(?:[\p{L}\p{N}_.:/\\-]+|'(?:''|[^'\r\n\x00])*'|"[^"$\x60\r\n\x00]*")`,
+};
+const pushArgs = String.raw`(?:[\w./:-]+|'[\w./:-]+'|"[\w./:-]+")`;
+const standalone = (shell: Shell) =>
+	new RegExp(
+		String.raw`^${shell === "bash" ? gitWord : String.raw`(?:${gitName}|&[ \t]+${gitWord})`}[ \t]+(?:${cOption}[ \t]+(${pathWord[shell]})[ \t]+)?${pushWord}((?:[ \t]+${pushArgs})*)$`,
+		"u",
 	);
+const standalonePush = {
+	bash: standalone("bash"),
+	powershell: standalone("powershell"),
+};
+/** Decode standalone branch pushes; flag other apparent pushes without interpreting them. */
+export function intercept(
+	command: string,
+	shell: Shell = "bash",
+): Intent | "unsupported" | undefined {
+	if (!/\bgit(?:\.exe)?\b/i.test(command) || !/\bpush\b/i.test(command)) return;
+	const m = standalonePush[shell].exec(command.trim());
 	if (!m) return "unsupported";
-	const args = m[1]?.trim().split(/\s+/) ?? [];
+	const [, path, tail] = m;
+	let directory: string | undefined;
+	if (path !== undefined) {
+		if (shell === "powershell" && /[‘’“”]/u.test(path)) return "unsupported";
+		directory = /^["']/.test(path) ? path.slice(1, -1) : path;
+		if (shell === "powershell" && path.startsWith("'"))
+			directory = directory.replaceAll("''", "'");
+		if (shell === "bash" && path.startsWith('"'))
+			directory = directory.replaceAll("\\\\", "\\");
+		if (!directory) return "unsupported";
+	}
+	const args: string[] = tail.match(/[\w./:-]+/g) ?? [];
 	const upstream = args.includes("-u") || args.includes("--set-upstream");
 	const pos = args.filter((a) => a !== "-u" && a !== "--set-upstream");
 	if (pos.length > 2 || (pos[0] && !simple.test(pos[0]))) return "unsupported";
 	const refs = pos[1]?.split(":");
 	if (refs && (refs.length > 2 || refs.some((s) => !simple.test(s))))
 		return "unsupported";
-	return { remote: pos[0], src: refs?.[0], dst: refs?.[1], upstream };
+	return {
+		...(directory === undefined ? {} : { directory }),
+		remote: pos[0],
+		src: refs?.[0],
+		dst: refs?.[1],
+		upstream,
+	};
 }
 
-const directPush =
-	/^[ \t\r]*(?:git(?:\.exe)?|"git(?:\.exe)?"|'git(?:\.exe)?')[ \t]+(?:push|"push"|'push')(?=$|[\s<>])/i;
+// Accept a broader directory token for detection than for approval. For example,
+// a compound command using a variable or escaped spaces must not execute either.
+const directPush = {
+	bash: new RegExp(
+		String.raw`^${gitWord}[ \t]+(?:${cOption}[ \t]+(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^'"\\\s])+[ \t]+)*${pushWord}(?=$|[\s<>])`,
+		"i",
+	),
+	powershell: new RegExp(
+		String.raw`^${gitWord}[ \t]+(?:${cOption}[ \t]+(?:'(?:''|[^'])*'|"(?:\x60[\s\S]|[^"\x60])*"|\x60[\s\S]|[^'"\x60\s])+[ \t]+)*${pushWord}(?=$|[\s<>])`,
+		"i",
+	),
+};
 
 /** Recognize direct pushes at common shell command boundaries, not shell programs in general. */
-export function hasCompoundPush(command: string, shell: "bash" | "powershell") {
+export function hasCompoundPush(command: string, shell: Shell) {
 	const text = command.trim();
 	const bash = shell === "bash";
 	const syntax = bash
@@ -136,7 +179,7 @@ export function hasCompoundPush(command: string, shell: "bash" | "powershell") {
 	const count = (code: string) => {
 		if (code) {
 			commands++;
-			push ||= directPush.test(code);
+			push ||= directPush[shell].test(code);
 		}
 		return commands > 1 && push;
 	};
@@ -187,9 +230,13 @@ export function hasCompoundPush(command: string, shell: "bash" | "powershell") {
 	return count(fragment(text.length));
 }
 
-export interface PushTarget {
+export interface Checkout {
 	root: string;
 	source: string;
+}
+export const checkoutKey = ({ root, source }: Checkout) =>
+	JSON.stringify([root, source]);
+export interface PushTarget extends Checkout {
 	remote: string;
 	dest: string;
 	endpoint: string;
@@ -320,10 +367,22 @@ async function reviewFork(
 	}
 	return fork;
 }
-export async function branchCheckout(cwd: string, signal?: AbortSignal) {
-	const root = await realpath(
-		await localGit(cwd, ["rev-parse", "--show-toplevel"], signal),
+export async function checkoutRoot(
+	cwd: string,
+	signal?: AbortSignal,
+	directory?: string,
+) {
+	const path = directory === undefined ? [] : ["-C", directory];
+	return realpath(
+		await localGit(cwd, [...path, "rev-parse", "--show-toplevel"], signal),
 	);
+}
+export async function branchCheckout(
+	cwd: string,
+	signal?: AbortSignal,
+	directory?: string,
+): Promise<Checkout> {
+	const root = await checkoutRoot(cwd, signal, directory);
 	const source = await localGit(root, ["symbolic-ref", "HEAD"], signal);
 	check(source.startsWith("refs/heads/"), "A checked-out branch is required");
 	return { root, source };
@@ -370,7 +429,17 @@ export async function pushTarget(
 	i: Intent,
 	signal?: AbortSignal,
 ): Promise<PushTarget> {
-	const { root, source } = await branchCheckout(cwd, signal);
+	return resolvePushTarget(
+		await branchCheckout(cwd, signal, i.directory),
+		i,
+		signal,
+	);
+}
+export async function resolvePushTarget(
+	{ root, source }: Checkout,
+	i: Intent,
+	signal?: AbortSignal,
+): Promise<PushTarget> {
 	const g = (a: string[]) => localGit(root, a, signal),
 		conf = (k: string) => config(root, k, signal);
 	const name = branch(source);
@@ -443,13 +512,16 @@ export async function pushTarget(
 	await g(["check-ref-format", dest]);
 	return { root, source, remote, dest, endpoint, upstream: i.upstream };
 }
+export function pushTip({ root, source }: Checkout, signal?: AbortSignal) {
+	return localGit(root, ["rev-parse", "--verify", source], signal);
+}
 export async function pushScope(
 	target: PushTarget,
 	signal?: AbortSignal,
 ): Promise<Scope> {
-	const { root, source, remote, dest } = target;
+	const { root, remote, dest } = target;
 	const g = (a: string[]) => localGit(root, a, signal);
-	const tip = await g(["rev-parse", "--verify", source]);
+	const tip = await pushTip(target, signal);
 	const exactCommit = async (ref: string) => {
 		// Revision lookup can DWIM even a fully qualified but missing ref name.
 		const rows = await g([

@@ -101,49 +101,77 @@ export type Resources = Pick<
 	BuildSystemPromptOptions,
 	"contextFiles" | "skills"
 >;
+const treePath = (root: string, path: string) => {
+	const rel = relative(root, path);
+	return rel && !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`)
+		? rel.split(sep).join("/")
+		: undefined;
+};
+const canonicalDir = (path: string) => realpath(path).catch(() => path);
+// Match Pi's instruction-file priority, checking the frozen tree rather than disk.
+const projectInstructions = [
+	"AGENTS.override.md",
+	"AGENTS.md",
+	"AGENTS.MD",
+	"CLAUDE.md",
+	"CLAUDE.MD",
+];
 export async function reviewContext(
 	files: Resources["contextFiles"],
 	scope: Scope,
 	signal: AbortSignal,
+	crossCheckoutAgentDir?: string,
 ): Promise<NonNullable<Resources["contextFiles"]>> {
-	const inTree = (path: string) => {
-		const rel = relative(scope.root, path);
-		return rel &&
-			!isAbsolute(rel) &&
-			rel !== ".." &&
-			!rel.startsWith(`..${sep}`)
-			? rel.split(sep).join("/")
-			: undefined;
-	};
-	const context: NonNullable<Resources["contextFiles"]> = [];
-	for (const file of files ?? []) {
-		const path = resolve(scope.root, file.path);
-		// Check the parent when Pi loaded context via a checkout path alias,
-		// without following a symlink at the context-file path itself.
-		const rel =
-			inTree(path) ??
-			inTree(
-				resolve(
-					await realpath(dirname(path)).catch(() => dirname(path)),
-					basename(path),
-				),
-			);
-		if (!rel) {
-			context.push(file);
-			continue;
-		}
+	const committedContext = async (path: string, rel: string) => {
 		const entry = await git(
 			scope.root,
 			["ls-tree", scope.tip, "--", `:(literal)${rel}`],
 			signal,
 		);
-		if (!/^100(?:644|755) blob /.test(entry)) continue;
+		if (!/^100(?:644|755) blob /.test(entry)) return;
 		const content = await git(
 			scope.root,
 			["cat-file", "blob", `${scope.tip}:${rel}`],
 			signal,
 		);
-		context.push({ path: file.path, content: content.replace(/^\uFEFF/, "") });
+		return { path, content: content.replace(/^\uFEFF/, "") };
+	};
+	const context: NonNullable<Resources["contextFiles"]> = [];
+	if (crossCheckoutAgentDir !== undefined) {
+		const globalRoot = await canonicalDir(resolve(crossCheckoutAgentDir));
+		for (const file of files ?? []) {
+			if (!isAbsolute(file.path)) continue;
+			const path = resolve(
+				await canonicalDir(dirname(file.path)),
+				basename(file.path),
+			);
+			if (treePath(globalRoot, path)) context.push(file);
+		}
+		for (const rel of projectInstructions) {
+			const file = await committedContext(resolve(scope.root, rel), rel);
+			if (file) {
+				context.push(file);
+				break;
+			}
+		}
+		return context;
+	}
+	for (const file of files ?? []) {
+		const path = resolve(scope.root, file.path);
+		// Check the parent when Pi loaded context via a checkout path alias,
+		// without following a symlink at the context-file path itself.
+		const rel =
+			treePath(scope.root, path) ??
+			treePath(
+				scope.root,
+				resolve(await canonicalDir(dirname(path)), basename(path)),
+			);
+		if (!rel) {
+			context.push(file);
+			continue;
+		}
+		const committed = await committedContext(file.path, rel);
+		if (committed) context.push(committed);
 	}
 	return context;
 }

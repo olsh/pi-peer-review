@@ -9,6 +9,8 @@ import { defaults, load, modelFor, type TranscriptLogLevel } from "./config.ts";
 import {
 	branchCheckout,
 	captureReviewEdits,
+	checkoutKey,
+	checkoutRoot,
 	diff,
 	localGit as git,
 	gitOperationInProgress,
@@ -17,16 +19,19 @@ import {
 	lock,
 	PushOutsideReview,
 	pushScope,
-	pushTarget,
 	pushTargetKey,
+	pushTip,
+	resolvePushTarget,
 	same,
 	scope,
 	scopeStats,
 	simplificationDiff,
 	verifyReviewEdits,
 	verifyReviewIndex,
+	type Checkout,
 	type Intent,
 	type Scope,
+	type Shell,
 } from "./git.ts";
 import { check } from "./protocol.ts";
 import { result, reviewContext, reviewer, type Resources } from "./reviewer.ts";
@@ -38,14 +43,21 @@ const error = (e: unknown) =>
 	e instanceof Error ? e.message : "Peer review failed";
 const statusKey = "peer-review";
 const scopeStatsBudgetMs = 2_000;
-const pushHandoff =
-	"Review complete. You may now run the original git push in the main session if still requested. Peer review has not pushed anything.";
+const pushHandoff = (s: Scope) =>
+	`Review complete for checkout ${JSON.stringify(s.root)} at ${s.tip}. You may now run the original git push in the main session if still requested. Peer review has not pushed anything.`;
+function validationCommand(shell: Shell, root: string, command: string) {
+	const cd =
+		shell === "bash"
+			? `builtin cd -- '${root.replaceAll("'", "'\\''")}' || exit 1`
+			: `try { Set-Location -LiteralPath '${root.replaceAll(/[‘’']/gu, "$&$&")}' -ErrorAction Stop } catch { throw }`;
+	return `${cd}\n${command}`;
+}
 const modelLabel = (model: ExtensionContext["model"]) =>
 	model ? `${model.provider}/${model.id}` : undefined;
 const count = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
 const costLabel = (cost: number) =>
 	cost > 0 ? `~$${cost.toFixed(3)}` : undefined;
-type Checkout = Pick<Scope, "root" | "source">;
+type Approval = { checkout: string; tip: string };
 type Run = {
 	controller: AbortController;
 	checkout?: Checkout;
@@ -57,15 +69,15 @@ type Run = {
 	reminders: number;
 	reviewerCost: number;
 	transcriptRun: number;
-	prePush: boolean;
+	target?: string;
 };
 export default function extension(pi: ExtensionAPI) {
 	let run: Run | undefined,
 		preflight: AbortController | undefined,
 		resources: Resources | undefined,
-		pushAttempt: { id: string; target: string } | undefined,
-		failedThisTurn = false;
-	const approvedTargets = new Map<string, Checkout>();
+		pushAttempt: { id: string; target: string; approval: Approval } | undefined;
+	const failedCheckouts = new Set<string>();
+	const approvedTargets = new Map<string, Approval>();
 	const transcript = new Transcript();
 	const view = transcriptView(transcript);
 	const record = (
@@ -106,21 +118,31 @@ export default function extension(pi: ExtensionAPI) {
 		r.controller.abort();
 		run = undefined;
 		if (failure) {
-			failedThisTurn = true;
-			for (const [key, { root, source }] of approvedTargets)
-				if (root === r.checkout?.root && source === r.checkout.source)
-					approvedTargets.delete(key);
+			if (r.checkout) {
+				const checkout = checkoutKey(r.checkout);
+				failedCheckouts.add(checkout);
+				if (r.target !== undefined) approvedTargets.delete(r.target);
+				else {
+					// A failed manual reassessment has no destination; invalidate only
+					// approvals for the branch it was reviewing.
+					for (const [key, approval] of approvedTargets)
+						if (approval.checkout === checkout) approvedTargets.delete(key);
+				}
+			}
 			if (r.wf && r.wf.phase !== "failed") r.wf.fail(failure);
 			if (!r.wf) record(r, "Result", `Failed · ${failure}`);
 		}
 		const handoff =
-			!failure && r.prePush && r.wf?.phase === "complete" && r.wf.scope;
+			!failure &&
+			r.target !== undefined &&
+			r.wf?.phase === "complete" &&
+			r.wf.scope;
 		if (handoff) {
 			approvedTargets.set(pushTargetKey(handoff), {
-				root: handoff.root,
-				source: handoff.source,
+				checkout: checkoutKey(handoff),
+				tip: handoff.tip,
 			});
-			record(r, "Handoff", pushHandoff);
+			record(r, "Handoff", pushHandoff(handoff));
 		}
 		if (r.transcriptRun === transcript.runId) status(ctx, r);
 		const cost = costLabel(r.reviewerCost);
@@ -139,7 +161,7 @@ export default function extension(pi: ExtensionAPI) {
 		const summary = failure
 			? `Peer review failed · ${failure}${costText}`
 			: result
-				? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed${advisoryText}${cleanupText}${costText}\n${result.stopReason}${handoff ? `\n${pushHandoff}` : ""}`
+				? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed${advisoryText}${cleanupText}${costText}\n${result.stopReason}${handoff ? `\n${pushHandoff(handoff)}` : ""}`
 				: "Review ended";
 		ctx.ui.notify(summary, failure ? "warning" : "info");
 		return !!handoff;
@@ -158,6 +180,10 @@ export default function extension(pi: ExtensionAPI) {
 		base?: string,
 	) {
 		check(!run, "Review already active; finish it before retrying");
+		check(
+			!preflight && !pushAttempt,
+			"Wait for the pending push check or attempt",
+		);
 		const intent = push?.intent;
 		const planState = ctx.sessionManager
 			.getBranch()
@@ -181,14 +207,13 @@ export default function extension(pi: ExtensionAPI) {
 			reminders: 0,
 			reviewerCost: 0,
 			transcriptRun: transcript.runId,
-			prePush: !!push,
+			target: push && pushTargetKey(push.scope),
 		};
 		run = r;
 		const signal = r.controller.signal;
 		try {
-			// Finish finding the affected approval even if setup is cancelled mid-lookup.
-			if (!r.checkout && approvedTargets.size)
-				r.checkout = await branchCheckout(ctx.cwd);
+			// Finish identifying the branch even if setup is cancelled mid-lookup.
+			r.checkout ??= await branchCheckout(ctx.cwd);
 			signal.throwIfAborted();
 			const cfg = await load(getAgentDir());
 			check(cfg, "Select a reviewer in /peer-review-settings first");
@@ -203,10 +228,17 @@ export default function extension(pi: ExtensionAPI) {
 				intent ? "Preparing pre-push review…" : "Preparing manual review…",
 				"debug",
 			);
-			r.release = await lock(ctx.cwd);
+			const checkout = push?.scope.root ?? ctx.cwd;
+			r.release = await lock(checkout);
 			const initial =
-				push?.scope ?? (await scope(ctx.cwd, undefined, signal, base));
+				push?.scope ?? (await scope(checkout, undefined, signal, base));
 			r.checkout = initial;
+			const snapshotIntent = intent && { ...intent, directory: undefined };
+			const primaryRoot =
+				intent?.directory === undefined
+					? initial.root
+					: await checkoutRoot(ctx.cwd, signal).catch(() => undefined);
+			signal.throwIfAborted();
 			if (cfg.ui?.autoShowTranscript) view.show(ctx);
 			const model = await modelFor(ctx, cfg);
 			signal.throwIfAborted();
@@ -215,7 +247,7 @@ export default function extension(pi: ExtensionAPI) {
 				| undefined;
 			const snapshot: Workflow["host"]["snapshot"] = async (mode) => {
 				const previous = r.wf?.scope ?? initial;
-				const now = await scope(ctx.cwd, intent, signal, base);
+				const now = await scope(initial.root, snapshotIntent, signal, base);
 				const allowFix = mode === "fix";
 				if (mode === "before-fix")
 					check(
@@ -275,6 +307,7 @@ export default function extension(pi: ExtensionAPI) {
 							resources.contextFiles,
 							s,
 							signal,
+							primaryRoot === s.root ? undefined : getAgentDir(),
 						),
 					};
 					signal.throwIfAborted();
@@ -367,7 +400,7 @@ export default function extension(pi: ExtensionAPI) {
 	pi.on("message_start", (e, ctx) => {
 		// Queued user prompts can start a conversation turn within the same agent run.
 		if (e.message.role === "user") {
-			failedThisTurn = false;
+			failedCheckouts.clear();
 			if (!run) ctx.ui.setStatus(statusKey, undefined);
 		}
 	});
@@ -408,10 +441,15 @@ export default function extension(pi: ExtensionAPI) {
 		resources = undefined;
 		pushAttempt = undefined;
 		approvedTargets.clear();
+		failedCheckouts.clear();
 	});
 	pi.on("tool_execution_end", (e) => {
 		if (!pushAttempt || e.toolCallId !== pushAttempt.id) return;
-		if (!e.isError) approvedTargets.delete(pushAttempt.target);
+		if (
+			!e.isError &&
+			approvedTargets.get(pushAttempt.target) === pushAttempt.approval
+		)
+			approvedTargets.delete(pushAttempt.target);
 		pushAttempt = undefined;
 	});
 	pi.on("tool_call", async (e, ctx) => {
@@ -421,7 +459,7 @@ export default function extension(pi: ExtensionAPI) {
 			typeof command !== "string"
 		)
 			return;
-		const intent = intercept(command);
+		const intent = intercept(command, e.toolName);
 		if (
 			!intent ||
 			(intent === "unsupported" && !hasCompoundPush(command, e.toolName))
@@ -432,6 +470,7 @@ export default function extension(pi: ExtensionAPI) {
 		const checking = new AbortController();
 		preflight = checking;
 		const { signal } = checking;
+		let checkout: Checkout | undefined;
 		try {
 			const cfg = await load(getAgentDir());
 			signal.throwIfAborted();
@@ -443,13 +482,23 @@ export default function extension(pi: ExtensionAPI) {
 				return {
 					block: true,
 					reason:
-						"Compound push blocked before any commands ran. Run other commands separately, then use a standalone git push from the repository to start peer review.",
+						'Compound push blocked before any commands ran. Run other commands separately, then use a standalone git push or git -C "<repo>" push to start peer review.',
 				};
-			const target = await pushTarget(ctx.cwd, intent, signal);
+			// MSYS can remap /paths before Git sees them; native Git invoked by
+			// this extension would resolve them relative to the current drive.
+			check(
+				process.platform !== "win32" ||
+					e.toolName !== "bash" ||
+					!/^\/(?!\/)/.test(intent.directory ?? ""),
+				'Use a relative path or a native absolute path such as git -C "C:/path/to/repo" push in Git Bash on Windows.',
+			);
+			checkout = await branchCheckout(ctx.cwd, undefined, intent.directory);
+			signal.throwIfAborted();
+			const target = await resolvePushTarget(checkout, intent, signal);
 			signal.throwIfAborted();
 			check(!run, "Review already active; finish it before retrying");
 			check(
-				!failedThisTurn,
+				!failedCheckouts.has(checkoutKey(checkout)),
 				"Review did not complete. Do not retry automatically; the operator can push directly or request a fresh review.",
 			);
 			check(
@@ -457,9 +506,15 @@ export default function extension(pi: ExtensionAPI) {
 				"An approved push is already running; wait for its result.",
 			);
 			const key = pushTargetKey(target);
-			if (approvedTargets.has(key)) {
-				pushAttempt = { id: e.toolCallId, target: key };
-				return;
+			const approval = approvedTargets.get(key);
+			if (approval) {
+				const tip = await pushTip(target, signal);
+				signal.throwIfAborted();
+				if (approval.tip === tip) {
+					pushAttempt = { id: e.toolCallId, target: key, approval };
+					return;
+				}
+				approvedTargets.delete(key);
 			}
 			const outgoing = await pushScope(target, signal);
 			signal.throwIfAborted();
@@ -468,7 +523,7 @@ export default function extension(pi: ExtensionAPI) {
 			return { block: true, reason: `Push deferred for peer review. ${next}` };
 		} catch (e) {
 			if (signal.aborted) {
-				failedThisTurn = true;
+				if (checkout) failedCheckouts.add(checkoutKey(checkout));
 				return { block: true, reason: error(signal.reason) };
 			}
 			if (!(e instanceof PushOutsideReview))
@@ -510,7 +565,9 @@ export default function extension(pi: ExtensionAPI) {
 			r.reminders = 0;
 			if (w.phase === "complete" || w.phase === "failed") {
 				const handoff = await close(ctx, r);
-				return handoff ? result(w.last, pushHandoff) : result(w.last);
+				return handoff && w.scope
+					? result(w.last, pushHandoff(w.scope))
+					: result(w.last);
 			}
 			status(ctx, r);
 			return result(out);
@@ -540,7 +597,7 @@ export default function extension(pi: ExtensionAPI) {
 		name: "peer_review_validate",
 		label: "Validate review changes",
 		description:
-			"Run appropriate tests via the primary shell after committing fixes or cleanups. Tests run in the current checkout, so unrelated local edits can affect results. Select a test command whose exit status reports success/failure. Do not include secrets.",
+			"Run appropriate tests via the primary shell after committing fixes or cleanups. Tests run at the root of the reviewed checkout, so unrelated local edits can affect results. Select a test command whose exit status reports success/failure. Do not include secrets.",
 		parameters: Type.Object({
 			command: Type.String(),
 			shell: Type.Optional(
@@ -553,8 +610,11 @@ export default function extension(pi: ExtensionAPI) {
 		execute: (_id, { command, shell }, s, _u, ctx) =>
 			withRun(ctx, s, async (r, w) => {
 				const cleaning = w.phase === "cleanup";
+				const name =
+					shell ??
+					(ctx.tools.some((t) => t.name === "bash") ? "bash" : "powershell");
 				check(
-					(cleaning || w.phase === "remediate") && !intercept(command),
+					(cleaning || w.phase === "remediate") && !intercept(command, name),
 					"Validation requires active remediation or cleanup and a non-push test command",
 				);
 				const before = await w.host.snapshot("fix");
@@ -564,14 +624,11 @@ export default function extension(pi: ExtensionAPI) {
 						? "Commit cleanups before validation"
 						: "Commit fixes before validation",
 				);
-				const name =
-					shell ??
-					(ctx.tools.some((t) => t.name === "bash") ? "bash" : "powershell");
 				record(r, "Validation", `Running tests on ${before.tip}…`, "debug");
 				try {
 					const outcome = await ctx.executeTool(
 						name,
-						{ command },
+						{ command: validationCommand(name, before.root, command) },
 						{ signal: r.controller.signal },
 					);
 					check(!outcome.isError, "Validation command failed");

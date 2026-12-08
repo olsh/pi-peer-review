@@ -123,17 +123,17 @@ await test("local bare remote: exact review scope, multiple commits, upstream an
 	const b = await scope(work, intent);
 	assert.equal(same(a, b), false);
 	assert.equal(same(a, b, true), true);
-	const approved = pushTargetKey(a);
+	const targetKey = pushTargetKey(a);
 	assert.equal(
 		pushTargetKey(b),
-		approved,
-		"a new commit does not revoke approval",
+		targetKey,
+		"the destination key is stable; approvals must also compare the tip",
 	);
 	const otherBranch = await scope(work, { ...intent, dst: "refs/heads/other" });
 	assert.equal(same(b, otherBranch), false);
-	assert.notEqual(pushTargetKey(otherBranch), approved);
+	assert.notEqual(pushTargetKey(otherBranch), targetKey);
 	await g("remote", "set-url", "--push", "origin", join(dir, "different"));
-	assert.notEqual(pushTargetKey(await pushTarget(work, intent)), approved);
+	assert.notEqual(pushTargetKey(await pushTarget(work, intent)), targetKey);
 	await g("config", "--unset", "remote.origin.pushurl");
 	await g("remote", "add", "other", remote);
 	assert.equal(
@@ -743,11 +743,46 @@ await test("shell interpretation is restricted to a standalone supported refspec
 		"git push origin :delete",
 		"git push origin HEAD:x && echo ok",
 		"cd elsewhere; git push",
-		"git -C x push",
+		"git -C x -C y push",
+		"git -c x push",
+		"git -C '' push",
+		'git -C "$repo" push',
+		"git -C repo* push",
+		'git -C "repo B" push && echo done',
 		"git push origin HEAD:x HEAD:y",
 		"git push origin '$branch'",
 	])
 		assert.equal(intercept(cmd), "unsupported", cmd);
+	for (const shell of ["bash", "powershell"] as const) {
+		assert.deepEqual(intercept('git -C "../repo B" push', shell), {
+			directory: "../repo B",
+			remote: undefined,
+			src: undefined,
+			dst: undefined,
+			upstream: false,
+		});
+		assert.deepEqual(
+			intercept('git -C "/tmp/repo B" push origin HEAD:topic', shell),
+			{
+				directory: "/tmp/repo B",
+				remote: "origin",
+				src: "HEAD",
+				dst: "topic",
+				upstream: false,
+			},
+		);
+		assert.equal(intercept('git -C "$repo" push', shell), "unsupported");
+	}
+	assert.deepEqual(
+		intercept(String.raw`git -C "C:\repo B" push`, "powershell"),
+		{
+			directory: String.raw`C:\repo B`,
+			remote: undefined,
+			src: undefined,
+			dst: undefined,
+			upstream: false,
+		},
+	);
 	assert.equal(intercept("git status"), undefined);
 	assert.deepEqual(intercept(' git.exe   push -u "origin" HEAD:topic '), {
 		remote: "origin",
@@ -762,6 +797,9 @@ await test("direct compound pushes are distinguished from literal text and stand
 		"set -e\ngit fetch origin\ngit add .\ngit commit -m 'change'\ngit push origin main",
 		'git status && "git.exe" "push" origin main',
 		"git push origin main; echo done",
+		"cd repo && git push",
+		'git -C "repo B" push && echo done',
+		String.raw`git -C repo\ B push && echo done`,
 		"git add .; (git push origin main)",
 		"git status && \\\ngit push origin main",
 		"git status && { git push origin main; }",
@@ -772,6 +810,7 @@ await test("direct compound pushes are distinguished from literal text and stand
 		assert.equal(hasCompoundPush(command, "bash"), true, command);
 	for (const command of [
 		"git push origin main",
+		'git -C "repo B;echo" push',
 		"git push --dry-run origin main",
 		"git push --dry-run origin main 2>&1",
 		"git push --dry-run origin main;",
@@ -790,10 +829,14 @@ await test("direct compound pushes are distinguished from literal text and stand
 		"git status\r\n& 'git.exe' push origin main",
 		"git status && `\r\ngit push origin main",
 		"if ($?) { git push origin main }",
+		"cd repo && git push",
+		'git -C "repo B" push && echo done',
+		"git status; & 'git.exe' -C 'repo B' push",
 	])
 		assert.equal(hasCompoundPush(command, "powershell"), true, command);
 	for (const command of [
 		"& 'git.exe' push --dry-run origin main",
+		"git -C 'repo B;echo' push",
 		"git push --dry-run origin main 2>&1;",
 		"Write-Output @'\ngit push origin main\n'@",
 		"git status\n<#\ngit push origin main\n#>\ngit diff",

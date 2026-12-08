@@ -395,7 +395,7 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 			renderPanel(),
 			/Simplification \(advisory\)[\s\S]+No simplification suggestions/,
 		);
-		for (let i = 0; i < 5; i++) pressPanel("\x1b[A");
+		for (let i = 0; i < 10; i++) pressPanel("\x1b[A");
 		assert.match(renderPanel(), /Author \(author\/test\)/);
 		assert.match(renderPanel(), /Reviewer \(reviewer\/test\)/);
 		assert.deepEqual(
@@ -906,17 +906,19 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 				);
 				return changedPush;
 			},
+			async (ctx) => {
+				assert.match(
+					JSON.stringify(ctx.messages.at(-1)),
+					/Push deferred for peer review/,
+				);
+				assert.equal(await git(remote, ["branch", "--list", "changed"]), "");
+				return exchange({});
+			},
+			changedPush,
 			async () => {
 				assert.equal(
 					await git(remote, ["rev-parse", "refs/heads/changed"]),
 					await g("rev-parse", "HEAD"),
-				);
-				await g(
-					"commit",
-					"--allow-empty",
-					"--only",
-					"-m",
-					"After successful push",
 				);
 				return changedPush;
 			},
@@ -930,12 +932,12 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 			changedPush,
 			reply("Pushed after new review."),
 		]);
-		peer.setResponses([verdict(), verdict()]);
+		peer.setResponses([verdict(), verdict(), noSuggestions, verdict()]);
 		const beforeChanged = peer.state.callCount;
 		await session.prompt(
-			"Allow new commits before the approved push, but review again after success",
+			"Require review for a changed tip, then consume approval after a successful push",
 		);
-		assert.equal(peer.state.callCount, beforeChanged + 2);
+		assert.equal(peer.state.callCount, beforeChanged + 4);
 		assert.equal(
 			await git(remote, ["rev-parse", "refs/heads/changed"]),
 			await g("rev-parse", "HEAD"),
