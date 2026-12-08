@@ -284,11 +284,12 @@ export class Transcript {
 				this.clearPreview();
 				const label = `${speaker("reviewer", this.reviewerModel)} · Round ${event.round}`;
 				for (const { id, decision, evidence, revision } of event.items) {
-					if (revision) this.rememberFinding(revision);
-					const revised = revision
-						? `\nRevised finding:\n${findingDetails(revision)}`
-						: "";
-					this.add(label, `${evidence}${revised}`, {
+					let text = evidence;
+					if (revision) {
+						this.rememberFinding(revision);
+						text += `\nRevised finding:\n${findingDetails(revision)}`;
+					}
+					this.add(label, text, {
 						role: "reviewer",
 						heading: this.findingHeading(id, reviewerDecision[decision]),
 					});

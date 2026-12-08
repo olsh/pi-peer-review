@@ -211,11 +211,10 @@ export function transcriptView(transcript: Transcript) {
 										if (separator && visible.length < rows) visible.push("");
 										if (visible.length === rows) break;
 									}
-									const padding = Array<string>(rows - visible.length).fill("");
+									while (visible.length < rows) visible.push("");
 									const body = [
 										header(),
 										...visible,
-										...padding,
 										...(showFooter ? [footer] : []),
 									].map((line) => {
 										const text = truncateToWidth(line, inner, "");
