@@ -182,8 +182,12 @@ function directPush(code: string, shell: Shell) {
 	return pushPrefix.test(code);
 }
 
-/** Recognize direct pushes at common shell command boundaries, not shell programs in general. */
-export function hasCompoundPush(command: string, shell: Shell) {
+// Scan common command boundaries, not shell programs in general.
+function someShellCommand(
+	command: string,
+	shell: Shell,
+	predicate: (code: string) => boolean,
+) {
 	const text = command.trim();
 	const bash = shell === "bash";
 	const syntax = bash
@@ -192,17 +196,9 @@ export function hasCompoundPush(command: string, shell: Shell) {
 	const continuation = bash ? /\\\r?\n/g : /`\r?\n/g;
 	const heredocs: { delimiter: string; stripTabs: boolean }[] = [];
 	let start = 0;
-	let commands = 0;
-	let push = false;
 	const fragment = (end: number) =>
 		text.slice(start, end).replace(continuation, "").trim();
-	const count = (code: string) => {
-		if (code) {
-			commands++;
-			push ||= directPush(code, shell);
-		}
-		return commands > 1 && push;
-	};
+	const visit = (code: string) => !!code && predicate(code);
 	for (let match = syntax.exec(text); match; match = syntax.exec(text)) {
 		const [token, dash, single, double, bare] = match;
 		const delimiter = single ?? double ?? bare;
@@ -213,7 +209,7 @@ export function hasCompoundPush(command: string, shell: Shell) {
 			let depth = token === "((" ? 2 : 1;
 			while (depth > 0) {
 				const inner = syntax.exec(text)?.[0];
-				if (!inner) return count(fragment(text.length));
+				if (!inner) return visit(fragment(text.length));
 				if (inner === "((") depth += 2;
 				if (inner === "(" || inner === "=(") depth++;
 				if (inner === ")") depth--;
@@ -232,7 +228,7 @@ export function hasCompoundPush(command: string, shell: Shell) {
 			start = syntax.lastIndex;
 			continue;
 		}
-		if (count(code)) return true;
+		if (visit(code)) return true;
 		start = syntax.lastIndex;
 		if (token !== "\n") continue;
 		// Here-doc bodies are data, not commands. Resume after each delimiter.
@@ -247,7 +243,73 @@ export function hasCompoundPush(command: string, shell: Shell) {
 		}
 		syntax.lastIndex = start;
 	}
-	return count(fragment(text.length));
+	return visit(fragment(text.length));
+}
+
+export function hasCompoundPush(command: string, shell: Shell) {
+	let commands = 0;
+	let push = false;
+	return someShellCommand(command, shell, (code) => {
+		commands++;
+		push ||= directPush(code, shell);
+		return commands > 1 && push;
+	});
+}
+
+// These options consume the next token even if it looks like a flag.
+const ghCreateValueFlags = new Set([
+	"--description",
+	"-d",
+	"--gitignore",
+	"-g",
+	"--homepage",
+	"-h",
+	"--license",
+	"-l",
+	"--remote",
+	"-r",
+	"--source",
+	"-s",
+	"--team",
+	"-t",
+	"--template",
+	"-p",
+]);
+const unquoteWord = (word: string) =>
+	word.replace(/^(?:"([^"]*)"|'([^']*)')$/, "$1$2");
+
+/** Recognize literal GitHub CLI create-and-push commands without invoking gh. */
+export function hasGhRepoCreatePush(command: string, shell: Shell) {
+	if (!command.includes("--push") || !/\bgh\b/i.test(command)) return false;
+	return someShellCommand(command, shell, (code) => {
+		const words = code.match(
+			shell === "bash"
+				? /(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s'"\\<>])+|[<>]/g
+				: /<#[\s\S]*?#>|(?:'(?:''|[^'])*'|"(?:`[\s\S]|[^"`])*"|`[\s\S]|[^\s'"`<>])+|[<>]/g,
+		);
+		const [exe, group, action, ...args] = (words ?? []).filter(
+			(word) => shell !== "powershell" || !word.startsWith("<#"),
+		);
+		if (
+			!exe ||
+			!/^gh(?:\.exe)?$/i.test(unquoteWord(exe)) ||
+			unquoteWord(group ?? "") !== "repo" ||
+			!/^(?:create|new)$/.test(unquoteWord(action ?? ""))
+		)
+			return false;
+		let push = false;
+		for (let i = 0; i < args.length; i++) {
+			const word = args[i];
+			if (word.startsWith("#") || word === "<" || word === ">") break;
+			const arg = unquoteWord(word);
+			if (arg === "--") break;
+			if (ghCreateValueFlags.has(arg)) i++;
+			else if (arg === "--push") push = true;
+			else if (arg.startsWith("--push="))
+				push = /^(?:1|t|T|true|TRUE|True)$/.test(unquoteWord(arg.slice(7)));
+		}
+		return push;
+	});
 }
 
 export interface Checkout {

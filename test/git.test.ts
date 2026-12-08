@@ -22,6 +22,7 @@ import {
 	verifyReviewEdits,
 	verifyReviewIndex,
 	hasCompoundPush,
+	hasGhRepoCreatePush,
 	intercept,
 	type Intent,
 } from "../src/git.ts";
@@ -853,4 +854,51 @@ await test("direct compound pushes are distinguished from literal text and stand
 		"git status\n<#\ngit push origin main\n#>\ngit diff",
 	])
 		assert.equal(hasCompoundPush(command, "powershell"), false, command);
+});
+
+await test("GitHub CLI create-and-push is recognized at shell command boundaries", () => {
+	for (const shell of ["bash", "powershell"] as const) {
+		for (const command of [
+			"gh repo create owner/example --public --source . --push",
+			'git add . && git commit -m "Initial commit" && gh repo create owner/example --public --description "Test & docs" --source . --remote origin --push',
+			'gh.exe repo new --push="true" --source=. 2>&1',
+			"gh repo create --push=false '--push'",
+		])
+			assert.equal(hasGhRepoCreatePush(command, shell), true, command);
+		for (const command of [
+			"gh repo create owner/example --public --source .",
+			"gh repo create --source . --push --push=false",
+			'gh repo create --description="sample --push text" --source .',
+			'gh repo create --description "--push" --source .',
+			"gh repo create --source . # --push",
+			"gh repo create --source . -- --push",
+			"gh repo create --source . > --push",
+			"gh repo view --push",
+			"echo 'use gh repo create --push'",
+			"git commit -m 'gh repo create --push' && git status",
+		])
+			assert.equal(hasGhRepoCreatePush(command, shell), false, command);
+	}
+	assert.equal(
+		hasGhRepoCreatePush("node <<'JS'\ngh repo create --push\nJS", "bash"),
+		false,
+	);
+	assert.equal(
+		hasGhRepoCreatePush("gh repo create --source . \\\n  --push", "bash"),
+		true,
+	);
+	assert.equal(
+		hasGhRepoCreatePush(
+			"git status; & 'gh.exe' repo create `\r\n --push",
+			"powershell",
+		),
+		true,
+	);
+	assert.equal(
+		hasGhRepoCreatePush(
+			"Write-Output @'\ngh repo create --push\n'@",
+			"powershell",
+		),
+		false,
+	);
 });

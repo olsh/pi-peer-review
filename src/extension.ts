@@ -15,6 +15,7 @@ import {
 	localGit as git,
 	gitOperationInProgress,
 	hasCompoundPush,
+	hasGhRepoCreatePush,
 	intercept,
 	lock,
 	PushOutsideReview,
@@ -458,7 +459,9 @@ export default function extension(pi: ExtensionAPI) {
 			typeof command !== "string"
 		)
 			return;
-		const intent = intercept(command, e.toolName);
+		const intent = hasGhRepoCreatePush(command, e.toolName)
+			? "gh-create-push"
+			: intercept(command, e.toolName);
 		if (
 			!intent ||
 			(intent === "unsupported" && !hasCompoundPush(command, e.toolName))
@@ -477,6 +480,12 @@ export default function extension(pi: ExtensionAPI) {
 				approvedTargets.clear();
 				return;
 			}
+			if (intent === "gh-create-push")
+				return {
+					block: true,
+					reason:
+						"GitHub repository creation with --push blocked before any commands ran. Create the repository without --push, then run a standalone git push to start peer review.",
+				};
 			if (intent === "unsupported")
 				return {
 					block: true,

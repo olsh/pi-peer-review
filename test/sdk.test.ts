@@ -978,6 +978,42 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 			beforeCompoundRemote,
 		);
 
+		// Stub gh so a preflight regression cannot contact GitHub.
+		const ghStub = "gh() { echo gh_fixture_ran; }\n";
+		const ghCreate =
+			"gh repo create fixture/example --private --source . --remote origin";
+		const ghPublish = `${ghCreate} --push`;
+		assert.equal(
+			await session.extensionRunner.emitUserBash({
+				type: "user_bash",
+				cwd: work,
+				command: ghPublish,
+				excludeFromContext: false,
+			}),
+			undefined,
+		);
+		primary.setResponses([
+			call("bash", {
+				command: `${ghStub}git commit --allow-empty -m 'Create fixture' && ${ghPublish}`,
+			}),
+			async (ctx) => {
+				const result = JSON.stringify(ctx.messages.at(-1));
+				assert.match(
+					result,
+					/--push blocked before any commands ran.*without --push.*standalone git push/,
+				);
+				assert.doesNotMatch(result, /gh_fixture_ran/);
+				assert.equal(await g("rev-parse", "HEAD"), beforeCompoundTip);
+				return call("bash", { command: `${ghStub}${ghCreate}` });
+			},
+			(ctx) => {
+				assert.match(JSON.stringify(ctx.messages.at(-1)), /gh_fixture_ran/);
+				return reply("Created a repository without publishing commits.");
+			},
+		]);
+		await session.prompt("Try to publish using gh repo create");
+		assert.equal(peer.state.callCount, beforeCompound);
+
 		primary.setResponses([
 			call("bash", {
 				command: "git push --dry-run origin HEAD:refs/heads/operator 2>&1;",
@@ -1369,7 +1405,11 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 			reviewer: { provider: "reviewer", model: "test", thinkingLevel: "off" },
 		});
 		primary.setResponses([
-			disabledPush,
+			call("bash", { command: `${ghStub}${ghPublish}` }),
+			(ctx) => {
+				assert.match(JSON.stringify(ctx.messages.at(-1)), /gh_fixture_ran/);
+				return disabledPush;
+			},
 			reply("Pushed while review was disabled."),
 		]);
 		await session.prompt("Push with the trigger disabled");
