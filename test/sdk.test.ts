@@ -1084,6 +1084,8 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 			changedTip,
 		);
 
+		// Git can expand symlinks or use different casing than the temp path.
+		const checkoutPath = await g("rev-parse", "--show-toplevel");
 		const cancelDuringCheckoutLookup = async (prompt: string) => {
 			const nativeRealpath = fs.realpath;
 			let lookupStarted!: () => void;
@@ -1098,9 +1100,7 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 				fs,
 				"realpath",
 				async (...args: Parameters<typeof nativeRealpath>) => {
-					if (
-						String(args[0]).replaceAll("\\", "/") === work.replaceAll("\\", "/")
-					) {
+					if (args[0] === checkoutPath) {
 						lookupStarted();
 						await lookupResume;
 					}
