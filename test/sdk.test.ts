@@ -1273,8 +1273,7 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 					/Review already active/,
 				);
 				return call("bash", {
-					command:
-						"echo keep fixture row > cleanup-example.txt && git commit --only -m cleanup -- cleanup-example.txt",
+					command: "git commit --only -m cleanup -- cleanup-example.txt",
 				});
 			},
 			call("peer_review_validate", {
