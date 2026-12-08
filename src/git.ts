@@ -182,6 +182,7 @@ function directPush(code: string, shell: Shell) {
 	return pushPrefix.test(code);
 }
 
+const bashQuoted = /'[^']*'|"(?:\\[\s\S]|[^"\\])*"/.source;
 const psQuoted =
 	/['‘’](?:['‘’]{2}|[^'‘’])*['‘’]|["“”](?:`[\s\S]|["“”]{2}|[^"`“”])*["“”]/
 		.source;
@@ -195,7 +196,10 @@ function someShellCommand(
 	const text = command.trim();
 	const bash = shell === "bash";
 	const syntax = bash
-		? /'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\(?:\r?\n|[\s\S])|(?<![^\s;&|()])#[^\r\n]*|(?<!<)<<(-?)[ \t]*(?:'([^'\r\n]*)'|"([^"\r\n]*)"|([\w.-]+))|[<>]&|>\||&>>?|=\(|\(\(|(?<![^\s;&|()])[{}](?=$|[\s;&|()])|[;&|()\n]/g
+		? new RegExp(
+				`${bashQuoted}|${/\\(?:\r?\n|[\s\S])|(?<![^\s;&|()])#[^\r\n]*|(?<!<)<<(-?)[ \t]*(?:'([^'\r\n]*)'|"([^"\r\n]*)"|([\w.-]+))|[<>]&|>\||&>>?|=\(|\(\(|(?<![^\s;&|()])[{}](?=$|[\s;&|()])|[;&|()\n]/.source}`,
+				"g",
+			)
 		: new RegExp(
 				`${/<#[\s\S]*?#>|@'\r?\n[\s\S]*?^'@|@"\r?\n[\s\S]*?^"@/.source}|${psQuoted}|${/`(?:\r?\n|[\s\S])|(?<![^\s;&|()])#[^\r\n]*|>&|(?<![^\s;&|()])[{}]|[;&|()\n]/.source}`,
 				"gm",
@@ -230,11 +234,7 @@ function someShellCommand(
 		if (token.length !== 1 || !";&|(){}\n".includes(token)) continue;
 		const code = fragment(match.index);
 		if (bash && (token === "{" || token === "}") && code) continue;
-		// In PowerShell a leading & invokes a command rather than separating two.
-		if (!bash && token === "&" && !code) {
-			start = syntax.lastIndex;
-			continue;
-		}
+		// An empty fragment before PowerShell's leading & leaves its command to scan next.
 		if (visit(code)) return true;
 		start = syntax.lastIndex;
 		if (token !== "\n") continue;
@@ -283,11 +283,14 @@ const ghCreateValueFlags = new Set([
 	"-p",
 ]);
 const quotedWord = {
-	bash: /^(?:"(?:\\[\s\S]|[^"\\])*"|'[^']*')$/,
+	bash: new RegExp(`^(?:${bashQuoted})$`),
 	powershell: new RegExp(`^(?:${psQuoted})$`),
 };
 const shellWords = {
-	bash: /(&>>?|\d*(?:<<<|<<-?|<>|[<>]&|>\||>>?|<))|(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s'"\\<>&])+/g,
+	bash: new RegExp(
+		`${/(&>>?|\d*(?:<<<|<<-?|<>|[<>]&|>\||>>?|<))/.source}|(?:${bashQuoted}|${/\\[\s\S]|[^\s'"\\<>&]/.source})+`,
+		"g",
+	),
 	powershell: new RegExp(
 		`${/<#[\s\S]*?#>|([1-6*]?>>?&?|<)/.source}|(?:${psQuoted}|${/`[\s\S]|[^\s'"‘’“”`<>]/.source})+`,
 		"g",
