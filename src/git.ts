@@ -182,6 +182,10 @@ function directPush(code: string, shell: Shell) {
 	return pushPrefix.test(code);
 }
 
+const psQuoted =
+	/['‘’](?:['‘’]{2}|[^'‘’])*['‘’]|["“”](?:`[\s\S]|["“”]{2}|[^"`“”])*["“”]/
+		.source;
+
 // Scan common command boundaries, not shell programs in general.
 function someShellCommand(
 	command: string,
@@ -191,8 +195,11 @@ function someShellCommand(
 	const text = command.trim();
 	const bash = shell === "bash";
 	const syntax = bash
-		? /'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\(?:\r?\n|[\s\S])|(?<![^\s;&|()])#[^\r\n]*|(?<!<)<<(-?)[ \t]*(?:'([^'\r\n]*)'|"([^"\r\n]*)"|([\w.-]+))|[<>]&|&>>?|=\(|\(\(|(?<![^\s;&|()])[{}](?=$|[\s;&|()])|[;&|()\n]/g
-		: /<#[\s\S]*?#>|@'\r?\n[\s\S]*?^'@|@"\r?\n[\s\S]*?^"@|'(?:''|[^'])*'|"(?:`[\s\S]|[^"`])*"|`(?:\r?\n|[\s\S])|(?<![^\s;&|()])#[^\r\n]*|>&|(?<![^\s;&|()])[{}]|[;&|()\n]/gm;
+		? /'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\(?:\r?\n|[\s\S])|(?<![^\s;&|()])#[^\r\n]*|(?<!<)<<(-?)[ \t]*(?:'([^'\r\n]*)'|"([^"\r\n]*)"|([\w.-]+))|[<>]&|>\||&>>?|=\(|\(\(|(?<![^\s;&|()])[{}](?=$|[\s;&|()])|[;&|()\n]/g
+		: new RegExp(
+				`${/<#[\s\S]*?#>|@'\r?\n[\s\S]*?^'@|@"\r?\n[\s\S]*?^"@/.source}|${psQuoted}|${/`(?:\r?\n|[\s\S])|(?<![^\s;&|()])#[^\r\n]*|>&|(?<![^\s;&|()])[{}]|[;&|()\n]/.source}`,
+				"gm",
+			);
 	const continuation = bash ? /\\\r?\n/g : /`\r?\n/g;
 	const heredocs: { delimiter: string; stripTabs: boolean }[] = [];
 	let start = 0;
@@ -275,38 +282,58 @@ const ghCreateValueFlags = new Set([
 	"--template",
 	"-p",
 ]);
-const unquoteWord = (word: string) =>
-	word.replace(/^(?:"([^"]*)"|'([^']*)')$/, "$1$2");
+const quotedWord = {
+	bash: /^(?:"(?:\\[\s\S]|[^"\\])*"|'[^']*')$/,
+	powershell: new RegExp(`^(?:${psQuoted})$`),
+};
+const shellWords = {
+	bash: /(&>>?|\d*(?:<<<|<<-?|<>|[<>]&|>\||>>?|<))|(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s'"\\<>&])+/g,
+	powershell: new RegExp(
+		`${/<#[\s\S]*?#>|([1-6*]?>>?&?|<)/.source}|(?:${psQuoted}|${/`[\s\S]|[^\s'"‘’“”`<>]/.source})+`,
+		"g",
+	),
+};
+
+function ghCommandWords(code: string, shell: Shell) {
+	const words: string[] = [];
+	let redirectTarget = false;
+	for (const [word, redirect] of code.matchAll(shellWords[shell])) {
+		if (shell === "powershell" && word.startsWith("<#")) continue;
+		if (word.startsWith("#")) break;
+		if (redirect) redirectTarget = true;
+		else if (redirectTarget) redirectTarget = false;
+		else if (
+			shell !== "bash" ||
+			words.length ||
+			!/^[A-Za-z_]\w*\+?=/.test(word)
+		)
+			words.push(word);
+	}
+	return words;
+}
 
 /** Recognize literal GitHub CLI create-and-push commands without invoking gh. */
 export function hasGhRepoCreatePush(command: string, shell: Shell) {
-	if (!command.includes("--push") || !/\bgh\b/i.test(command)) return false;
+	const unquote = (word: string) =>
+		quotedWord[shell].test(word) ? word.slice(1, -1) : word;
 	return someShellCommand(command, shell, (code) => {
-		const words = code.match(
-			shell === "bash"
-				? /(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s'"\\<>])+|[<>]/g
-				: /<#[\s\S]*?#>|(?:'(?:''|[^'])*'|"(?:`[\s\S]|[^"`])*"|`[\s\S]|[^\s'"`<>])+|[<>]/g,
-		);
-		const [exe, group, action, ...args] = (words ?? []).filter(
-			(word) => shell !== "powershell" || !word.startsWith("<#"),
-		);
+		if (!code.includes("--push") || !/\bgh\b/i.test(code)) return false;
+		const [exe, group, action, ...args] = ghCommandWords(code, shell);
 		if (
 			!exe ||
-			!/^gh(?:\.exe)?$/i.test(unquoteWord(exe)) ||
-			unquoteWord(group ?? "") !== "repo" ||
-			!/^(?:create|new)$/.test(unquoteWord(action ?? ""))
+			!/^(?:.*[/\\])?gh(?:\.exe)?$/i.test(unquote(exe)) ||
+			unquote(group ?? "") !== "repo" ||
+			!/^(?:create|new)$/.test(unquote(action ?? ""))
 		)
 			return false;
 		let push = false;
 		for (let i = 0; i < args.length; i++) {
-			const word = args[i];
-			if (word.startsWith("#") || word === "<" || word === ">") break;
-			const arg = unquoteWord(word);
+			const arg = unquote(args[i]);
 			if (arg === "--") break;
 			if (ghCreateValueFlags.has(arg)) i++;
 			else if (arg === "--push") push = true;
 			else if (arg.startsWith("--push="))
-				push = /^(?:1|t|T|true|TRUE|True)$/.test(unquoteWord(arg.slice(7)));
+				push = /^(?:1|t|T|true|TRUE|True)$/.test(unquote(arg.slice(7)));
 		}
 		return push;
 	});

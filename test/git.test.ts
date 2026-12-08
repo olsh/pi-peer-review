@@ -883,22 +883,33 @@ await test("GitHub CLI create-and-push is recognized at shell command boundaries
 		hasGhRepoCreatePush("node <<'JS'\ngh repo create --push\nJS", "bash"),
 		false,
 	);
-	assert.equal(
-		hasGhRepoCreatePush("gh repo create --source . \\\n  --push", "bash"),
-		true,
-	);
-	assert.equal(
-		hasGhRepoCreatePush(
-			"git status; & 'gh.exe' repo create `\r\n --push",
-			"powershell",
-		),
-		true,
-	);
+	for (const command of [
+		"gh repo create --source . \\\n  --push",
+		"gh repo create --source . --pu\\\nsh",
+		"gh repo create --source . 2>publish.log --push",
+		"gh repo create --source . >|publish.log --push",
+		"gh repo create --source . --push&>publish.log",
+		"GH_PROMPT_DISABLED=1 GH_CONTEXT='test value' gh repo create --source . --push",
+	])
+		assert.equal(hasGhRepoCreatePush(command, "bash"), true, command);
 	assert.equal(
 		hasGhRepoCreatePush(
-			"Write-Output @'\ngh repo create --push\n'@",
-			"powershell",
+			"ARGS='gh repo create --push' printf 'example'",
+			"bash",
 		),
 		false,
 	);
+	for (const command of [
+		"git status; & 'gh.exe' repo create `\r\n --push",
+		String.raw`& 'C:\Program Files\GitHub CLI\gh.exe' repo create --source . --push`,
+		"gh repo create “--push”",
+		"gh repo create ‘--push’",
+	])
+		assert.equal(hasGhRepoCreatePush(command, "powershell"), true, command);
+	for (const command of [
+		"Write-Output @'\ngh repo create --push\n'@",
+		"gh repo create --description “document the --push option”",
+		"Write-Output ‘example; gh repo create --push; example’",
+	])
+		assert.equal(hasGhRepoCreatePush(command, "powershell"), false, command);
 });
