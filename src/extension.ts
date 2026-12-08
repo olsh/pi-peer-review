@@ -26,11 +26,9 @@ import {
 	scope,
 	scopeStats,
 	simplificationDiff,
-	verifyReviewEdits,
 	type Checkout,
 	type Intent,
 	type Scope,
-	type Shell,
 } from "./git.ts";
 import { check } from "./protocol.ts";
 import { result, reviewContext, reviewer, type Resources } from "./reviewer.ts";
@@ -44,13 +42,6 @@ const statusKey = "peer-review";
 const scopeStatsBudgetMs = 2_000;
 const pushHandoff = (s: Scope) =>
 	`Review complete for checkout ${JSON.stringify(s.root)} at ${s.tip}. You may now run the original git push in the main session if still requested. Peer review has not pushed anything.`;
-function validationCommand(shell: Shell, root: string, command: string) {
-	const cd =
-		shell === "bash"
-			? `builtin cd -- '${root.replaceAll("'", "'\\''")}' || exit 1`
-			: `try { Set-Location -LiteralPath '${root.replaceAll(/[‘’']/gu, "$&$&")}' -ErrorAction Stop } catch { throw }`;
-	return `${cd}\n${command}`;
-}
 const modelLabel = (model: ExtensionContext["model"]) =>
 	model ? `${model.provider}/${model.id}` : undefined;
 const count = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
@@ -157,13 +148,10 @@ export default function extension(pi: ExtensionAPI) {
 				: advisory?.status === "unavailable"
 					? " · Simplification review unavailable"
 					: "";
-		const cleanupText = result?.cleanup
-			? ` · Cleanups ${result.cleanup.status}`
-			: "";
 		const summary = failure
 			? `Peer review failed · ${failure}${costText}`
 			: result
-				? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed${advisoryText}${cleanupText}${costText}\n${result.stopReason}${handoff ? `\n${handoff}` : ""}`
+				? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed${advisoryText}${costText}\n${result.stopReason}${handoff ? `\n${handoff}` : ""}`
 				: "Review ended";
 		ctx.ui.notify(summary, failure ? "warning" : "info");
 		return handoff;
@@ -271,19 +259,12 @@ export default function extension(pi: ExtensionAPI) {
 						)),
 						"Merge commits during remediation unsupported",
 					);
-					await verifyReviewEdits(previous, now.tip, signal);
 				}
 				return now;
 			};
 			r.wf = new Workflow(cfg, {
 				signal,
 				snapshot,
-				cleanupBlocker: push
-					? async (s) => {
-							if (await gitOperationInProgress(s.root, signal))
-								return "A Git operation is in progress; local changes were left alone.";
-						}
-					: undefined,
 				async create(s: Scope, purpose) {
 					const live = r.live;
 					check(live && resources, "Missing live Pi tool or resource context");
@@ -580,58 +561,6 @@ export default function extension(pi: ExtensionAPI) {
 		reachesTools: () => "all",
 		execute: (_id, { reply }, s, _u, ctx) =>
 			withRun(ctx, s, (_r, w) => w.step(reply)),
-	});
-	pi.registerTool({
-		name: "peer_review_validate",
-		label: "Validate review changes",
-		description:
-			"Run appropriate tests via the primary shell after committing fixes or cleanups. Tests run at the root of the reviewed checkout, so unrelated local edits can affect results. Select a test command whose exit status reports success/failure. Do not include secrets.",
-		parameters: Type.Object({
-			command: Type.String(),
-			shell: Type.Optional(
-				Type.Union([Type.Literal("bash"), Type.Literal("powershell")]),
-			),
-		}),
-		exposure: "model-only",
-		reachesTools: () => ["bash", "powershell"],
-		executionMode: "sequential",
-		execute: (_id, { command, shell }, s, _u, ctx) =>
-			withRun(ctx, s, async (r, w) => {
-				const cleaning = w.phase === "cleanup";
-				const name =
-					shell ??
-					(ctx.tools.some((t) => t.name === "bash") ? "bash" : "powershell");
-				check(
-					(cleaning || w.phase === "remediate") && !intercept(command, name),
-					"Validation requires active remediation or cleanup and a non-push test command",
-				);
-				const before = await w.host.snapshot("fix");
-				check(
-					before.tip !== w.scope?.tip,
-					cleaning
-						? "Commit cleanups before validation"
-						: "Commit fixes before validation",
-				);
-				record(r, "Validation", `Running tests on ${before.tip}…`, "debug");
-				try {
-					const outcome = await ctx.executeTool(
-						name,
-						{ command: validationCommand(name, before.root, command) },
-						{ signal: r.controller.signal },
-					);
-					check(!outcome.isError, "Validation command failed");
-					check(
-						same(before, await w.host.snapshot("fix")),
-						"Committed Git scope changed during tests",
-					);
-				} catch (e) {
-					record(r, "Validation", `Failed · ${error(e)}`, "debug");
-					throw e;
-				}
-				w.validated = { tip: before.tip, command };
-				record(r, "Validation", `Tests passed on ${before.tip}.`, "debug");
-				return `Validation succeeded on ${before.tip}. Submit ${cleaning ? "CLEANUP_RESULT" : "FIX_RESULT"}.`;
-			}),
 	});
 	pi.registerCommand("peer-review-settings", {
 		description: "View and edit peer review settings",

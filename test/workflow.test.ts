@@ -113,9 +113,8 @@ function rig(responses: unknown[], maxRounds = 3, maxDebateTurns = 2) {
 		purposes,
 		transcript,
 		disposals: () => disposals,
-		validate() {
+		commit() {
 			tip = "b";
-			w.validated = { tip, command: "test sample" };
 		},
 	};
 }
@@ -136,12 +135,10 @@ for (const ps of [[0], [1], [2], [3], [3, 0, 2]])
 		);
 		assert.match(request, /smallest fix supported by the evidence/);
 		assert.equal(r.w.phase, "remediate");
-		r.validate();
+		r.commit();
 		await r.w.step(
 			message("FIX_RESULT", 1, {
-				passed: true,
 				head: "b",
-				validation: "ok",
 				items: rows(ps, "status", "fixed"),
 			}),
 		);
@@ -208,12 +205,10 @@ await test("revision requires renewed evaluation; final severity controls contin
 	await r.w.step(
 		message("AUTHOR_RESPONSE", 1, { items: authorRows([1], "accept") }),
 	);
-	r.validate();
+	r.commit();
 	await r.w.step(
 		message("FIX_RESULT", 1, {
-			passed: true,
 			head: "b",
-			validation: "ok",
 			items: rows([1], "status", "fixed"),
 		}),
 	);
@@ -296,12 +291,10 @@ await test("dispute remains visible; still fix undisputed findings", async () =>
 		}),
 	);
 	assert.equal(r.w.phase, "remediate");
-	r.validate();
+	r.commit();
 	await r.w.step(
 		message("FIX_RESULT", 1, {
-			passed: true,
 			head: "b",
-			validation: "passed",
 			items: rows([0, 3], "status", "fixed").slice(1),
 		}),
 	);
@@ -330,22 +323,26 @@ await test("a failed fix stays visible in the transcript", async () => {
 	await assert.rejects(
 		r.w.step(
 			message("FIX_RESULT", 1, {
-				passed: false,
 				head: "b",
-				validation: "Contract test still fails",
-				items: rows([1], "status", "failed"),
+				items: [
+					{
+						id: "R1F1",
+						status: "failed",
+						evidence: "Contract test still fails",
+					},
+				],
 			}),
 		),
-		/failed remediation/,
+		/Failed remediation/,
 	);
 	assert.match(
 		r.transcript.snapshot(),
-		/Author · Round 1 fix report\nFix the return value · Fix failed\nRound 1 · Finding 1 · P1[\s\S]+Validation\nReported failed on b\nContract test still fails/,
+		/Author · Round 1 fix report\nFix the return value · Fix failed\nRound 1 · Finding 1 · P1\nContract test still fails/,
 	);
 	assert.notEqual(r.w.phase, "complete");
 });
-await test("final round still remediates and missing validation blocks completion", async () => {
-	for (const valid of [false, true]) {
+await test("final round needs a new committed fix, not a test result", async () => {
+	for (const state of ["missing", "mismatched", "committed"]) {
 		const r = rig(
 			[
 				verdict([0]),
@@ -360,20 +357,20 @@ await test("final round still remediates and missing validation blocks completio
 		await r.w.step(
 			message("AUTHOR_RESPONSE", 1, { items: authorRows([0], "accept") }),
 		);
-		if (valid) r.validate();
+		if (state !== "missing") r.commit();
 		const p = r.w.step(
 			message("FIX_RESULT", 1, {
-				passed: true,
-				head: "b",
-				validation: "passed",
+				head: state === "committed" ? "b" : "a",
 				items: rows([0], "status", "fixed"),
 			}),
 		);
-		if (valid) {
+		if (state === "committed") {
 			await p;
 			assert.match(r.w.stopReason, /not had another/);
-		} else await assert.rejects(p, /tested fix/);
-		assert.equal(r.w.phase === "complete", valid);
+		} else {
+			await assert.rejects(p, /new commit at the current review tip/);
+		}
+		assert.equal(r.w.phase === "complete", state === "committed");
 	}
 });
 await test("malformed output has one recovery; aborted workflow cannot finish", async () => {
@@ -485,124 +482,22 @@ await test("invalid advisory output is reported separately and does not fail the
 		/Simplification review unavailable[\s\S]+Completed/,
 	);
 });
-await test("tested cleanup completes the review on the exact cleanup tip without another round", async () => {
+await test("advisory suggestions are reported at completion without another reply", async () => {
 	const r = rig([verdict([]), { suggestions: [sampleSuggestion] }], 1);
-	r.w.host.cleanupBlocker = async () => undefined;
-	const request = JSON.parse(await r.w.step({}));
-	assert.equal(request.type, "CLEANUP_REQUEST");
-	assert.deepEqual(request.payload.suggestions, [sampleSuggestion]);
-	assert.equal(r.w.phase, "cleanup");
-	assert.doesNotMatch(r.transcript.snapshot(), /Completed/);
-	r.validate();
-	const result = JSON.parse(
-		await r.w.step(
-			message("CLEANUP_RESULT", 1, {
-				status: "applied",
-				head: "b",
-				summary: "Kept only the parameterized test.",
-				validation: "Passed",
-			}),
-		),
-	);
+	const result = JSON.parse(await r.w.step({}));
+	assert.equal(result.type, "REVIEW_COMPLETED");
+	assert.deepEqual(result.payload.simplification, {
+		status: "complete",
+		suggestions: [sampleSuggestion],
+	});
 	assert.equal(r.w.phase, "complete");
-	assert.equal(r.w.scope?.tip, "b");
+	assert.equal(r.w.scope?.tip, "a");
 	assert.match(
 		r.transcript.snapshot(),
-		/Validation\nReported passed on b\nPassed/,
+		/Simplification \(advisory\)[\s\S]+Completed/,
 	);
-	assert.equal(result.type, "REVIEW_COMPLETED");
-	assert.equal(result.payload.rounds, 1);
-	assert.match(
-		result.payload.stopReason,
-		/validated without another independent review/,
-	);
-	assert.deepEqual(result.payload.cleanup, {
-		status: "applied",
-		summary: "Kept only the parameterized test.",
-	});
-	assert.deepEqual(result.payload.validation, ["test sample: Passed"]);
 	assert.deepEqual(r.purposes, ["correctness", "simplification"]);
 	assert.equal(r.disposals(), 2);
-});
-await test("a pending Git operation or unsupported suggestions keep the original reviewed commit", async () => {
-	for (const ready of [false, true]) {
-		const r = rig([verdict([]), { suggestions: [sampleSuggestion] }]);
-		r.w.host.cleanupBlocker = async () =>
-			ready ? undefined : "A Git operation is in progress.";
-		let output = await r.w.step({});
-		if (ready) {
-			assert.equal(r.w.phase, "cleanup");
-			output = await r.w.step(
-				message("CLEANUP_RESULT", 1, {
-					status: "skipped",
-					summary: "The other test does not cover an error path.",
-				}),
-			);
-		}
-		const result = JSON.parse(output);
-		assert.equal(result.type, "REVIEW_COMPLETED");
-		assert.equal(result.payload.cleanup.status, "skipped");
-		assert.equal(r.w.scope?.tip, "a");
-		assert.deepEqual(r.purposes, ["correctness", "simplification"]);
-	}
-});
-await test("failed eligibility checks skip cleanup but do not bypass the snapshot or cancellation", async () => {
-	for (const result of ["same scope", "changed scope", "cancelled"]) {
-		const r = rig([verdict([]), { suggestions: [sampleSuggestion] }]);
-		const snapshot = r.w.host.snapshot;
-		let checked = false;
-		r.w.host.cleanupBlocker = async () => {
-			checked = true;
-			if (result === "cancelled") r.ctl.abort(new Error("Cancelled"));
-			throw new Error("PRIVATE_STATUS_DIAGNOSTIC");
-		};
-		r.w.host.snapshot = async (mode) => {
-			if (checked && result === "changed scope")
-				throw new Error("Scope changed");
-			return snapshot(mode);
-		};
-		const completion = r.w.step({});
-		if (result === "same scope") {
-			const output = await completion;
-			assert.equal(JSON.parse(output).type, "REVIEW_COMPLETED");
-			assert.match(output, /Could not verify checkout state/);
-			assert.doesNotMatch(output, /PRIVATE_STATUS_DIAGNOSTIC/);
-		} else {
-			await assert.rejects(
-				completion,
-				result === "cancelled" ? /Cancelled/ : /Scope changed/,
-			);
-			assert.notEqual(r.w.phase, "complete");
-		}
-	}
-});
-await test("cleanup cannot complete with missing or stale validation or a changed tip on skip", async () => {
-	for (const mode of ["untested", "stale", "skipped"] as const) {
-		const r = rig([verdict([]), { suggestions: [sampleSuggestion] }]);
-		r.w.host.cleanupBlocker = async () => undefined;
-		await r.w.step({});
-		r.validate();
-		if (mode === "untested") r.w.validated = undefined;
-		const snapshot = r.w.host.snapshot;
-		r.w.host.snapshot = async (kind) => {
-			const now = await snapshot(kind);
-			if (kind !== "fix" && now.tip !== r.w.scope?.tip)
-				throw new Error("Scope changed");
-			return mode === "stale" ? { ...now, tip: "c" } : now;
-		};
-		await assert.rejects(
-			r.w.step(
-				message("CLEANUP_RESULT", 1, {
-					status: mode === "skipped" ? "skipped" : "applied",
-					head: mode === "stale" ? "c" : "b",
-					summary: "Claimed result",
-					validation: "Claimed tests",
-				}),
-			),
-			mode === "skipped" ? /Scope changed/ : /Missing tested cleanup commit/,
-		);
-		assert.notEqual(r.w.phase, "complete");
-	}
 });
 await test("an empty final net diff skips the simplification model call", async () => {
 	const r = rig([verdict([])]);

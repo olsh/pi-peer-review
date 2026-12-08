@@ -100,8 +100,6 @@ export type MessageType =
 	| "REVIEWER_RESPONSE"
 	| "FIX_REQUEST"
 	| "FIX_RESULT"
-	| "CLEANUP_REQUEST"
-	| "CLEANUP_RESULT"
 	| "REVIEW_COMPLETED"
 	| "REVIEW_FAILED";
 export const message = (
@@ -190,10 +188,7 @@ export function replies(
 }
 export function fixes(value: unknown, r: number, confirmed: Finding[]) {
 	const { items, p } = rows(value, "FIX_RESULT", r, confirmed);
-	check(typeof p.passed === "boolean", "Missing validation result");
 	return {
-		passed: p.passed,
-		validation: string(p.validation),
 		head: string(p.head),
 		items: items.map(({ row, id }): Fix => {
 			const status = row.status;
@@ -201,20 +196,6 @@ export function fixes(value: unknown, r: number, confirmed: Finding[]) {
 			return { id, status, evidence: string(row.evidence) };
 		}),
 	};
-}
-export function cleanupResult(value: unknown, round: number) {
-	const p = replyPayload(value, "CLEANUP_RESULT", round);
-	const { status } = p;
-	check(status === "skipped" || status === "applied", "Invalid cleanup status");
-	const summary = string(p.summary);
-	return status === "skipped"
-		? ({ status, summary } as const)
-		: ({
-				status,
-				summary,
-				head: string(p.head),
-				validation: string(p.validation),
-			} as const);
 }
 export function resolve(
 	open: Finding[],

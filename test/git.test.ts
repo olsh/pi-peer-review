@@ -18,7 +18,6 @@ import {
 	pushTarget,
 	pushTargetKey,
 	same,
-	verifyReviewEdits,
 	hasCompoundPush,
 	hasGhRepoCreatePush,
 	intercept,
@@ -362,116 +361,6 @@ await test("local bare remote: exact review scope, multiple commits, upstream an
 		"original",
 	);
 	assert.equal(await g("status", "--porcelain"), status);
-});
-await test("review commits can include previously dirty paths but must leave them clean", async (t) => {
-	const dir = await mkdtemp(join(tmpdir(), "pi review local edits "));
-	t.after(() => rm(dir, { recursive: true, force: true }));
-	const g = (...args: string[]) => git(dir, args);
-	await g("init", "-b", "main");
-	await g("config", "user.name", "Test");
-	await g("config", "user.email", "test@example.invalid");
-	const staged = "local staged file.txt",
-		unstaged = "unstaged",
-		untracked = "untracked";
-	await writeFile(join(dir, unstaged), "Committed bytes\n");
-	await g("add", "--", unstaged);
-	await g("commit", "-m", "base");
-	const original = await scope(dir, undefined);
-	for (const name of [staged, unstaged, untracked])
-		await writeFile(join(dir, name), "Unrelated local bytes\n");
-	await g("add", "--", staged);
-	await writeFile(join(dir, "fix"), "Isolated fix\n");
-	await g("add", "--", "fix");
-	await g("commit", "--only", "-m", "isolated fix", "--", "fix");
-	const verify = async () =>
-		verifyReviewEdits(original, await g("rev-parse", "HEAD"));
-	await verify();
-	await g("add", "--", untracked);
-	await g(
-		"commit",
-		"--only",
-		"-m",
-		"complete fixes",
-		"--",
-		staged,
-		unstaged,
-		untracked,
-	);
-	await verify();
-	await writeFile(join(dir, unstaged), "More worktree edits\n");
-	await assert.rejects(verify, /differs from the committed state/);
-	await g("add", "--", unstaged);
-	await assert.rejects(verify, /differs from the committed state/);
-});
-await test("review can commit an existing embedded repository as a gitlink", async (t) => {
-	const dir = await mkdtemp(join(tmpdir(), "pi review embedded "));
-	t.after(() => rm(dir, { recursive: true, force: true }));
-	const g = (...args: string[]) =>
-		git(dir, [
-			"-c",
-			"user.name=Test",
-			"-c",
-			"user.email=test@example.invalid",
-			...args,
-		]);
-	await g("init", "-b", "main");
-	await g("commit", "--allow-empty", "-m", "base");
-	await g("init", "nested");
-	await g("-C", "nested", "commit", "--allow-empty", "-m", "nested base");
-	const original = await scope(dir, undefined);
-	await g("add", "--", "nested");
-	await g("commit", "-m", "add gitlink");
-	await verifyReviewEdits(original, await g("rev-parse", "HEAD"));
-});
-await test("dirty submodules only block validation if changed by review commits", async (t) => {
-	const dir = await mkdtemp(join(tmpdir(), "pi review submodule edits "));
-	t.after(() => rm(dir, { recursive: true, force: true }));
-	const source = join(dir, "source"),
-		work = join(dir, "work");
-	await git(dir, ["init", source]);
-	await git(source, [
-		"-c",
-		"user.name=Test",
-		"-c",
-		"user.email=test@example.invalid",
-		"commit",
-		"--allow-empty",
-		"-m",
-		"source",
-	]);
-	await git(dir, ["init", "-b", "main", work]);
-	const g = (...args: string[]) =>
-		git(work, [
-			"-c",
-			"user.name=Test",
-			"-c",
-			"user.email=test@example.invalid",
-			...args,
-		]);
-	await g(
-		"-c",
-		"protocol.file.allow=always",
-		"submodule",
-		"add",
-		source,
-		"nested",
-	);
-	await g("commit", "-m", "submodule fixture");
-	await writeFile(
-		join(work, "nested", "local"),
-		"Submodule work in progress\n",
-	);
-	const original = await scope(work, undefined);
-	await writeFile(join(work, "fix"), "Isolated fix\n");
-	await g("add", "--", "fix");
-	await g("commit", "-m", "isolated fix");
-	await verifyReviewEdits(original, await g("rev-parse", "HEAD"));
-	await g("rm", "--cached", "nested");
-	await g("commit", "-m", "remove gitlink");
-	await assert.rejects(
-		verifyReviewEdits(original, await g("rev-parse", "HEAD")),
-		/differs from the committed state/,
-	);
 });
 await test("new branch review uses the fork and keeps the cached destination separate", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "pi review first "));

@@ -321,20 +321,6 @@ export class Transcript {
 				}
 				break;
 			}
-			case "cleanup": {
-				const { report } = event;
-				this.add(
-					"Cleanups",
-					`${report.status === "applied" ? "Applied" : "Skipped"} · ${report.summary}`,
-					{ role: "author" },
-				);
-				if (report.status === "applied")
-					this.add(
-						"Validation",
-						`Reported passed on ${report.head.slice(0, 12)}\n${report.validation}`,
-					);
-				break;
-			}
 			case "fixes":
 				for (const { id, status, evidence } of event.report.items)
 					this.add(
@@ -348,10 +334,6 @@ export class Transcript {
 							),
 						},
 					);
-				this.add(
-					"Validation",
-					`${event.report.passed ? "Reported passed" : "Reported failed"} on ${event.report.head.slice(0, 12)}\n${event.report.validation}`,
-				);
 				break;
 			case "outcome": {
 				this.clearPreview();

@@ -288,28 +288,13 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 					`cd -- "${relativeB}" && printf 'right\\n' > value && git add -- value && git commit -m 'Fix B'`,
 				);
 			},
-			call(
-				"peer_review_validate",
-				process.platform === "win32"
-					? {
-							shell: "powershell",
-							command:
-								"if ((Get-Content -Raw -LiteralPath 'value').Trim() -ne 'right' -or !(Test-Path -LiteralPath 'b-only')) { exit 1 }",
-						}
-					: {
-							shell: "bash",
-							command: "grep -qx right value && test -f b-only",
-						},
-			),
-			async (ctx) => {
-				assert.match(last(ctx), /Validation succeeded/);
+			async () => {
+				assert.equal(await readFile(join(b.work, "value"), "utf8"), "right\n");
 				assert.equal(await readFile(join(a.work, "value"), "utf8"), "a-only\n");
 				assert.notEqual(await b.tip(), originalB);
 				return exchange(
 					message("FIX_RESULT", 1, {
 						head: await b.tip(),
-						passed: true,
-						validation: "Checked the value and B-only file",
 						items: [{ id: "R1F1", status: "fixed", evidence }],
 					}),
 				);

@@ -689,63 +689,6 @@ export const same = (a: Scope, b: Scope, allowTip = false) =>
 		(k) =>
 			(allowTip && k === "tip") || a[k as keyof Scope] === b[k as keyof Scope],
 	);
-const pathListOptions = [
-	"--name-only",
-	"-z",
-	"--no-renames",
-	"--ignore-submodules=none",
-	"--no-ext-diff",
-	"--no-textconv",
-];
-async function localChangePaths(root: string, signal?: AbortSignal) {
-	const output = await localGit(
-		root,
-		[
-			"status",
-			"--porcelain=v1",
-			"-z",
-			"--no-renames",
-			"--untracked-files=all",
-			"--ignore-submodules=none",
-		],
-		signal,
-		false,
-		{ GIT_OPTIONAL_LOCKS: "0" },
-	);
-	// Each NUL-terminated row has a fixed `XY ` status prefix; no filename quoting or rename pairs.
-	return new Set(
-		output
-			.split("\0")
-			.filter(Boolean)
-			// Embedded repositories are shown as `path/` but staged as gitlinks at `path`.
-			.map((row) => row.slice(3).replace(/\/$/, "")),
-	);
-}
-export async function verifyReviewEdits(
-	before: Scope,
-	tip: string,
-	signal?: AbortSignal,
-) {
-	// Include paths from every review commit, even if a later commit reverts them.
-	const output = await localGit(
-		before.root,
-		[
-			"log",
-			"--no-show-signature",
-			"--format=",
-			...pathListOptions,
-			`${before.tip}..${tip}`,
-			"--",
-		],
-		signal,
-	);
-	const paths = output.split("\0").filter(Boolean);
-	const dirty = await localChangePaths(before.root, signal);
-	check(
-		!paths.some((name) => dirty.has(name)),
-		"A path changed by review commits differs from the committed state. Commit the complete fix or cleanup before validation.",
-	);
-}
 const range = (base: string, tip: string) => (base ? `${base}..${tip}` : tip);
 
 export async function changesets(

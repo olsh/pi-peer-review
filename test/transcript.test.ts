@@ -196,9 +196,7 @@ await test("finding titles follow revisions into replies and fix reports", () =>
 					evidence: "Applied a deadline.",
 				},
 			],
-			passed: true,
 			head: "fix",
-			validation: "Retry tests passed.",
 		},
 	});
 	const snapshot = transcript.snapshot();
