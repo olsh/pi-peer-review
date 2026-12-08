@@ -134,6 +134,8 @@ for (const ps of [[0], [1], [2], [3], [3, 0, 2]])
 			message("AUTHOR_RESPONSE", 1, { items: authorRows(ps, "accept") }),
 		);
 		assert.match(request, /smallest fix supported by the evidence/);
+		assert.match(request, /committed diff from headBeforeFix to HEAD/);
+		assert.match(request, /"headBeforeFix":"a"/);
 		assert.equal(r.w.phase, "remediate");
 		r.commit();
 		await r.w.step(
@@ -337,7 +339,7 @@ await test("a failed fix stays visible in the transcript", async () => {
 	);
 	assert.match(
 		r.transcript.snapshot(),
-		/Author · Round 1 fix report\nFix the return value · Fix failed\nRound 1 · Finding 1 · P1\nContract test still fails/,
+		/Author · Round 1 fix report · b\nFix the return value · Fix failed\nRound 1 · Finding 1 · P1\nContract test still fails/,
 	);
 	assert.notEqual(r.w.phase, "complete");
 });

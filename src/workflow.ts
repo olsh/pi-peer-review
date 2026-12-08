@@ -329,7 +329,7 @@ export class Workflow {
 		this.dispose();
 		const todo = this.current.filter((f) => f.state === "confirmed");
 		if (!todo.length) return this.done();
-		await this.host.snapshot("before-fix");
+		const before = await this.host.snapshot("before-fix");
 		this.phase = "remediate";
 		this.host.note({
 			type: "status",
@@ -338,10 +338,11 @@ export class Workflow {
 		return this.output(
 			JSON.stringify(
 				message("FIX_REQUEST", this.round, {
-					checkout: this.scope?.root,
+					checkout: before.root,
+					headBeforeFix: before.tip,
 					items: todo,
 					debate: answer,
-					task: `Fix every confirmed defect, regardless of priority. Use the smallest fix supported by the evidence; confirming a defect does not endorse the reviewer's proposed remedy or speculative extensions. Commit only the fixes as new commits (no amend/rebase); leave unrelated local edits and staged changes alone. Do not push. Make all edits and commits in the specified checkout. Then call peer_review_exchange with reply={version:1,type:"FIX_RESULT",round:${this.round},payload:{items:[{id,status:"fixed"|"failed",evidence:"..."}],head:"<full commit at HEAD>"}}.`,
+					task: `Fix every confirmed defect, regardless of priority. Use the smallest fix supported by the evidence; confirming a defect does not endorse the reviewer's proposed remedy or speculative extensions. Commit only the fixes as new commits (no amend/rebase); leave unrelated local edits and staged changes alone. Do not push. Make all edits and commits in the specified checkout. Before reporting a finding fixed, inspect the committed diff from headBeforeFix to HEAD and cite what the commit changes to address it. Do not count staged or unstaged edits as evidence. Then call peer_review_exchange with reply={version:1,type:"FIX_RESULT",round:${this.round},payload:{items:[{id,status:"fixed"|"failed",evidence:"..."}],head:"<full commit at HEAD>"}}.`,
 				}),
 			),
 		);

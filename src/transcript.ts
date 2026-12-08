@@ -324,7 +324,7 @@ export class Transcript {
 			case "fixes":
 				for (const { id, status, evidence } of event.report.items)
 					this.add(
-						`${speaker("author", authorModel)} · Round ${event.round} fix report`,
+						`${speaker("author", authorModel)} · Round ${event.round} fix report · ${event.report.head.slice(0, 12)}`,
 						evidence,
 						{
 							role: "author",

@@ -196,7 +196,7 @@ await test("finding titles follow revisions into replies and fix reports", () =>
 					evidence: "Applied a deadline.",
 				},
 			],
-			head: "fix",
+			head: "0123456789abcdef0123456789abcdef01234567",
 		},
 	});
 	const snapshot = transcript.snapshot();
@@ -209,6 +209,7 @@ await test("finding titles follow revisions into replies and fix reports", () =>
 		/Missing timeout on final retry · Revised\nRound 2 · Finding 1 · P3\nOnly the last retry has no deadline\.\nRevised finding:\nsrc\/retry.ts:44/,
 	);
 	assert.match(snapshot, /Missing timeout on final retry · Accepted/);
+	assert.match(snapshot, /Round 2 fix report · 0123456789ab/);
 	assert.match(
 		snapshot,
 		/Missing timeout on final retry · Fixed\nRound 2 · Finding 1 · P3\nApplied a deadline\./,
