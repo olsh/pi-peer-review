@@ -103,7 +103,13 @@ export function transcriptView(transcript: Transcript) {
 										top = 0;
 										follow = true;
 									}
-									const framed = availableWidth >= 8;
+									const screen = tui.terminal.rows;
+									const framed = availableWidth >= 8 && screen >= 5;
+									const showFooter = screen >= 3;
+									rows = Math.max(
+										1,
+										screen - 1 - Number(showFooter) - (framed ? 2 : 0),
+									);
 									const inner = Math.max(1, availableWidth - (framed ? 4 : 0));
 									if (width !== inner) {
 										width = inner;
@@ -126,6 +132,12 @@ export function transcriptView(transcript: Transcript) {
 														line,
 													),
 												),
+												...(entry.heading
+													? wrap(entry.heading.title).map(accent)
+													: []),
+												...(entry.heading?.reference
+													? wrap(entry.heading.reference).map(dim)
+													: []),
 												...wrap(entry.text.trimEnd()),
 											];
 											cache.set(entry, lines);
@@ -140,13 +152,8 @@ export function transcriptView(transcript: Transcript) {
 									const footer = dim(
 										"↑↓ PgUp/PgDn · End: live · Esc/Alt+R: close",
 									);
-									const screen = tui.terminal.rows;
-									if (screen < 6)
+									if (screen <= 1)
 										return [truncateToWidth(header(), availableWidth, "")];
-									rows = Math.max(
-										1,
-										Math.min(22, Math.floor(screen * 0.68) - 4),
-									);
 									const blocks: { entry?: TranscriptEntry; lines: string[] }[] =
 										transcript.history.map((entry) => ({
 											entry,
@@ -204,7 +211,13 @@ export function transcriptView(transcript: Transcript) {
 										if (separator && visible.length < rows) visible.push("");
 										if (visible.length === rows) break;
 									}
-									const body = [header(), ...visible, footer].map((line) => {
+									const padding = Array<string>(rows - visible.length).fill("");
+									const body = [
+										header(),
+										...visible,
+										...padding,
+										...(showFooter ? [footer] : []),
+									].map((line) => {
 										const text = truncateToWidth(line, inner, "");
 										return framed
 											? `${dim("│")} ${text}${" ".repeat(inner - visibleWidth(text))} ${dim("│")}`

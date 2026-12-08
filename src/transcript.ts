@@ -9,13 +9,16 @@ import type { WorkflowEvent } from "./workflow.ts";
 
 export const transcriptTitle = "Peer review transcript (session only)";
 type Role = "author" | "reviewer";
+type Heading = Readonly<{ title: string; reference?: string }>;
 export type TranscriptEntry = Readonly<{
 	label: string;
 	text: string;
 	role?: Role;
+	heading?: Heading;
 }>;
 const maxEntries = 200;
 const maxText = 8_000;
+const maxTitle = 240;
 const clipped = "\n[Text truncated in transcript]";
 const clean = (text: string) =>
 	stripTerminalSequences(text)
@@ -25,8 +28,22 @@ const clean = (text: string) =>
 		.join("\n");
 const speaker = (role: Role, model?: string) =>
 	`${role === "author" ? "Author" : "Reviewer"}${model ? ` (${model})` : ""}`;
-const findingText = (f: Finding) =>
-	`${f.id} ${f.title}\n${f.file}:${f.start}${f.end === f.start ? "" : `–${f.end}`}\n${f.body}`;
+const findingReference = (id: string) => {
+	const match = /^R(\d+)F(\d+)$/.exec(id);
+	return match ? `Round ${match[1]} · Finding ${match[2]}` : id;
+};
+const findingDetails = (f: Finding) =>
+	`${f.file}:${f.start}${f.end === f.start ? "" : `–${f.end}`}\n${f.body}`;
+const authorDecision = {
+	accept: "Accepted",
+	challenge: "Challenged",
+	needs_evidence: "Evidence requested",
+} as const;
+const reviewerDecision = {
+	confirm: "Confirmed",
+	withdraw: "Withdrawn",
+	revise: "Revised",
+} as const;
 const toolActivity = (name: string) => {
 	switch (name) {
 		case "inspect":
@@ -51,6 +68,11 @@ export class Transcript {
 	private permissions = "";
 	private logLevel: TranscriptLogLevel = "info";
 	private reviewerModel?: string;
+	// Debate, disputes, and fixes refer to findings in the current round.
+	private findings = new Map<
+		string,
+		{ title: string; priority: Finding["priority"] }
+	>();
 
 	get history(): readonly TranscriptEntry[] {
 		return this.entries;
@@ -97,6 +119,7 @@ export class Transcript {
 		this.permissions = "";
 		this.logLevel = "info";
 		this.reviewerModel = undefined;
+		this.findings.clear();
 		this.changed();
 	}
 	configure(logLevel: TranscriptLogLevel, reviewerModel: string) {
@@ -120,20 +143,45 @@ export class Transcript {
 	add(
 		label: string,
 		text: string,
-		options?: { level?: TranscriptLogLevel; role?: Role },
+		options?: { level?: TranscriptLogLevel; role?: Role; heading?: Heading },
 	) {
 		if (options?.level === "debug" && this.logLevel !== "debug") return;
+		const heading = options?.heading;
+		const budget = heading
+			? maxText - heading.title.length - (heading.reference?.length ?? 0) - 2
+			: maxText;
 		this.entries.push({
 			label: clean(label).replaceAll("\n", " "),
 			role: options?.role,
+			heading,
 			text:
-				clean(text.slice(0, maxText)) + (text.length > maxText ? clipped : ""),
+				clean(text.slice(0, budget)) + (text.length > budget ? clipped : ""),
 		});
 		if (this.entries.length > maxEntries) {
 			this.entries.shift();
 			this.removed++;
 		}
 		this.changed();
+	}
+	private rememberFinding(finding: Finding) {
+		const title = finding.title.slice(`[${finding.priority}]`.length).trim();
+		this.findings.set(finding.id, {
+			title:
+				clean(title.slice(0, maxTitle)).replaceAll("\n", " ").trim() +
+				(title.length > maxTitle ? "…" : ""),
+			priority: finding.priority,
+		});
+	}
+	private findingHeading(id: string, decision?: string): Heading {
+		const finding = this.findings.get(id);
+		const reference = findingReference(id);
+		const title = finding?.title || reference;
+		return {
+			title: decision ? `${title} · ${decision}` : title,
+			reference: finding?.title
+				? `${reference} · ${finding.priority}`
+				: finding?.priority,
+		};
 	}
 	private clearPreview() {
 		if (!this.raw) return;
@@ -175,7 +223,15 @@ export class Transcript {
 				this.add("Review status", event.text, { level: "debug" });
 				break;
 			case "dispute":
-				this.add("Dispute", `Unresolved disputes: ${event.ids.join(", ")}.`);
+				this.add(
+					"Unresolved disputes",
+					event.ids
+						.map((id) => {
+							const { title, reference } = this.findingHeading(id);
+							return reference ? `${title} — ${reference}` : title;
+						})
+						.join("\n"),
+				);
 				break;
 			case "reviewer-retry":
 				this.clearPreview();
@@ -194,21 +250,29 @@ export class Transcript {
 					`${event.items.length ? `${event.items.length} ${event.items.length === 1 ? "finding" : "findings"}` : "No findings"}.\n${event.explanation}`,
 					{ role },
 				);
-				for (const finding of event.items)
-					this.add(label, findingText(finding), { role });
+				this.findings.clear();
+				for (const finding of event.items) {
+					this.rememberFinding(finding);
+					this.add(label, findingDetails(finding), {
+						role,
+						heading: this.findingHeading(finding.id),
+					});
+				}
 				break;
 			}
 			case "author": {
 				const label = `${speaker("author", authorModel)} · Round ${event.round}`;
 				for (const { id, decision, evidence } of event.items) {
 					const lines = [
-						`${id} · ${decision === "needs_evidence" ? "needs evidence" : decision}`,
 						`Checked: ${evidence.checked}`,
 						`Establishes: ${evidence.establishes}`,
 					];
 					if (evidence.question)
 						lines.push(`Open question: ${evidence.question}`);
-					this.add(label, lines.join("\n"), { role: "author" });
+					this.add(label, lines.join("\n"), {
+						role: "author",
+						heading: this.findingHeading(id, authorDecision[decision]),
+					});
 				}
 				break;
 			}
@@ -216,11 +280,13 @@ export class Transcript {
 				this.clearPreview();
 				const label = `${speaker("reviewer", this.reviewerModel)} · Round ${event.round}`;
 				for (const { id, decision, evidence, revision } of event.items) {
+					if (revision) this.rememberFinding(revision);
 					const revised = revision
-						? `\nRevised finding:\n${findingText(revision)}`
+						? `\nRevised finding:\n${findingDetails(revision)}`
 						: "";
-					this.add(label, `${id} · ${decision}\n${evidence}${revised}`, {
+					this.add(label, `${evidence}${revised}`, {
 						role: "reviewer",
+						heading: this.findingHeading(id, reviewerDecision[decision]),
 					});
 				}
 				break;
@@ -268,8 +334,14 @@ export class Transcript {
 				for (const { id, status, evidence } of event.report.items)
 					this.add(
 						`${speaker("author", authorModel)} · Round ${event.round} fix report`,
-						`${id} · ${status}\n${evidence}`,
-						{ role: "author" },
+						evidence,
+						{
+							role: "author",
+							heading: this.findingHeading(
+								id,
+								status === "fixed" ? "Fixed" : "Fix failed",
+							),
+						},
 					);
 				this.add(
 					"Validation",
@@ -303,7 +375,11 @@ export class Transcript {
 				...(this.dropped
 					? [`${this.dropped} older transcript entries omitted.`]
 					: []),
-				...entries.map((entry) => `${entry.label}\n${entry.text}`),
+				...entries.map(({ label, heading, text }) =>
+					[label, heading?.title, heading?.reference, text]
+						.filter((line) => line !== undefined)
+						.join("\n"),
+				),
 			].join("\n\n") || this.emptyMessage
 		);
 	}

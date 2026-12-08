@@ -311,7 +311,7 @@ await test("dispute remains visible; still fix undisputed findings", async () =>
 	assert.equal(r.w.phase, "failed");
 	assert.match(
 		r.transcript.snapshot(),
-		/Unresolved disputes: R1F1[\s\S]+Failed · Debate limit/,
+		/Unresolved disputes\nFix the return value — Round 1 · Finding 1 · P0[\s\S]+Failed · Debate limit/,
 	);
 	assert.doesNotMatch(r.transcript.snapshot(), /Revised finding/);
 	assert.doesNotMatch(r.snapshots[0][1], /"revision"/);
@@ -340,7 +340,7 @@ await test("a failed fix stays visible in the transcript", async () => {
 	);
 	assert.match(
 		r.transcript.snapshot(),
-		/Author · Round 1 fix report\nR1F1 · failed[\s\S]+Validation\nReported failed on b\nContract test still fails/,
+		/Author · Round 1 fix report\nFix the return value · Fix failed\nRound 1 · Finding 1 · P1[\s\S]+Validation\nReported failed on b\nContract test still fails/,
 	);
 	assert.notEqual(r.w.phase, "complete");
 });

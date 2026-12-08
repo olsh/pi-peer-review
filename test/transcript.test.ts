@@ -19,6 +19,7 @@ import {
 	type Terminal,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
+import type { Finding } from "../src/protocol.ts";
 import { Transcript } from "../src/transcript.ts";
 import { transcriptView } from "../src/transcript-view.ts";
 
@@ -124,10 +125,102 @@ await test("info keeps discussion and disputes without tool activity or raw repl
 		transcript.snapshot(),
 		[
 			"Scope · Round 1\n3 commits, 5 files, +756/-123",
-			"Author (provider/author-model) · Round 1\nR1F1 · needs evidence\nChecked: Read the caller.\nEstablishes: No current caller passes the input.\nOpen question: Which supported caller passes it?",
-			"Reviewer (provider/reviewer-model) · Round 1\nR1F1 · confirm\nChecked the caller.",
-			"Dispute\nUnresolved disputes: R1F1.",
+			"Author (provider/author-model) · Round 1\nRound 1 · Finding 1 · Evidence requested\nChecked: Read the caller.\nEstablishes: No current caller passes the input.\nOpen question: Which supported caller passes it?",
+			"Reviewer (provider/reviewer-model) · Round 1\nRound 1 · Finding 1 · Confirmed\nChecked the caller.",
+			"Unresolved disputes\nRound 1 · Finding 1",
 		].join("\n\n"),
+	);
+});
+
+const timeoutFinding: Finding = {
+	id: "R2F1",
+	title: "[P2] Missing timeout on retry",
+	priority: "P2",
+	file: "src/retry.ts",
+	start: 42,
+	end: 44,
+	body: "The retry can wait indefinitely.",
+	confidence: 1,
+	state: "open",
+	fix: "not required",
+};
+
+await test("finding titles follow revisions into replies and fix reports", () => {
+	const transcript = new Transcript();
+	transcript.workflow({
+		type: "findings",
+		round: 2,
+		items: [timeoutFinding],
+		explanation: "Retry needs a deadline.",
+	});
+	transcript.workflow({
+		type: "reviewer",
+		round: 2,
+		items: [
+			{
+				id: timeoutFinding.id,
+				decision: "revise",
+				evidence: "Only the last retry has no deadline.",
+				revision: {
+					...timeoutFinding,
+					title: "[P3] Missing timeout on final retry",
+					priority: "P3",
+					start: 44,
+				},
+			},
+		],
+	});
+	transcript.workflow({
+		type: "author",
+		round: 2,
+		items: [
+			{
+				id: timeoutFinding.id,
+				decision: "accept",
+				evidence: {
+					checked: "Read the retry path.",
+					establishes: "The final call has no deadline.",
+					question: null,
+				},
+			},
+		],
+	});
+	transcript.workflow({
+		type: "fixes",
+		round: 2,
+		report: {
+			items: [
+				{
+					id: timeoutFinding.id,
+					status: "fixed",
+					evidence: "Applied a deadline.",
+				},
+			],
+			passed: true,
+			head: "fix",
+			validation: "Retry tests passed.",
+		},
+	});
+	const snapshot = transcript.snapshot();
+	assert.match(
+		snapshot,
+		/Missing timeout on retry\nRound 2 · Finding 1 · P2\nsrc\/retry.ts:42–44/,
+	);
+	assert.match(
+		snapshot,
+		/Missing timeout on final retry · Revised\nRound 2 · Finding 1 · P3\nOnly the last retry has no deadline\.\nRevised finding:\nsrc\/retry.ts:44/,
+	);
+	assert.match(snapshot, /Missing timeout on final retry · Accepted/);
+	assert.match(
+		snapshot,
+		/Missing timeout on final retry · Fixed\nRound 2 · Finding 1 · P3\nApplied a deadline\./,
+	);
+	assert.doesNotMatch(snapshot, /R2F1/);
+	transcript.reset();
+	transcript.workflow({ type: "dispute", ids: [timeoutFinding.id] });
+	assert.equal(
+		transcript.snapshot(),
+		"Unresolved disputes\nRound 2 · Finding 1",
 	);
 });
 
@@ -263,6 +356,11 @@ for (const Tui of [TuiMainScreen, TuiAltScreen]) {
 			transcript.reset(true);
 			await view.toggle(ctx);
 			assert.match(screen(), /Preparing review scope…/);
+			assert.equal(
+				component?.render(59).length,
+				height,
+				"short transcripts still fill the overlay",
+			);
 			for (let i = 0; i < 10; i++)
 				transcript.add("Author (test/author)", `Word ${i} 界😀`, {
 					role: "author",
@@ -290,8 +388,12 @@ for (const Tui of [TuiMainScreen, TuiAltScreen]) {
 			await finished;
 			height = 8;
 			assert.match(screen(), /Following[\s\S]+new live reply/);
-			height = 22;
-			assert.ok(component?.render(8).every((line) => visibleWidth(line) <= 8));
+			for (const rows of [1, 2, 4, 5, 8, 22]) {
+				height = rows;
+				const lines = component?.render(8);
+				assert.equal(lines?.length, height);
+				assert.ok(lines?.every((line) => visibleWidth(line) <= 8));
+			}
 			key("\x1br");
 			assert.doesNotMatch(screen(), /Peer review transcript/);
 			key("x");
@@ -300,16 +402,54 @@ for (const Tui of [TuiMainScreen, TuiAltScreen]) {
 			await Promise.resolve();
 			assert.match(screen(), /new live reply/);
 			transcript.reset();
+			height = 48;
+			transcript.workflow({
+				type: "findings",
+				round: 2,
+				items: [timeoutFinding],
+				explanation: "One retry issue.",
+			});
+			transcript.workflow({
+				type: "reviewer",
+				round: 2,
+				items: [
+					{
+						id: timeoutFinding.id,
+						decision: "confirm",
+						evidence: "The final retry has no deadline.",
+					},
+				],
+			});
+			assert.match(
+				screen(),
+				/Missing timeout on retry · Confirmed[\s\S]+Round 2 · Finding 1 · P2[\s\S]+The final retry has no deadline/,
+			);
+			assert.doesNotMatch(output, /R2F1/);
+			assert.ok(output.includes("\x1b[90mRound 2 · Finding 1 · P2"));
+			transcript.reset();
 			for (let i = 0; i < 200; i++) transcript.add("Author", `History ${i}`);
+			screen();
+			key("\x1b[H");
+			assert.match(screen(), /History 14\b/);
+			assert.equal(component?.render(59).length, 48);
+			assert.match(component?.render(59).at(-2) ?? "", /Esc\/Alt\+R: close/);
+			key("\x1b[6~");
+			screen();
+			assert.match(
+				component?.render(59)[4] ?? "",
+				/History 15\b/,
+				"Page Down uses the resized viewport",
+			);
+			height = 22;
 			key("\x1b[H");
 			screen();
 			for (let i = 0; i < 4; i++) key("\x1b[B");
 			screen();
-			assert.match(component?.render(59)[2] ?? "", /History 1/);
+			assert.match(component?.render(59)[2] ?? "", /History 1\b/);
 			transcript.add("Author", "History 200");
 			assert.equal(transcript.dropped, 1);
 			screen();
-			assert.match(component?.render(59)[2] ?? "", /History 1/);
+			assert.match(component?.render(59)[2] ?? "", /History 1\b/);
 			key("\x1b");
 			assert.doesNotMatch(screen(), /Peer review transcript/);
 			assert.equal(underlyingInput, "x");
