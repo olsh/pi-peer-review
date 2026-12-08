@@ -75,7 +75,7 @@ export default function extension(pi: ExtensionAPI) {
 	let run: Run | undefined,
 		preflight: AbortController | undefined,
 		resources: Resources | undefined,
-		pushAttempt: { id: string; target: string; approval: Approval } | undefined;
+		pushAttempt: { id: string; target: string } | undefined;
 	const failedCheckouts = new Set<string>();
 	const approvedTargets = new Map<string, Approval>();
 	const transcript = new Transcript();
@@ -103,7 +103,7 @@ export default function extension(pi: ExtensionAPI) {
 		);
 	};
 	async function close(ctx: ExtensionContext, r: Run, reason?: string) {
-		if (run !== r) return false;
+		if (run !== r) return;
 		r.busy = true;
 		r.wf?.dispose();
 		try {
@@ -132,17 +132,20 @@ export default function extension(pi: ExtensionAPI) {
 			if (r.wf && r.wf.phase !== "failed") r.wf.fail(failure);
 			if (!r.wf) record(r, "Result", `Failed · ${failure}`);
 		}
-		const handoff =
+		let handoff: string | undefined;
+		const reviewed = r.wf?.scope;
+		if (
 			!failure &&
 			r.target !== undefined &&
 			r.wf?.phase === "complete" &&
-			r.wf.scope;
-		if (handoff) {
-			approvedTargets.set(pushTargetKey(handoff), {
-				checkout: checkoutKey(handoff),
-				tip: handoff.tip,
+			reviewed
+		) {
+			approvedTargets.set(pushTargetKey(reviewed), {
+				checkout: checkoutKey(reviewed),
+				tip: reviewed.tip,
 			});
-			record(r, "Handoff", pushHandoff(handoff));
+			handoff = pushHandoff(reviewed);
+			record(r, "Handoff", handoff);
 		}
 		if (r.transcriptRun === transcript.runId) status(ctx, r);
 		const cost = costLabel(r.reviewerCost);
@@ -161,10 +164,10 @@ export default function extension(pi: ExtensionAPI) {
 		const summary = failure
 			? `Peer review failed · ${failure}${costText}`
 			: result
-				? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed${advisoryText}${cleanupText}${costText}\n${result.stopReason}${handoff ? `\n${pushHandoff(handoff)}` : ""}`
+				? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed${advisoryText}${cleanupText}${costText}\n${result.stopReason}${handoff ? `\n${handoff}` : ""}`
 				: "Review ended";
 		ctx.ui.notify(summary, failure ? "warning" : "info");
-		return !!handoff;
+		return handoff;
 	}
 	async function cancel(ctx: ExtensionContext, reason: string) {
 		const cancellation = new Error(reason);
@@ -445,11 +448,7 @@ export default function extension(pi: ExtensionAPI) {
 	});
 	pi.on("tool_execution_end", (e) => {
 		if (!pushAttempt || e.toolCallId !== pushAttempt.id) return;
-		if (
-			!e.isError &&
-			approvedTargets.get(pushAttempt.target) === pushAttempt.approval
-		)
-			approvedTargets.delete(pushAttempt.target);
+		if (!e.isError) approvedTargets.delete(pushAttempt.target);
 		pushAttempt = undefined;
 	});
 	pi.on("tool_call", async (e, ctx) => {
@@ -511,7 +510,7 @@ export default function extension(pi: ExtensionAPI) {
 				const tip = await pushTip(target, signal);
 				signal.throwIfAborted();
 				if (approval.tip === tip) {
-					pushAttempt = { id: e.toolCallId, target: key, approval };
+					pushAttempt = { id: e.toolCallId, target: key };
 					return;
 				}
 				approvedTargets.delete(key);
@@ -565,9 +564,7 @@ export default function extension(pi: ExtensionAPI) {
 			r.reminders = 0;
 			if (w.phase === "complete" || w.phase === "failed") {
 				const handoff = await close(ctx, r);
-				return handoff && w.scope
-					? result(w.last, pushHandoff(w.scope))
-					: result(w.last);
+				return handoff ? result(w.last, handoff) : result(w.last);
 			}
 			status(ctx, r);
 			return result(out);

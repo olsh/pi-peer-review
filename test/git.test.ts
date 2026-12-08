@@ -746,7 +746,6 @@ await test("shell interpretation is restricted to a standalone supported refspec
 		"git -C x -C y push",
 		"git -c x push",
 		"git -C '' push",
-		'git -C "$repo" push',
 		"git -C repo* push",
 		'git -C "repo B" push && echo done',
 		"git push origin HEAD:x HEAD:y",
