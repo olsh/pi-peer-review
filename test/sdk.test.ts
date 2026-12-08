@@ -664,6 +664,7 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 			"--",
 			"isolated-fix",
 		);
+		await writeFile(join(work, "isolated-fix"), "incomplete local fix\n");
 		const dirtyPush = call("bash", {
 			command: "git push origin HEAD:refs/heads/dirty-fix",
 		});
@@ -1211,7 +1212,7 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 			/Cancelled before handoff/,
 		);
 
-		// Optional cleanup must also work without touching the dirty checkout's other changes.
+		// Cleanup can commit a previously staged path without touching other local changes.
 		assert.equal(await g("status", "--porcelain"), status);
 		await writeFile(
 			join(work, "cleanup-example.txt"),
@@ -1227,6 +1228,8 @@ await test("native Pi: deferred push → independent MCP review → tested fix �
 			"cleanup-example.txt",
 		);
 		const uncleaned = await g("rev-parse", "HEAD");
+		await writeFile(join(work, "cleanup-example.txt"), "keep fixture row\n");
+		await g("add", "cleanup-example.txt");
 		const cleanupPush = call("bash", {
 			command: "git push origin HEAD:refs/heads/cleaned",
 		});

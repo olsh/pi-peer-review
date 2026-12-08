@@ -41,7 +41,7 @@ export type WorkflowEvent =
 			summary: ReturnType<Workflow["summary"]>;
 	  };
 export interface Host {
-	snapshot(mode?: "before-fix" | "fix" | "skip-cleanup"): Promise<Scope>;
+	snapshot(mode?: "before-fix" | "fix"): Promise<Scope>;
 	create(scope: Scope, purpose: ReviewPurpose): Reviewer | Promise<Reviewer>;
 	patch(scope: Scope, round: number, purpose: ReviewPurpose): Promise<string>;
 	/** Only provided for a deferred push. Returns a reason not to edit the checkout. */
@@ -273,7 +273,7 @@ export class Workflow {
 					checkout: this.scope?.root,
 					suggestions,
 					task: [
-						"Independently verify each suggestion. Apply the small, reasonable cleanups you can substantiate as preserving application behavior and meaningful test coverage. Skip uncertain, risky, or unrelated changes. Do not overwrite or stage unrelated local edits. Leave paths with pre-existing local changes out of cleanup commits.",
+						"Independently verify each suggestion. Apply the small, reasonable cleanups you can substantiate as preserving application behavior and meaningful test coverage. Skip uncertain, risky, or unrelated changes. Do not overwrite or stage unrelated local edits.",
 						"If applying any, make an additive cleanup commit (no amend/rebase), then run peer_review_validate with appropriate tests. Make all edits and commits in the specified checkout; validation runs there. Do not push. In summary, explain what you applied or skipped and why. If validation fails, stop and report; do not claim a successful cleanup.",
 						`Call peer_review_exchange with reply={version:1,type:"CLEANUP_RESULT",round:${this.round},payload:{status:"applied",summary:"...",head:"<full tested commit>",validation:"results"}} or payload:{status:"skipped",summary:"why none were safe or worthwhile"} if you made no cleanup commit.`,
 					].join(" "),
@@ -298,7 +298,7 @@ export class Workflow {
 		}
 		this.invalid = 0;
 		const scope = await this.host.snapshot(
-			report.status === "applied" ? "fix" : "skip-cleanup",
+			report.status === "applied" ? "fix" : undefined,
 		);
 		this.host.signal.throwIfAborted();
 		if (report.status === "applied") {
@@ -436,7 +436,7 @@ export class Workflow {
 					checkout: this.scope?.root,
 					items: todo,
 					debate: answer,
-					task: `Fix every confirmed defect, regardless of priority. Use the smallest fix supported by the evidence; confirming a defect does not endorse the reviewer's proposed remedy or speculative extensions. Commit only the fixes as new commits (no amend/rebase); leave unrelated local edits and staged changes alone. Leave paths with pre-existing local changes out of review commits; report a blocker if a fix needs those paths. Do not push. Make all edits and commits in the specified checkout. Run peer_review_validate with appropriate tests; validation runs there. Then call peer_review_exchange with reply={version:1,type:"FIX_RESULT",round:${this.round},payload:{items:[{id,status:"fixed"|"failed",evidence:"..."}],head:"<full tested commit>",passed:true|false,validation:"results"}}.`,
+					task: `Fix every confirmed defect, regardless of priority. Use the smallest fix supported by the evidence; confirming a defect does not endorse the reviewer's proposed remedy or speculative extensions. Commit only the fixes as new commits (no amend/rebase); leave unrelated local edits and staged changes alone. Do not push. Make all edits and commits in the specified checkout. Run peer_review_validate with appropriate tests; validation runs there. Then call peer_review_exchange with reply={version:1,type:"FIX_RESULT",round:${this.round},payload:{items:[{id,status:"fixed"|"failed",evidence:"..."}],head:"<full tested commit>",passed:true|false,validation:"results"}}.`,
 				}),
 			),
 		);

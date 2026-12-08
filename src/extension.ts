@@ -8,7 +8,6 @@ import { Type } from "typebox";
 import { defaults, load, modelFor, type TranscriptLogLevel } from "./config.ts";
 import {
 	branchCheckout,
-	captureReviewEdits,
 	checkoutKey,
 	checkoutRoot,
 	diff,
@@ -28,7 +27,6 @@ import {
 	scopeStats,
 	simplificationDiff,
 	verifyReviewEdits,
-	verifyReviewIndex,
 	type Checkout,
 	type Intent,
 	type Scope,
@@ -246,9 +244,6 @@ export default function extension(pi: ExtensionAPI) {
 			if (cfg.ui?.autoShowTranscript) view.show(ctx);
 			const model = await modelFor(ctx, cfg);
 			signal.throwIfAborted();
-			let protectedEdits:
-				| Awaited<ReturnType<typeof captureReviewEdits>>
-				| undefined;
 			const snapshot: Workflow["host"]["snapshot"] = async (mode) => {
 				const previous = r.wf?.scope ?? initial;
 				const now = await scope(initial.root, snapshotIntent, signal, base);
@@ -262,8 +257,6 @@ export default function extension(pi: ExtensionAPI) {
 					same(now, previous, allowFix),
 					"Review scope or Git state changed",
 				);
-				if (mode === "before-fix")
-					protectedEdits = await captureReviewEdits(now, signal);
 				if (allowFix && now.tip !== previous.tip) {
 					await git(
 						now.root,
@@ -278,17 +271,7 @@ export default function extension(pi: ExtensionAPI) {
 						)),
 						"Merge commits during remediation unsupported",
 					);
-					check(
-						protectedEdits,
-						"Missing local edit snapshot from before review changes",
-					);
-					await verifyReviewEdits(previous, now.tip, protectedEdits, signal);
-				} else if (mode === "skip-cleanup") {
-					check(
-						protectedEdits,
-						"Missing local edit snapshot from before cleanup",
-					);
-					await verifyReviewIndex(now.root, protectedEdits, signal);
+					await verifyReviewEdits(previous, now.tip, signal);
 				}
 				return now;
 			};
@@ -299,7 +282,6 @@ export default function extension(pi: ExtensionAPI) {
 					? async (s) => {
 							if (await gitOperationInProgress(s.root, signal))
 								return "A Git operation is in progress; local changes were left alone.";
-							protectedEdits = await captureReviewEdits(s, signal);
 						}
 					: undefined,
 				async create(s: Scope, purpose) {

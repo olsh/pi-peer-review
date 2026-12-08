@@ -18,9 +18,7 @@ import {
 	pushTarget,
 	pushTargetKey,
 	same,
-	captureReviewEdits,
 	verifyReviewEdits,
-	verifyReviewIndex,
 	hasCompoundPush,
 	hasGhRepoCreatePush,
 	intercept,
@@ -365,7 +363,7 @@ await test("local bare remote: exact review scope, multiple commits, upstream an
 	);
 	assert.equal(await g("status", "--porcelain"), status);
 });
-await test("local edits stay protected without requiring a clean checkout", async (t) => {
+await test("review commits can include previously dirty paths but must leave them clean", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "pi review local edits "));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const g = (...args: string[]) => git(dir, args);
@@ -382,38 +380,30 @@ await test("local edits stay protected without requiring a clean checkout", asyn
 	for (const name of [staged, unstaged, untracked])
 		await writeFile(join(dir, name), "Unrelated local bytes\n");
 	await g("add", "--", staged);
-	const protectedEdits = await captureReviewEdits(original);
-	assert.deepEqual(
-		protectedEdits.paths,
-		new Set([staged, unstaged, untracked]),
-	);
 	await writeFile(join(dir, "fix"), "Isolated fix\n");
 	await g("add", "--", "fix");
 	await g("commit", "--only", "-m", "isolated fix", "--", "fix");
 	const verify = async () =>
-		verifyReviewEdits(original, await g("rev-parse", "HEAD"), protectedEdits);
+		verifyReviewEdits(original, await g("rev-parse", "HEAD"));
 	await verify();
-	await writeFile(join(dir, "fix"), "More unstaged fixes\n");
+	await g("add", "--", untracked);
+	await g(
+		"commit",
+		"--only",
+		"-m",
+		"complete fixes",
+		"--",
+		staged,
+		unstaged,
+		untracked,
+	);
+	await verify();
+	await writeFile(join(dir, unstaged), "More worktree edits\n");
 	await assert.rejects(verify, /differs from the committed state/);
-	await g("restore", "--", "fix");
 	await g("add", "--", unstaged);
-	await assert.rejects(verify, /changed an index entry/);
-	await assert.rejects(
-		verifyReviewIndex(original.root, protectedEdits),
-		/changed an index entry/,
-	);
-	await g("restore", "--staged", "--", unstaged);
-	await verify();
-	await g("commit", "-am", "accidental staged and unstaged files");
-	await assert.rejects(verify, /pre-existing local edits/);
-	await g("revert", "--no-edit", "HEAD");
-	await assert.rejects(
-		verify,
-		/pre-existing local edits/,
-		"a revert does not remove local bytes from outgoing history",
-	);
+	await assert.rejects(verify, /differs from the committed state/);
 });
-await test("an embedded untracked repository is protected as a gitlink", async (t) => {
+await test("review can commit an existing embedded repository as a gitlink", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "pi review embedded "));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const g = (...args: string[]) =>
@@ -429,20 +419,11 @@ await test("an embedded untracked repository is protected as a gitlink", async (
 	await g("init", "nested");
 	await g("-C", "nested", "commit", "--allow-empty", "-m", "nested base");
 	const original = await scope(dir, undefined);
-	const protectedEdits = await captureReviewEdits(original);
-	assert.deepEqual([...protectedEdits.paths], ["nested"]);
 	await g("add", "--", "nested");
-	await assert.rejects(
-		verifyReviewIndex(original.root, protectedEdits),
-		/changed an index entry/,
-	);
-	await g("commit", "-m", "accidental gitlink");
-	await assert.rejects(
-		verifyReviewEdits(original, await g("rev-parse", "HEAD"), protectedEdits),
-		/pre-existing local edits/,
-	);
+	await g("commit", "-m", "add gitlink");
+	await verifyReviewEdits(original, await g("rev-parse", "HEAD"));
 });
-await test("submodule worktree edits are protected without blocking other paths", async (t) => {
+await test("dirty submodules only block validation if changed by review commits", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "pi review submodule edits "));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const source = join(dir, "source"),
@@ -481,21 +462,15 @@ await test("submodule worktree edits are protected without blocking other paths"
 		"Submodule work in progress\n",
 	);
 	const original = await scope(work, undefined);
-	const protectedEdits = await captureReviewEdits(original);
-	assert.deepEqual([...protectedEdits.paths], ["nested"]);
 	await writeFile(join(work, "fix"), "Isolated fix\n");
 	await g("add", "--", "fix");
 	await g("commit", "-m", "isolated fix");
-	await verifyReviewEdits(
-		original,
-		await g("rev-parse", "HEAD"),
-		protectedEdits,
-	);
+	await verifyReviewEdits(original, await g("rev-parse", "HEAD"));
 	await g("rm", "--cached", "nested");
 	await g("commit", "-m", "remove gitlink");
 	await assert.rejects(
-		verifyReviewEdits(original, await g("rev-parse", "HEAD"), protectedEdits),
-		/pre-existing local edits/,
+		verifyReviewEdits(original, await g("rev-parse", "HEAD")),
+		/differs from the committed state/,
 	);
 });
 await test("new branch review uses the fork and keeps the cached destination separate", async (t) => {

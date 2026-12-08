@@ -721,41 +721,12 @@ async function localChangePaths(root: string, signal?: AbortSignal) {
 			.map((row) => row.slice(3).replace(/\/$/, "")),
 	);
 }
-async function indexEntries(
-	root: string,
-	paths: ReadonlySet<string>,
-	signal?: AbortSignal,
-) {
-	if (!paths.size) return "";
-	const output = await localGit(root, ["ls-files", "--stage", "-z"], signal);
-	return output
-		.split("\0")
-		.filter((row) => row && paths.has(row.slice(row.indexOf("\t") + 1)))
-		.join("\0");
-}
-export async function captureReviewEdits(scope: Scope, signal?: AbortSignal) {
-	const paths = await localChangePaths(scope.root, signal);
-	return { paths, index: await indexEntries(scope.root, paths, signal) };
-}
-type ReviewEdits = Awaited<ReturnType<typeof captureReviewEdits>>;
-export async function verifyReviewIndex(
-	root: string,
-	protectedEdits: ReviewEdits,
-	signal?: AbortSignal,
-) {
-	check(
-		(await indexEntries(root, protectedEdits.paths, signal)) ===
-			protectedEdits.index,
-		"Review changed an index entry for a path with pre-existing local edits. Review cannot approve this push.",
-	);
-}
 export async function verifyReviewEdits(
 	before: Scope,
 	tip: string,
-	protectedEdits: ReviewEdits,
 	signal?: AbortSignal,
 ) {
-	// Inspect each outgoing commit: a revert does not remove a local file from history.
+	// Include paths from every review commit, even if a later commit reverts them.
 	const output = await localGit(
 		before.root,
 		[
@@ -769,16 +740,11 @@ export async function verifyReviewEdits(
 		signal,
 	);
 	const paths = output.split("\0").filter(Boolean);
-	check(
-		!paths.some((name) => protectedEdits.paths.has(name)),
-		"A review commit touches a path with pre-existing local edits. Review cannot approve this push.",
-	);
 	const dirty = await localChangePaths(before.root, signal);
 	check(
 		!paths.some((name) => dirty.has(name)),
 		"A path changed by review commits differs from the committed state. Commit the complete fix or cleanup before validation.",
 	);
-	await verifyReviewIndex(before.root, protectedEdits, signal);
 }
 const range = (base: string, tip: string) => (base ? `${base}..${tip}` : tip);
 
