@@ -133,7 +133,11 @@ for (const ps of [[0], [1], [2], [3], [3, 0, 2]])
 		const request = await r.w.step(
 			message("AUTHOR_RESPONSE", 1, { items: authorRows(ps, "accept") }),
 		);
-		assert.match(request, /smallest fix supported by the evidence/);
+		assert.match(request, /smallest in-scope fix supported by the evidence/);
+		assert.match(request, /Fix bugs and edge cases without asking/);
+		assert.match(request, /restores intended behavior/);
+		assert.match(request, /not by patch size or finding severity/);
+		assert.match(request, /Simplification suggestions are advisory/);
 		assert.match(request, /committed diff from headBeforeFix to HEAD/);
 		assert.match(request, /"headBeforeFix":"a"/);
 		assert.equal(r.w.phase, "remediate");
@@ -311,37 +315,115 @@ await test("dispute remains visible; still fix undisputed findings", async () =>
 	assert.doesNotMatch(r.transcript.snapshot(), /Revised finding/);
 	assert.doesNotMatch(r.snapshots[0][1], /"revision"/);
 });
-await test("a failed fix stays visible in the transcript", async () => {
+async function remediation(ps: number[]) {
 	const r = rig([
-		verdict([1]),
+		verdict(ps),
 		message("REVIEWER_RESPONSE", 1, {
-			items: rows([1], "decision", "confirm"),
+			items: rows(ps, "decision", "confirm"),
 		}),
 	]);
 	await r.w.step({});
-	await r.w.step(
-		message("AUTHOR_RESPONSE", 1, { items: authorRows([1], "accept") }),
+	const request = await r.w.step(
+		message("AUTHOR_RESPONSE", 1, { items: authorRows(ps, "accept") }),
 	);
-	await assert.rejects(
-		r.w.step(
+	return { ...r, request };
+}
+await test("scope-changing remedies require approval before editing", async () => {
+	const { request } = await remediation([1]);
+	assert.match(
+		request,
+		/adds functionality or substantially changes intended behavior, use ask_user/,
+	);
+	assert.match(request, /Explain the specific proposed behavior change/);
+	assert.match(request, /Wait for explicit approval before editing/);
+	assert.match(
+		request,
+		/a declined, missing, canceled, or ambiguous answer is not approval/,
+	);
+	assert.match(request, /Without approval, use an in-scope fix if possible/);
+	assert.match(request, /report the finding as unresolved \(status failed\)/);
+	assert.match(
+		request,
+		/submit FIX_RESULT and wait for the review to end before asking in chat/,
+	);
+	assert.match(
+		request,
+		/apply only the approved change, commit it, and start a fresh review/,
+	);
+});
+await test("an all-failed report accepts unchanged HEAD and stays visible", async () => {
+	const r = await remediation([1]);
+	const out = JSON.parse(
+		await r.w.step(
+			message("FIX_RESULT", 1, {
+				head: "a",
+				items: [{ id: "R1F1", status: "failed", evidence: "No in-scope fix" }],
+			}),
+		),
+	);
+	assert.equal(out.type, "REVIEW_FAILED");
+	assert.equal(out.payload.summary.fixed, 0);
+	assert.match(
+		r.transcript.snapshot(),
+		/Author · Round 1 fix report · a\nFix the return value · Fix failed\nRound 1 · Finding 1 · P1\nNo in-scope fix/,
+	);
+	assert.equal(r.w.phase, "failed");
+});
+await test("a mixed report counts validated fixes without continuing the review", async () => {
+	const r = await remediation([1, 2]);
+	r.commit();
+	const out = JSON.parse(
+		await r.w.step(
 			message("FIX_RESULT", 1, {
 				head: "b",
 				items: [
 					{
 						id: "R1F1",
-						status: "failed",
-						evidence: "Contract test still fails",
+						status: "fixed",
+						evidence: "Restored the required value",
 					},
+					{ id: "R1F2", status: "failed", evidence: "No in-scope fix" },
 				],
 			}),
 		),
-		/Failed remediation/,
 	);
-	assert.match(
-		r.transcript.snapshot(),
-		/Author · Round 1 fix report · b\nFix the return value · Fix failed\nRound 1 · Finding 1 · P1\nContract test still fails/,
+	assert.equal(out.type, "REVIEW_FAILED");
+	assert.equal(out.payload.summary.fixed, 1);
+	assert.deepEqual(
+		r.w.current.map((f) => f.fix),
+		["fixed", "failed"],
 	);
-	assert.notEqual(r.w.phase, "complete");
+	assert.equal(r.w.phase, "failed");
+	assert.equal(r.w.round, 1);
+	assert.deepEqual(r.purposes, ["correctness"]);
+	assert.match(r.transcript.snapshot(), /Failed remediation[\s\S]+1 fixed/);
+});
+await test("HEAD validation applies even if some or all findings are unresolved", async () => {
+	for (const { status, head, error } of [
+		{ status: "failed", head: "b", error: /HEAD does not match/ },
+		{ status: "fixed", head: "b", error: /HEAD does not match/ },
+		{ status: "fixed", head: "a", error: /must identify a new commit/ },
+	]) {
+		const r = await remediation([1, 2]);
+		await assert.rejects(
+			r.w.step(
+				message("FIX_RESULT", 1, {
+					head,
+					items: [
+						{
+							id: "R1F1",
+							status,
+							evidence: "Reported status for first finding",
+						},
+						{ id: "R1F2", status: "failed", evidence: "No in-scope fix" },
+					],
+				}),
+			),
+			error,
+		);
+		assert.equal(r.w.summary().fixed, 0);
+		assert.doesNotMatch(r.transcript.snapshot(), /fix report/);
+	}
 });
 await test("final round needs a new committed fix, not a test result", async () => {
 	for (const state of ["missing", "mismatched", "committed"]) {
@@ -370,7 +452,12 @@ await test("final round needs a new committed fix, not a test result", async () 
 			await p;
 			assert.match(r.w.stopReason, /not had another/);
 		} else {
-			await assert.rejects(p, /new commit at the current review tip/);
+			await assert.rejects(
+				p,
+				state === "missing"
+					? /must identify a new commit/
+					: /HEAD does not match/,
+			);
 		}
 		assert.equal(r.w.phase === "complete", state === "committed");
 	}

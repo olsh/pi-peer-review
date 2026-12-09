@@ -272,22 +272,26 @@ export class Workflow {
 				return this.repair(e);
 			}
 			this.invalid = 0;
-			this.host.note({ type: "fixes", round: this.round, report });
 			const scope = await this.host.snapshot("fix");
+			check(
+				report.head === scope.tip,
+				"Fix report HEAD does not match the current review tip",
+			);
+			check(
+				!report.items.some((f) => f.status === "fixed") ||
+					scope.tip !== this.scope?.tip,
+				"Fix report must identify a new commit when reporting a finding fixed",
+			);
 			for (const row of report.items) {
 				const f = confirmed.find((f) => f.id === row.id);
-				if (f && row.status === "failed") f.fix = "failed";
+				if (f) f.fix = row.status;
 			}
-			check(
-				report.items.every((f) => f.status === "fixed"),
-				"Failed remediation: not all confirmed findings were fixed",
-			);
-			check(
-				report.head === scope.tip && scope.tip !== this.scope?.tip,
-				"Fix report must identify a new commit at the current review tip",
-			);
-			for (const f of confirmed) f.fix = "fixed";
+			this.host.note({ type: "fixes", round: this.round, report });
 			this.scope = scope;
+			if (report.items.some((f) => f.status === "failed"))
+				return this.fail(
+					"Failed remediation: not all confirmed findings were fixed",
+				);
 			return this.done();
 		}
 		let args: ReturnType<typeof author>;
@@ -330,6 +334,7 @@ export class Workflow {
 		const todo = this.current.filter((f) => f.state === "confirmed");
 		if (!todo.length) return this.done();
 		const before = await this.host.snapshot("before-fix");
+		this.scope = before;
 		this.phase = "remediate";
 		this.host.note({
 			type: "status",
@@ -342,7 +347,15 @@ export class Workflow {
 					headBeforeFix: before.tip,
 					items: todo,
 					debate: answer,
-					task: `Fix every confirmed defect, regardless of priority. Use the smallest fix supported by the evidence; confirming a defect does not endorse the reviewer's proposed remedy or speculative extensions. Commit only the fixes as new commits (no amend/rebase); leave unrelated local edits and staged changes alone. Do not push. Make all edits and commits in the specified checkout. Before reporting a finding fixed, inspect the committed diff from headBeforeFix to HEAD and cite what the commit changes to address it. Do not count staged or unstaged edits as evidence. Then call peer_review_exchange with reply={version:1,type:"FIX_RESULT",round:${this.round},payload:{items:[{id,status:"fixed"|"failed",evidence:"..."}],head:"<full commit at HEAD>"}}.`,
+					task: [
+						"Address every confirmed defect, regardless of priority. Prefer the smallest in-scope fix supported by the evidence; confirming a defect does not endorse the reviewer's proposed remedy or speculative extensions.",
+						"Fix bugs and edge cases without asking when the fix restores intended behavior. Judge scope by what the change does, not by patch size or finding severity. Simplification suggestions are advisory, not remediation tasks.",
+						"Before making a fix that adds functionality or substantially changes intended behavior, use ask_user if available in the primary session. Explain the specific proposed behavior change and why it would address the finding. Wait for explicit approval before editing; a declined, missing, canceled, or ambiguous answer is not approval.",
+						"Without approval, use an in-scope fix if possible. Otherwise report the finding as unresolved (status failed), explaining what would change and why it was not applied. Still fix and report other confirmed findings that can be addressed. Submit FIX_RESULT to close the review without a push handoff; do not retry the push.",
+						"If ask_user was unavailable and no in-scope fix existed, submit FIX_RESULT and wait for the review to end before asking in chat whether to make the specific change. Do not ask again if the user already declined. If the user later explicitly approves, apply only the approved change, commit it, and start a fresh review; do not resume the failed review.",
+						"Commit only the fixes as new commits (no amend/rebase); leave unrelated local edits and staged changes alone. Do not push. Make all edits and commits in the specified checkout. Before reporting a finding fixed, inspect the committed diff from headBeforeFix to HEAD and cite what the commit changes to address it. Do not count staged or unstaged edits as evidence.",
+						`Then call peer_review_exchange with reply={version:1,type:"FIX_RESULT",round:${this.round},payload:{items:[{id,status:"fixed"|"failed",evidence:"..."}],head:"<full commit at HEAD>"}}.`,
+					].join(" "),
 				}),
 			),
 		);

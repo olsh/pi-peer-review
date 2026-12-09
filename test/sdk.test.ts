@@ -276,11 +276,25 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 	const settingsManager = SettingsManager.inMemory({
 		retry: { enabled: false },
 	});
+	let settleTrace: string[] | undefined;
 	const loader = new DefaultResourceLoader({
 		cwd: work,
 		agentDir: home,
 		settingsManager,
-		extensionFactories: [extension, createMcpExtension()],
+		extensionFactories: [
+			extension,
+			createMcpExtension(),
+			(pi) => {
+				pi.on("agent_before_settle", (e) => {
+					settleTrace?.push(
+						`before: ${e.outcome}, ${e.continue}, ${e.entries.length}`,
+					);
+				});
+				pi.on("agent_settled", (e) => {
+					settleTrace?.push(`settled: aborted=${e.aborted}`);
+				});
+			},
+		],
 	});
 	await loader.reload();
 	const { session } = await createAgentSession({
@@ -1197,6 +1211,110 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		assert.match(
 			JSON.stringify(session.messages.at(-1)),
 			/Cancelled before handoff/,
+		);
+
+		await t.test(
+			"chat fallback settles without continuing or handing off the push",
+			async () => {
+				const head = await g("rev-parse", "HEAD");
+				const beforeStatus = await g("status", "--porcelain");
+				const beforeNotices = notifications.length;
+				const blocked =
+					"No in-scope fix; a new configuration override needs approval and ask_user is unavailable.";
+				const question =
+					"Review stopped with one unresolved finding. Should I add a configuration override?";
+				peer.setResponses([
+					verdict({
+						...body,
+						body: "The fixed value cannot serve callers that need another default.",
+					}),
+					reply(
+						JSON.stringify(
+							message("REVIEWER_RESPONSE", 1, {
+								items: [
+									{
+										id,
+										decision: "confirm",
+										evidence: "All callers share a single fixed value.",
+									},
+								],
+							}),
+						),
+					),
+				]);
+				const responses: Parameters<typeof primary.setResponses>[0] = [
+					call("bash", {
+						command: "git push origin HEAD:refs/heads/scope-approval",
+					}),
+					exchange({}),
+					exchange(
+						message("AUTHOR_RESPONSE", 1, {
+							items: [
+								{
+									id,
+									decision: "accept",
+									evidence: {
+										checked: "Compared value:1 with the caller requirements.",
+										establishes:
+											"Supporting the other default requires new configuration behavior.",
+										question: null,
+									},
+								},
+							],
+						}),
+					),
+					(ctx) => {
+						assert.doesNotMatch(JSON.stringify(ctx), /"name":"ask_user"/);
+						assert.match(
+							JSON.stringify(ctx.messages.at(-1)),
+							/submit FIX_RESULT and wait for the review to end before asking in chat/,
+						);
+						return exchange(
+							message("FIX_RESULT", 1, {
+								head,
+								items: [{ id, status: "failed", evidence: blocked }],
+							}),
+						);
+					},
+					(ctx) => {
+						const result = JSON.stringify(ctx.messages.at(-1));
+						assert.match(result, /REVIEW_FAILED.*Failed remediation/);
+						assert.doesNotMatch(result, /may now run the original git push/);
+						return reply(question);
+					},
+				];
+				primary.setResponses(responses);
+				const beforePrimary = primary.state.callCount;
+				const beforePeer = peer.state.callCount;
+				const trace: string[] = [];
+				settleTrace = trace;
+				try {
+					await session.prompt("Review and push without expanding scope");
+				} finally {
+					settleTrace = undefined;
+				}
+				assert.deepEqual(trace, [
+					"before: completed, false, 0",
+					"settled: aborted=false",
+				]);
+				assert.equal(primary.state.callCount, beforePrimary + responses.length);
+				assert.equal(peer.state.callCount, beforePeer + 2);
+				assert.ok(JSON.stringify(session.messages.at(-1)).includes(question));
+				assert.match(
+					notifications.at(-1) ?? "",
+					/Peer review failed · Failed remediation/,
+				);
+				assert.doesNotMatch(
+					notifications.slice(beforeNotices).join("\n"),
+					/may now run the original git push/,
+				);
+				assert.equal(
+					await git(remote, ["branch", "--list", "scope-approval"]),
+					"",
+				);
+				assert.equal(await g("rev-parse", "HEAD"), head);
+				assert.equal(await g("status", "--porcelain"), beforeStatus);
+			},
 		);
 
 		// Advisory suggestions do not delay the handoff or include staged edits.
