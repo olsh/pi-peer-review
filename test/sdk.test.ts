@@ -779,7 +779,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		assert.equal(await g("status", "--porcelain"), status);
 		assert.equal(await g("show", ":value"), "STAGED_ONLY");
 
-		// A full patch over the old fixed limit fits the wide reviewer's context.
+		// Only the provider decides whether the complete request fits.
 		const large = `FIRST_LARGE_PATCH_LINE\n${"test fixture line\n".repeat(15000)}LAST_LARGE_PATCH_LINE\n`;
 		assert.ok(large.length > 240_000);
 		await writeFile(join(work, "large.txt"), large);
@@ -808,20 +808,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 			await session.prompt("Review and push the large fixture");
 		};
 		await configure("small");
-		peer.setResponses([]);
 		const callsBefore = peer.state.callCount;
-		await promptPush();
-		assert.equal(peer.state.callCount, callsBefore);
-		assert.match(
-			notifications.at(-1) ?? "",
-			/estimated \d+ input tokens; 16000-token context window/,
-		);
-		assert.equal(
-			await git(remote, ["rev-parse", "refs/heads/reviewed"]),
-			beforeLargePush,
-		);
-
-		await configure("test");
 		peer.setResponses([
 			reply("", {
 				stopReason: "error",
@@ -833,6 +820,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 			notifications.at(-1) ?? "",
 			/provider reported a context overflow/,
 		);
+		assert.equal(peer.state.callCount, callsBefore + 1);
 		assert.equal(
 			await git(remote, ["rev-parse", "refs/heads/reviewed"]),
 			beforeLargePush,
@@ -852,6 +840,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 			await git(remote, ["rev-parse", "refs/heads/reviewed"]),
 			largeTip,
 		);
+		await configure("test");
 
 		await git(remote, ["symbolic-ref", "HEAD", "refs/heads/reviewed"]);
 		await g("remote", "set-head", "origin", "-a");
