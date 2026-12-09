@@ -348,7 +348,15 @@ await test("scope-changing remedies require approval before editing", async () =
 	);
 	assert.match(
 		request,
-		/apply only the approved change, commit it, and start a fresh review/,
+		/apply only the approved change, commit it, and start a fresh review of the original checkout and scope/,
+	);
+	assert.match(
+		request,
+		/use the original standalone push to trigger that review for the same checkout and destination\. Wait for the new handoff before publishing/,
+	);
+	assert.match(
+		request,
+		/use manual review only if it can cover the original scope/,
 	);
 });
 await test("an all-failed report accepts unchanged HEAD and stays visible", async () => {
