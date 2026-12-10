@@ -148,43 +148,46 @@ export function intercept(
 	};
 }
 
-// Accept broader option values for detection than for approval. Never apply
-// command-supplied config overrides: they may change what Git would publish.
-const gitPrefix = new RegExp(String.raw`^${gitWord}[ \t]+`, "i");
-const gitValueOption =
-	/(?:"(-[Cc]|--config-env)"|'(-[Cc]|--config-env)'|(-[Cc]|--config-env))[ \t]+/y;
-const inlineConfigOption = /["']?--config-env=/y;
-const pushPrefix = new RegExp(String.raw`${pushWord}(?=$|[\s<>])`, "iy");
+// Known global options are skipped for detection only, not approval.
+const gitGlobalFlags = new Set([
+	"-p",
+	"-P",
+	"--paginate",
+	"--no-pager",
+	"--no-replace-objects",
+	"--no-lazy-fetch",
+	"--no-optional-locks",
+	"--no-advice",
+	"--bare",
+	"--literal-pathspecs",
+	"--glob-pathspecs",
+	"--noglob-pathspecs",
+	"--icase-pathspecs",
+]);
+const gitGlobalValueFlags = new Set([
+	"-C",
+	"-c",
+	"--config-env",
+	"--git-dir",
+	"--work-tree",
+	"--namespace",
+	"--attr-source",
+]);
 function directPush(code: string, shell: Shell) {
-	const prefix = gitPrefix.exec(code)?.[0];
-	if (!prefix) return;
-	const bash = shell === "bash";
-	const escapeChar = bash ? "\\" : "`";
-	let i = prefix.length;
+	const [exe, ...args] = shellCommandWords(code, shell);
+	if (!/^git(?:\.exe)?$/i.test(unquoteWord(exe ?? "", shell))) return;
 	let config = false;
-	while (true) {
-		gitValueOption.lastIndex = inlineConfigOption.lastIndex = i;
-		const option = gitValueOption.exec(code);
-		if (!option && !inlineConfigOption.test(code)) break;
-		config ||= (option?.[1] ?? option?.[2] ?? option?.[3]) !== "-C";
-		let quote: string | undefined;
-		const start = option ? gitValueOption.lastIndex : i;
-		for (i = start; i < code.length; i++) {
-			const char = code[i];
-			if (char === escapeChar && quote !== "'") i++;
-			else if (quote) {
-				if (char === quote) {
-					if (!bash && quote === "'" && code[i + 1] === quote) i++;
-					else quote = undefined;
-				}
-			} else if (char === '"' || char === "'") quote = char;
-			else if (/\s/.test(char)) break;
-		}
-		if (quote || i === start || !/[ \t]/.test(code[i] ?? "")) return;
-		while (code[i] === " " || code[i] === "\t") i++;
+	for (let i = 0; i < args.length; i++) {
+		const arg = unquoteWord(args[i], shell);
+		if (arg === "push") return config ? "config-override" : "plain";
+		if (gitGlobalFlags.has(arg)) continue;
+		const equals = arg.indexOf("=");
+		const flag = equals < 0 ? arg : arg.slice(0, equals);
+		if (!gitGlobalValueFlags.has(flag)) return;
+		if (equals < 0 && ++i === args.length) return;
+		if (equals >= 0 && (flag === "-C" || flag === "-c")) return;
+		config ||= flag === "-c" || flag === "--config-env";
 	}
-	pushPrefix.lastIndex = i;
-	if (pushPrefix.test(code)) return config ? "config-override" : "plain";
 }
 
 const bashQuoted = /'[^']*'|"(?:\\[\s\S]|[^"\\])*"/.source;
@@ -305,7 +308,10 @@ const shellWords = {
 	),
 };
 
-function ghCommandWords(code: string, shell: Shell) {
+const unquoteWord = (word: string, shell: Shell) =>
+	quotedWord[shell].test(word) ? word.slice(1, -1) : word;
+
+function shellCommandWords(code: string, shell: Shell) {
 	const words: string[] = [];
 	let redirectTarget = false;
 	for (const [word, redirect] of code.matchAll(shellWords[shell])) {
@@ -325,11 +331,10 @@ function ghCommandWords(code: string, shell: Shell) {
 
 /** Recognize literal GitHub CLI create-and-push commands without invoking gh. */
 export function hasGhRepoCreatePush(command: string, shell: Shell) {
-	const unquote = (word: string) =>
-		quotedWord[shell].test(word) ? word.slice(1, -1) : word;
+	const unquote = (word: string) => unquoteWord(word, shell);
 	return someShellCommand(command, shell, (code) => {
 		if (!code.includes("--push") || !/\bgh\b/i.test(code)) return false;
-		const [exe, group, action, ...args] = ghCommandWords(code, shell);
+		const [exe, group, action, ...args] = shellCommandWords(code, shell);
 		if (
 			!exe ||
 			!/^(?:.*[/\\])?gh(?:\.exe)?$/i.test(unquote(exe)) ||

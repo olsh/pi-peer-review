@@ -213,7 +213,7 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 				"bash",
 			],
 			[
-				`git commit --allow-empty -m "Config override fixture"; git -C "${relativeB}" --config-env=core.foo=PATH ${push}`,
+				`git commit --allow-empty -m "Config override fixture"; git --no-pager -C “${relativeB}” -c “core.foo=with spaces” ${push}`,
 				"powershell",
 			],
 		]) {

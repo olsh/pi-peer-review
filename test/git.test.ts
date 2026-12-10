@@ -729,6 +729,9 @@ await test("direct pushes with Git config overrides require a plain retry", () =
 			"git --config-env core.foo=VALUE push",
 			'git "--config-env=core.foo=VALUE" push',
 			"git --config-env=core.foo=VALUE push",
+			"git --no-pager -c core.foo=bar push",
+			"git --git-dir=checkout/.git --no-lazy-fetch --config-env=core.foo=VALUE push",
+			"git -c core.foo=bar --work-tree checkout push",
 			"git status; git -C repo -c safe.directory=C:/repo push && echo done",
 		]) {
 			assert.equal(intercept(command, shell), "unsupported", command);
@@ -736,6 +739,8 @@ await test("direct pushes with Git config overrides require a plain retry", () =
 		}
 		for (const command of [
 			"git -c core.foo=bar status",
+			"git --no-pager -c core.foo=bar --git-dir push status",
+			"git --version -c core.foo=bar push",
 			"git -c push status",
 			"git -c core.foo=push status; git diff",
 			"git --config-env core.foo=PUSH status; git diff",
@@ -751,6 +756,21 @@ await test("direct pushes with Git config overrides require a plain retry", () =
 	assert.equal(
 		blockedPushKind("git -c core.foo=bar status; git push", "bash"),
 		"compound",
+	);
+	assert.equal(
+		blockedPushKind(
+			'VALUE="fixture push" git --config-env=core.foo=VALUE push',
+			"bash",
+		),
+		"config-override",
+	);
+	assert.equal(
+		blockedPushKind("VALUE=git echo --config-env=core.foo=VALUE push", "bash"),
+		undefined,
+	);
+	assert.equal(
+		blockedPushKind("git -c “safe.directory=C:/repo B” push", "powershell"),
+		"config-override",
 	);
 	assert.equal(
 		blockedPushKind(
