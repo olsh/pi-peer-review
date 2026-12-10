@@ -7,13 +7,13 @@ import {
 import { Type } from "typebox";
 import { defaults, load, modelFor, type TranscriptLogLevel } from "./config.ts";
 import {
+	blockedPushKind,
 	branchCheckout,
 	checkoutKey,
 	checkoutRoot,
 	diff,
 	localGit as git,
 	gitOperationInProgress,
-	hasCompoundPush,
 	hasGhRepoCreatePush,
 	intercept,
 	lock,
@@ -422,14 +422,14 @@ export default function extension(pi: ExtensionAPI) {
 			typeof command !== "string"
 		)
 			return;
-		const intent = hasGhRepoCreatePush(command, e.toolName)
+		const detected = hasGhRepoCreatePush(command, e.toolName)
 			? "gh-create-push"
 			: intercept(command, e.toolName);
-		if (
-			!intent ||
-			(intent === "unsupported" && !hasCompoundPush(command, e.toolName))
-		)
-			return;
+		const intent =
+			detected === "unsupported"
+				? blockedPushKind(command, e.toolName)
+				: detected;
+		if (!intent) return;
 		if (preflight)
 			return { block: true, reason: "Already checking the scope of a push" };
 		const checking = new AbortController();
@@ -449,7 +449,13 @@ export default function extension(pi: ExtensionAPI) {
 					reason:
 						"GitHub repository creation with --push blocked before any commands ran. Create the repository without --push, then run a standalone git push to start peer review.",
 				};
-			if (intent === "unsupported")
+			if (intent === "config-override")
+				return {
+					block: true,
+					reason:
+						"Push with a Git config override (-c or --config-env) blocked before any commands ran. Run other commands separately and retry with a standalone git push without overrides. If Git reports dubious ownership, ask the operator to verify the checkout and, if trusted, configure safe.directory for its exact path (not a wildcard).",
+				};
+			if (intent === "compound")
 				return {
 					block: true,
 					reason:

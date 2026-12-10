@@ -148,22 +148,27 @@ export function intercept(
 	};
 }
 
-// Accept a broader directory token for detection than for approval. For example,
-// a compound command using a variable or escaped spaces must not execute either.
+// Accept broader option values for detection than for approval. Never apply
+// command-supplied config overrides: they may change what Git would publish.
 const gitPrefix = new RegExp(String.raw`^${gitWord}[ \t]+`, "i");
-const directoryOption = new RegExp(String.raw`${cOption}[ \t]+`, "iy");
+const gitValueOption =
+	/(?:"(-[Cc]|--config-env)"|'(-[Cc]|--config-env)'|(-[Cc]|--config-env))[ \t]+/y;
+const inlineConfigOption = /["']?--config-env=/y;
 const pushPrefix = new RegExp(String.raw`${pushWord}(?=$|[\s<>])`, "iy");
 function directPush(code: string, shell: Shell) {
 	const prefix = gitPrefix.exec(code)?.[0];
-	if (!prefix) return false;
+	if (!prefix) return;
 	const bash = shell === "bash";
 	const escapeChar = bash ? "\\" : "`";
 	let i = prefix.length;
+	let config = false;
 	while (true) {
-		directoryOption.lastIndex = i;
-		if (!directoryOption.test(code)) break;
+		gitValueOption.lastIndex = inlineConfigOption.lastIndex = i;
+		const option = gitValueOption.exec(code);
+		if (!option && !inlineConfigOption.test(code)) break;
+		config ||= (option?.[1] ?? option?.[2] ?? option?.[3]) !== "-C";
 		let quote: string | undefined;
-		const start = directoryOption.lastIndex;
+		const start = option ? gitValueOption.lastIndex : i;
 		for (i = start; i < code.length; i++) {
 			const char = code[i];
 			if (char === escapeChar && quote !== "'") i++;
@@ -175,11 +180,11 @@ function directPush(code: string, shell: Shell) {
 			} else if (char === '"' || char === "'") quote = char;
 			else if (/\s/.test(char)) break;
 		}
-		if (quote || i === start || !/[ \t]/.test(code[i] ?? "")) return false;
+		if (quote || i === start || !/[ \t]/.test(code[i] ?? "")) return;
 		while (code[i] === " " || code[i] === "\t") i++;
 	}
 	pushPrefix.lastIndex = i;
-	return pushPrefix.test(code);
+	if (pushPrefix.test(code)) return config ? "config-override" : "plain";
 }
 
 const bashQuoted = /'[^']*'|"(?:\\[\s\S]|[^"\\])*"/.source;
@@ -253,14 +258,17 @@ function someShellCommand(
 	return visit(fragment(text.length));
 }
 
-export function hasCompoundPush(command: string, shell: Shell) {
+export function blockedPushKind(command: string, shell: Shell) {
 	let commands = 0;
-	let push = false;
-	return someShellCommand(command, shell, (code) => {
+	let plainPush = false;
+	const configOverride = someShellCommand(command, shell, (code) => {
 		commands++;
-		push ||= directPush(code, shell);
-		return commands > 1 && push;
+		const kind = directPush(code, shell);
+		plainPush ||= kind === "plain";
+		return kind === "config-override";
 	});
+	if (configOverride) return "config-override";
+	if (commands > 1 && plainPush) return "compound";
 }
 
 // These options consume the next token even if it looks like a flag.

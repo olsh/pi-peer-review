@@ -207,6 +207,33 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 				/Compound blocked\./,
 			);
 		}
+		for (const [cmd, shell] of [
+			[
+				`git -c "safe.directory=${a.work.replaceAll("\\", "/")}" ${push}`,
+				"bash",
+			],
+			[
+				`git commit --allow-empty -m "Config override fixture"; git -C "${relativeB}" --config-env=core.foo=PATH ${push}`,
+				"powershell",
+			],
+		]) {
+			primary.setResponses([
+				runShell(cmd, shell),
+				(ctx) => {
+					assert.match(
+						last(ctx),
+						/Git config override.*blocked before any commands ran.*standalone git push.*ask the operator.*safe.directory/,
+					);
+					return reply("Config override blocked.");
+				},
+			]);
+			await session.prompt("Test that a config override push is blocked");
+			assert.match(
+				JSON.stringify(session.messages.at(-1)),
+				/Config override blocked\./,
+			);
+		}
+		assert.equal(await a.tip(), originalA);
 		assert.equal(await a.r("branch", "--list"), "");
 		assert.equal(await b.r("branch", "--list"), "");
 		assert.equal(peer.state.callCount, 0);

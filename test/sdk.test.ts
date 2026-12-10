@@ -1473,7 +1473,10 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 			call("bash", { command: `${ghStub}${ghPublish}` }),
 			(ctx) => {
 				assert.match(JSON.stringify(ctx.messages.at(-1)), /gh_fixture_ran/);
-				return disabledPush;
+				return call("bash", {
+					command:
+						"git -c core.foo=fixture push origin HEAD:refs/heads/disabled",
+				});
 			},
 			reply("Pushed while review was disabled."),
 		]);

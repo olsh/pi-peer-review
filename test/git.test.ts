@@ -18,7 +18,7 @@ import {
 	pushTarget,
 	pushTargetKey,
 	same,
-	hasCompoundPush,
+	blockedPushKind,
 	hasGhRepoCreatePush,
 	intercept,
 	type Intent,
@@ -682,7 +682,7 @@ await test("direct compound pushes are distinguished from literal text and stand
 		"node <<'JS'; git push origin main\nexample\nJS",
 		"node <<-'JS'\n\tdata\n\tJS\ngit push origin main",
 	])
-		assert.equal(hasCompoundPush(command, "bash"), true, command);
+		assert.equal(blockedPushKind(command, "bash"), "compound", command);
 	for (const command of [
 		"git push origin main",
 		'git -C "repo B;echo" push',
@@ -699,7 +699,7 @@ await test("direct compound pushes are distinguished from literal text and stand
 		"printf text <<'END.TEXT'\ngit push origin main\nEND.TEXT",
 		'printf text <<"END TEXT"\ngit push origin main\nEND TEXT',
 	])
-		assert.equal(hasCompoundPush(command, "bash"), false, command);
+		assert.equal(blockedPushKind(command, "bash"), undefined, command);
 	for (const command of [
 		"git status\r\n& 'git.exe' push origin main",
 		"git status && `\r\ngit push origin main",
@@ -709,7 +709,7 @@ await test("direct compound pushes are distinguished from literal text and stand
 		"git status; & 'git.exe' -C 'repo B' push",
 		`git -C '${"''".repeat(128)}repo' status; git push`,
 	])
-		assert.equal(hasCompoundPush(command, "powershell"), true, command);
+		assert.equal(blockedPushKind(command, "powershell"), "compound", command);
 	for (const command of [
 		"& 'git.exe' push --dry-run origin main",
 		"git -C 'repo B;echo' push",
@@ -717,7 +717,48 @@ await test("direct compound pushes are distinguished from literal text and stand
 		"Write-Output @'\ngit push origin main\n'@",
 		"git status\n<#\ngit push origin main\n#>\ngit diff",
 	])
-		assert.equal(hasCompoundPush(command, "powershell"), false, command);
+		assert.equal(blockedPushKind(command, "powershell"), undefined, command);
+});
+
+await test("direct pushes with Git config overrides require a plain retry", () => {
+	for (const shell of ["bash", "powershell"] as const) {
+		for (const command of [
+			"git -c safe.directory=C:/repo push -u origin topic",
+			'git -c "safe.directory=C:/repo B" -C "C:/repo B" push',
+			'git -C "repo B" "-c" "core.foo=a; b" -c core.bar=b "push"',
+			"git --config-env core.foo=VALUE push",
+			'git "--config-env=core.foo=VALUE" push',
+			"git --config-env=core.foo=VALUE push",
+			"git status; git -C repo -c safe.directory=C:/repo push && echo done",
+		]) {
+			assert.equal(intercept(command, shell), "unsupported", command);
+			assert.equal(blockedPushKind(command, shell), "config-override", command);
+		}
+		for (const command of [
+			"git -c core.foo=bar status",
+			"git -c push status",
+			"git -c core.foo=push status; git diff",
+			"git --config-env core.foo=PUSH status; git diff",
+			"echo 'git -c core.foo=bar push'",
+			"git status # ; git -c core.foo=bar push",
+		])
+			assert.equal(blockedPushKind(command, shell), undefined, command);
+	}
+	assert.equal(
+		blockedPushKind("git -c safe.directory=/tmp/repo\\ B push", "bash"),
+		"config-override",
+	);
+	assert.equal(
+		blockedPushKind("git -c core.foo=bar status; git push", "bash"),
+		"compound",
+	);
+	assert.equal(
+		blockedPushKind(
+			"& 'git.exe' -c 'core.foo=it''s a test' push",
+			"powershell",
+		),
+		"config-override",
+	);
 });
 
 await test("GitHub CLI create-and-push is recognized at shell command boundaries", () => {
