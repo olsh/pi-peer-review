@@ -823,18 +823,37 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		};
 		await configure("small");
 		const callsBefore = peer.state.callCount;
-		peer.setResponses([
-			reply("", {
-				stopReason: "error",
-				errorMessage: "Input exceeds the context window",
-			}),
-		]);
+		const overflow = reply("", {
+			stopReason: "error",
+			errorMessage: "Input exceeds the context window",
+		});
+		const overflowEstimate = () => {
+			const notice = notifications.at(-1) ?? "";
+			assert.match(
+				notice,
+				/provider reported a context overflow for reviewer\/small/,
+			);
+			const match =
+				/Estimated input: ~([\d,]+) tokens; Pi model context window: 16,000 tokens \(estimated ~([\d,]+) tokens over\)/.exec(
+					notice,
+				);
+			assert.ok(match, notice);
+			const estimate = Number(match[1].replaceAll(",", ""));
+			assert.equal(Number(match[2].replaceAll(",", "")), estimate - 16_000);
+			return estimate;
+		};
+		peer.setResponses([overflow]);
 		await promptPush();
-		assert.match(
-			notifications.at(-1) ?? "",
-			/provider reported a context overflow/,
-		);
+		const firstEstimate = overflowEstimate();
 		assert.equal(peer.state.callCount, callsBefore + 1);
+
+		peer.setResponses([call("history", { commit: largeTip }), overflow]);
+		await promptPush();
+		assert.ok(
+			overflowEstimate() > firstEstimate + 50_000,
+			"the failing request now includes the tool result",
+		);
+		assert.equal(peer.state.callCount, callsBefore + 3);
 		assert.equal(
 			await git(remote, ["rev-parse", "refs/heads/reviewed"]),
 			beforeLargePush,
