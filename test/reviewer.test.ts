@@ -10,9 +10,8 @@ import { reviewer } from "../src/reviewer.ts";
 
 await test("correctness has no local deadline; simplification keeps its advisory deadline", async (t) => {
 	const expiry = new DOMException("Test deadline expired", "TimeoutError");
-	const timeout = t.mock.method(AbortSignal, "timeout", () =>
-		AbortSignal.abort(expiry),
-	);
+	let deadline = AbortSignal.abort(expiry);
+	const timeout = t.mock.method(AbortSignal, "timeout", () => deadline);
 	const peer = createFauxCore({});
 	const model = peer.getModel();
 	const ctx = {
@@ -59,8 +58,15 @@ await test("correctness has no local deadline; simplification keeps its advisory
 	assert.equal(timeout.mock.callCount(), 0);
 
 	await assert.rejects(start("simplification").ask("Suggest"), expiry);
+	const validationDeadline = new AbortController();
+	deadline = validationDeadline.signal;
+	const advisory = start("simplification");
+	peer.setResponses([fauxAssistantMessage("advisory completed")]);
+	assert.equal(await advisory.ask("Suggest again"), "advisory completed");
+	validationDeadline.abort(expiry);
+	await assert.rejects(advisory.patchForFile("value"), expiry);
 	assert.deepEqual(
 		timeout.mock.calls.map((call) => call.arguments),
-		[[120_000]],
+		[[120_000], [120_000]],
 	);
 });

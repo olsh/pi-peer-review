@@ -832,6 +832,38 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 			await session.prompt("Review and push the large fixture");
 		};
 		await configure("small");
+		// Git evidence failure must stop handoff even if the model answers cleanly.
+		const blob = await g("rev-parse", "HEAD:large.txt");
+		const blobPath = join(
+			work,
+			".git",
+			"objects",
+			blob.slice(0, 2),
+			blob.slice(2),
+		);
+		const heldBlob = join(dir, "held-blob");
+		await fs.rename(blobPath, heldBlob);
+		try {
+			peer.setResponses([
+				call("review_diff", { path: "large.txt" }),
+				(ctx) => {
+					const evidence = ctx.messages.at(-1);
+					assert.ok(evidence?.role === "toolResult" && evidence.isError);
+					return verdict();
+				},
+			]);
+			await promptPush();
+			assert.match(
+				notifications.at(-1) ?? "",
+				/could not obtain requested Git evidence/,
+			);
+			assert.equal(
+				await git(remote, ["rev-parse", "refs/heads/reviewed"]),
+				beforeLargePush,
+			);
+		} finally {
+			await fs.rename(heldBlob, blobPath);
+		}
 		const callsBefore = peer.state.callCount;
 		const overflow = reply("", {
 			stopReason: "error",

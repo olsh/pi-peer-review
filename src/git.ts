@@ -4,6 +4,7 @@ import { lstat, mkdir, rmdir, realpath, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
+import { gitPathSelector } from "./git-path.ts";
 import { check } from "./protocol.ts";
 const exec = promisify(execFile);
 export async function git(
@@ -32,7 +33,7 @@ export async function git(
 	} catch (e) {
 		if (absent && (e as { code: unknown }).code === 1) return "";
 		throw new Error(
-			`Git ${args[0] === "--bare" ? args[1] : args[0]} failed (cancelled, missing object, permissions, size limit, or changed refs); inspect repository privately`,
+			`Git ${args[0] === "--bare" ? args[3] : args[0]} failed (cancelled, missing object, permissions, size limit, or changed refs); inspect repository privately`,
 		);
 	}
 }
@@ -736,6 +737,8 @@ export async function committedGit(
 		dir,
 		[
 			"--bare",
+			"-c",
+			"core.quotePath=true",
 			command,
 			"--no-ext-diff",
 			"--no-textconv",
@@ -757,20 +760,13 @@ const committedDiff = (
 	s: Scope,
 	options: string[],
 	signal?: AbortSignal,
-	paths: string[] = [],
+	pathspecs: string[] = [],
 ) =>
 	committedGit(
 		s.root,
 		s.tip,
 		"diff",
-		[
-			"--submodule=short",
-			...options,
-			s.base,
-			s.tip,
-			"--",
-			...paths.map((path) => `:(top,literal)${path}`),
-		],
+		["--submodule=short", ...options, s.base, s.tip, "--", ...pathspecs],
 		signal,
 	);
 
@@ -794,6 +790,8 @@ export interface ChangedFile {
 	status: string;
 	path: string;
 	from?: string;
+	quotedPath: string;
+	quotedFrom?: string;
 }
 export async function changedFiles(
 	s: Scope,
@@ -801,35 +799,77 @@ export async function changedFiles(
 ): Promise<ChangedFile[]> {
 	const output = await committedDiff(
 		s,
-		["--name-status", "-z", "--find-renames"],
+		["--name-status", "--find-renames"],
 		signal,
 	);
 	if (!output) return [];
-	const fields = output.split("\0");
-	const files: ChangedFile[] = [];
-	for (let i = 0; i < fields.length - 1; ) {
-		const status = fields[i++];
-		const path = fields[i++];
-		check(status && path, "Malformed Git change list");
+	return output.split("\n").map((row) => {
+		const [status, first, second] = row.split("\t");
+		check(status && first, "Malformed Git change list");
 		if (/^[RC]/.test(status)) {
-			const destination = fields[i++];
-			check(destination, "Malformed Git rename or copy");
-			files.push({ status, path: destination, from: path });
-		} else {
-			files.push({ status, path });
+			check(second, "Malformed Git rename or copy");
+			return {
+				status,
+				path: gitPathSelector(second),
+				from: gitPathSelector(first),
+				quotedPath: second,
+				quotedFrom: first,
+			};
 		}
-	}
-	return files;
+		return { status, path: gitPathSelector(first), quotedPath: first };
+	});
 }
 
 // Match both sides of a rename and use repo-relative paths for hunk anchors.
-export const fileDiff = (s: Scope, file: ChangedFile, signal?: AbortSignal) =>
-	committedDiff(
+export async function fileDiff(
+	s: Scope,
+	file: ChangedFile,
+	signal?: AbortSignal,
+) {
+	const options = [...patchOptions, "--find-renames", "--no-prefix"];
+	const paths = file.from ? [file.from, file.path] : [file.path];
+	const overlapping =
+		file.from &&
+		(file.path.startsWith(`${file.from}/`) ||
+			file.from.startsWith(`${file.path}/`));
+	if (!overlapping && !paths.some((path) => path.startsWith("./"))) {
+		return committedDiff(
+			s,
+			options,
+			signal,
+			paths.flatMap((path) => [
+				`:(top,literal)${path}`,
+				`:(top,exclude,literal)${path}/`,
+			]),
+		);
+	}
+	// Invalid UTF-8 bytes cannot be passed literally in a Node argv string.
+	// Likewise, a descendant exclusion would remove one end of an overlapping
+	// rename. Filter Git's quoted sections locally for these exceptional paths.
+	const patch = await committedDiff(
 		s,
-		[...patchOptions, "--find-renames", "--no-prefix"],
+		options,
 		signal,
-		file.from ? [file.from, file.path] : [file.path],
+		paths.some((path) => path.startsWith("./"))
+			? []
+			: paths.map((path) => `:(top,literal)${path}`),
 	);
+	const header = `diff --git ${file.quotedFrom ?? file.quotedPath} ${file.quotedPath}\n`;
+	return patch
+		.split(/(?=^diff --git )/m)
+		.filter((section) => {
+			if (!section.startsWith(header)) return false;
+			if (!file.quotedFrom) return true;
+			const kind = file.status.startsWith("C") ? "copy" : "rename";
+			const lines = section.split("\n");
+			return (
+				lines.includes(`${kind} from ${file.quotedFrom}`) &&
+				lines.includes(`${kind} to ${file.quotedPath}`)
+			);
+		})
+		.join("")
+		.replace(/\r?\n$/, "");
+}
 
 export async function scopeStats(s: Scope, signal?: AbortSignal) {
 	const [count, numstat] = await Promise.all([

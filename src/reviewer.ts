@@ -32,6 +32,7 @@ import {
 	type Scope,
 } from "./git.ts";
 import { check, integer, string } from "./protocol.ts";
+import { ReviewEvidence } from "./reviewer-evidence.ts";
 import { contextOverflowDetails } from "./reviewer-overflow.ts";
 import { simplificationPrompt } from "./simplification.ts";
 import type { ReviewPurpose } from "./workflow.ts";
@@ -318,18 +319,39 @@ export function reviewer(
 			);
 		},
 	};
-	let index: Awaited<ReturnType<typeof changedFiles>> | undefined;
-	const reviewFiles = async (s?: AbortSignal) =>
-		(index ??= await changedFiles(scope, s));
+	const evidence = new ReviewEvidence();
+	const advisoryBudget =
+		purpose === "simplification" ? AbortSignal.timeout(2 * 60_000) : undefined;
+	let index: ReturnType<typeof changedFiles> | undefined;
+	const reviewFiles = (s?: AbortSignal) =>
+		(index ??= evidence
+			.read("changes", () => changedFiles(scope, s))
+			.catch((error: unknown) => {
+				index = undefined;
+				throw error;
+			}));
 	const patchForFile = async (path: string, s = signal) => {
-		const file = (await reviewFiles(s)).find((entry) => entry.path === path);
-		return file ? fileDiff(scope, file, s) : "";
+		const readSignal = advisoryBudget
+			? AbortSignal.any([s, signal, advisoryBudget])
+			: s;
+		readSignal.throwIfAborted();
+		const file = (await reviewFiles(readSignal)).find(
+			(entry) => entry.path === path,
+		);
+		if (!file) return "";
+		const patch = await evidence.patch(`file:${path}`, async () => {
+			const text = await fileDiff(scope, file, readSignal);
+			check(text, "Git did not return a patch for the listed file");
+			return text;
+		});
+		readSignal.throwIfAborted();
+		return patch;
 	};
 	const diffTool: AgentTool = {
 		name: "review_diff",
 		label: "Inspect committed changes",
 		description:
-			"List changed paths/statuses between the frozen base and tip. To read a patch, request an exact path from the listing (use path, not from, for renames). Follow the returned offset for more of the same listing or patch.",
+			"List changed paths/statuses between the frozen base and tip. To read a patch, use the exact path from the listing (not from for renames). Keep any ./ followed by a quoted Git filename as shown. Follow the returned offset for more of the same listing or patch.",
 		parameters: Type.Object({
 			path: Type.Optional(Type.String()),
 			offset: Type.Optional(Type.Integer({ minimum: 0 })),
@@ -339,8 +361,11 @@ export function reviewer(
 			if (path === undefined) {
 				const files = await reviewFiles(s);
 				return textPage(
-					files.map((file) => JSON.stringify(file)).join("\n") ||
-						"No net changes.",
+					files
+						.map(({ status, path, from }) =>
+							JSON.stringify({ status, path, from }),
+						)
+						.join("\n") || "No net changes.",
 					offset,
 				);
 			}
@@ -373,7 +398,9 @@ export function reviewer(
 				pageOffset?: number;
 			};
 			integer(offset, 0, 1e9);
-			const page = await changesets(scope, offset, s);
+			const page = await evidence.read(`history:${offset}`, () =>
+				changesets(scope, offset, s),
+			);
 			if (!commit) {
 				const output = textPage(page, pageOffset, "pageOffset");
 				return output.content.length === 1 && page.split("\n").length === 100
@@ -389,12 +416,14 @@ export function reviewer(
 				"Commit not on this outgoing page",
 			);
 			return textPage(
-				await committedGit(
-					scope.root,
-					commit,
-					"show",
-					["--format=medium", commit, "--"],
-					s,
+				await evidence.patch(`commit:${commit}`, () =>
+					committedGit(
+						scope.root,
+						commit,
+						"show",
+						["--format=medium", commit, "--"],
+						s,
+					),
 				),
 				pageOffset,
 				"pageOffset",
@@ -409,8 +438,6 @@ export function reviewer(
 		purpose === "simplification"
 			? simplificationPrompt
 			: `${rubric}\n\nFor the initial assessment follow the Codex schema with explicit numeric priority. During debate answer the separate v1 protocol instead. Investigate independently.`;
-	const advisoryBudget =
-		purpose === "simplification" ? AbortSignal.timeout(2 * 60_000) : undefined;
 	const agent = new Agent({
 		sessionId: randomUUID(),
 		initialState: {
@@ -474,6 +501,7 @@ export function reviewer(
 				await agent.prompt(prompt);
 				exchangeSignal.throwIfAborted();
 				if (contextFailure) throw new Error(contextFailure);
+				evidence.assertAvailable();
 				const msg = agent.state.messages.at(-1);
 				check(
 					msg?.role === "assistant" && msg.stopReason === "stop",

@@ -1,3 +1,4 @@
+import { gitPathSelector } from "./git-path.ts";
 import { check, integer, obj, string } from "./protocol.ts";
 
 const categories = [
@@ -29,35 +30,10 @@ export const simplificationPrompt = `You are doing a separate, advisory simplifi
 Skip style preferences, speculative rewrites, and suggestions you cannot substantiate. Return at most ${maxSuggestions} distinct suggestions, strongest first. Return an empty list if there is nothing worth changing.
 Return only JSON: {"suggestions":[{"category":"duplicate-test","title":"...","file":"...","line":1,"evidence":"specific tests, callers or invariants checked","change":"concrete, behavior-preserving simplification"}]}. Valid categories: ${categories.join(", ")}.`;
 
-const gitEscapes: Readonly<Record<string, string>> = {
-	a: "\x07",
-	b: "\b",
-	f: "\f",
-	n: "\n",
-	r: "\r",
-	t: "\t",
-	v: "\v",
-	'"': '"',
-	"\\": "\\",
-};
 function patchPath(header: string) {
-	// With --no-prefix Git prints the repo-relative path, optionally C-quoted.
 	// A literal tab after an unquoted path is a separator, not part of the name.
 	const path = header.slice(4).replace(/\t$/, "");
-	if (path === "/dev/null") return undefined;
-	if (!path.startsWith('"')) return path;
-	return path
-		.slice(1, -1)
-		.replace(/(?:\\[0-7]{3})+|\\([abfnrtv"\\])/g, (token, named?: string) =>
-			named
-				? gitEscapes[named]
-				: Buffer.from(
-						token
-							.slice(1)
-							.split("\\")
-							.map((octal) => Number.parseInt(octal, 8)),
-					).toString("utf8"),
-		);
+	return path === "/dev/null" ? undefined : gitPathSelector(path);
 }
 
 function tipHunks(patch: string) {

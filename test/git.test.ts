@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtemp, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -589,11 +591,18 @@ await test("scope statistics count commits and the net diff (including renamed a
 	assert.ok(patch.split("unchanged middle").length < 10);
 	await g("config", "diff.dstPrefix", "custom/");
 	const files = await changedFiles(changed);
-	assert.deepEqual(files, [
-		{ status: "A", path: "binary" },
-		{ status: "M", path: "notes [x].txt" },
-		{ status: "R100", path: "renamed name.txt", from: "original name.txt" },
-	]);
+	assert.deepEqual(
+		files.map(({ status, path, from }) => ({
+			status,
+			path,
+			...(from === undefined ? {} : { from }),
+		})),
+		[
+			{ status: "A", path: "binary" },
+			{ status: "M", path: "notes [x].txt" },
+			{ status: "R100", path: "renamed name.txt", from: "original name.txt" },
+		],
+	);
 	assert.equal(await hasTreeChanges(changed), true);
 	const literalPatch = await fileDiff(changed, files[1]);
 	assert.match(literalPatch, /^\+\+\+ notes \[x\]\.txt\t?$/m);
@@ -627,6 +636,74 @@ await test("scope statistics count commits and the net diff (including renamed a
 			deleted: 0,
 		},
 	);
+});
+
+await test("file patches exclude descendants but retain overlapping rename endpoints", async (t) => {
+	const work = await mkdtemp(join(tmpdir(), "pi exact patch "));
+	t.after(() => rm(work, { recursive: true, force: true }));
+	const g = (...args: string[]) => git(work, args);
+	await g("init", "-b", "main");
+	await g("config", "user.name", "Fixture");
+	await g("config", "user.email", "fixture@example.invalid");
+	await writeFile(join(work, "config"), "old config\n");
+	await writeFile(join(work, "moved"), "moved unchanged\n");
+	await g("add", ".");
+	await g("commit", "-m", "base");
+	const base = await g("rev-parse", "HEAD");
+	await rm(join(work, "config"));
+	await mkdir(join(work, "config"));
+	await writeFile(join(work, "config", "default.toml"), "new child\n");
+	await rename(join(work, "moved"), join(work, "tmp"));
+	await mkdir(join(work, "moved"));
+	await rename(join(work, "tmp"), join(work, "moved", "leaf"));
+	await writeFile(join(work, "moved", "sibling"), "new sibling\n");
+	await g("add", "-A");
+	await g("commit", "-m", "reshape");
+	const s = await scope(work, undefined, undefined, base);
+	const files = await changedFiles(s);
+	const deleted = files.find((f) => f.path === "config");
+	const moved = files.find((f) => f.path === "moved/leaf");
+	assert.equal(deleted?.status, "D");
+	assert.ok(deleted && moved?.from === "moved");
+	const deletion = await fileDiff(s, deleted);
+	assert.match(deletion, /^-old config$/m);
+	assert.doesNotMatch(deletion, /default\.toml|new child/);
+	const renamePatch = await fileDiff(s, moved);
+	assert.match(renamePatch, /rename from moved\nrename to moved\/leaf/);
+	assert.doesNotMatch(renamePatch, /sibling/);
+});
+
+await test("quoted change selectors distinguish non-UTF-8 Git names from replacement characters", async (t) => {
+	const work = await mkdtemp(join(tmpdir(), "pi raw git path "));
+	t.after(() => rm(work, { recursive: true, force: true }));
+	const g = (...args: string[]) => git(work, args);
+	await g("init", "-b", "main");
+	await g("config", "user.name", "Fixture");
+	await g("config", "user.email", "fixture@example.invalid");
+	await g("config", "core.quotePath", "false");
+	await g("commit", "--allow-empty", "-m", "base");
+	const base = await g("rev-parse", "HEAD");
+	// Object-only fixture: Windows cannot check out every path representable in a Git tree.
+	const child = spawn("git", ["fast-import", "--quiet"], {
+		cwd: work,
+		stdio: ["pipe", "ignore", "inherit"],
+	});
+	const closed = once(child, "close");
+	child.stdin.end(
+		`commit refs/heads/main\ncommitter Fixture <fixture@example.invalid> 0 +0000\ndata 4\ntip\nfrom ${base}\nM 100644 inline "raw-\\377.txt"\ndata 4\nraw\nM 100644 inline "raw-\\357\\277\\275.txt"\ndata 6\nutf-8\n\n`,
+	);
+	assert.deepEqual(await closed, [0, null]);
+	const s = await scope(work, undefined, undefined, base);
+	const files = await changedFiles(s);
+	const raw = files.find((f) => f.path === './"raw-\\377.txt"');
+	const unicode = files.find((f) => f.path === "raw-�.txt");
+	assert.ok(raw && unicode);
+	const rawPatch = await fileDiff(s, raw);
+	assert.match(rawPatch, /^\+raw$/m);
+	assert.doesNotMatch(rawPatch, /\+utf-8/);
+	const unicodePatch = await fileDiff(s, unicode);
+	assert.match(unicodePatch, /^\+utf-8$/m);
+	assert.doesNotMatch(unicodePatch, /\+raw/);
 });
 
 await test("shell interpretation is restricted to a standalone supported refspec", () => {
