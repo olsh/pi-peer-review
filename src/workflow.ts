@@ -14,6 +14,7 @@ import {
 	type Finding,
 } from "./protocol.ts";
 import {
+	isTipHunkLine,
 	parseSuggestions,
 	type SimplificationResult,
 } from "./simplification.ts";
@@ -21,6 +22,7 @@ import {
 export type ReviewPurpose = "correctness" | "simplification";
 export interface Reviewer {
 	ask(text: string): Promise<string>;
+	patchForFile(path: string): Promise<string>;
 	dispose(): void;
 }
 export type WorkflowEvent =
@@ -39,8 +41,12 @@ export type WorkflowEvent =
 	  };
 export interface Host {
 	snapshot(mode?: "before-fix" | "fix"): Promise<Scope>;
-	create(scope: Scope, purpose: ReviewPurpose): Reviewer | Promise<Reviewer>;
-	patch(scope: Scope, round: number, purpose: ReviewPurpose): Promise<string>;
+	create(
+		scope: Scope,
+		purpose: ReviewPurpose,
+		round: number,
+	): Reviewer | Promise<Reviewer>;
+	hasChanges(scope: Scope): Promise<boolean>;
 	note(event: WorkflowEvent): void;
 	signal: AbortSignal;
 }
@@ -53,13 +59,13 @@ export type Phase =
 async function structured<T>(
 	agent: Reviewer,
 	prompt: string,
-	parse: (v: unknown) => T,
+	parse: (v: unknown) => T | Promise<T>,
 	onRetry: () => void,
 ) {
 	for (let attempt = 0; ; attempt++) {
 		const raw = await agent.ask(prompt);
 		try {
-			return parse(JSON.parse(raw));
+			return await parse(JSON.parse(raw));
 		} catch (e) {
 			if (attempt === 1)
 				throw new Error(
@@ -141,18 +147,35 @@ export class Workflow {
 		this.host.note({ type: "reviewer-retry", round: this.round });
 	private async simplify(scope: Scope): Promise<SimplificationResult> {
 		try {
-			const patch = await this.host.patch(scope, this.round, "simplification");
+			const changed = await this.host.hasChanges(scope);
 			this.host.signal.throwIfAborted();
-			if (!patch) return { status: "no-changes" };
+			if (!changed) return { status: "no-changes" };
 			this.host.note({
 				type: "status",
 				text: "Final committed diff · Advisory simplification review",
 			});
-			this.agent = await this.host.create(scope, "simplification");
+			const agent = await this.host.create(scope, "simplification", this.round);
+			this.agent = agent;
 			const items = await structured(
-				this.agent,
-				JSON.stringify({ base: scope.base, tip: scope.tip, patch }),
-				(v) => parseSuggestions(v, patch),
+				agent,
+				JSON.stringify({
+					base: scope.base,
+					tip: scope.tip,
+					task: "Start with review_diff to list changes between the frozen base and tip. Request patches by exact path and follow offsets as needed. Inspect the final committed changes for simplification suggestions.",
+				}),
+				async (v) => {
+					const suggestions = parseSuggestions(v);
+					const patches = new Map<string, string>();
+					for (const { file, line } of suggestions) {
+						if (!patches.has(file))
+							patches.set(file, await agent.patchForFile(file));
+						check(
+							isTipHunkLine(patches.get(file) ?? "", file, line),
+							"Every suggestion must point to a tip-side line in a diff hunk",
+						);
+					}
+					return suggestions;
+				},
 				() =>
 					this.host.note({
 						type: "reviewer-retry",
@@ -233,11 +256,10 @@ export class Workflow {
 				text: `Round ${this.round} · Independent investigation`,
 			});
 			this.scope = await this.host.snapshot();
-			this.agent = await this.host.create(this.scope, "correctness");
-			const patch = await this.host.patch(
+			this.agent = await this.host.create(
 				this.scope,
-				this.round,
 				"correctness",
+				this.round,
 			);
 			const verdict = await structured(
 				this.agent,
@@ -245,8 +267,7 @@ export class Workflow {
 					message("REVIEW_REQUEST", this.round, {
 						base: this.scope.base,
 						tip: this.scope.tip,
-						patch,
-						task: "Investigate the complete committed diff and use history to inspect outgoing commits, including changes later reverted. Return only the Codex verdict JSON.",
+						task: "Review the changes between the frozen base and tip. Start with review_diff to list changed paths, then request patches by exact path and follow offsets as needed. Inspect surrounding code and use history to check outgoing commits, including changes later reverted. Return only the Codex verdict JSON.",
 					}),
 				),
 				(v) => ({

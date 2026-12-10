@@ -187,7 +187,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 			assert.ok(
 				!text.includes("REQUIREMENT_42") &&
 					!text.includes("PRIMARY_ONLY") &&
-					text.includes("+right"),
+					!text.includes("+right"),
 			);
 			checks.push("fresh");
 			assert.equal(footerStatus, "PR (test ~$0.024) 2/3: P1 1");
@@ -211,7 +211,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		async (ctx) => {
 			const text = JSON.stringify(ctx);
 			assert.match(text, /advisory simplification review/);
-			assert.match(text, /\+right/);
+			assert.doesNotMatch(text, /\+right/);
 			assert.doesNotMatch(
 				text,
 				/Codex schema|REQUIREMENT_42|PRIMARY_ONLY|R2F1/,
@@ -525,8 +525,9 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 					}),
 				),
 			),
+			call("review_diff", { path: "value" }),
 			(ctx) => {
-				assert.match(JSON.stringify(ctx), /\+better/);
+				assert.match(JSON.stringify(ctx.messages.at(-1)), /\+better/);
 				assert.doesNotMatch(
 					JSON.stringify(ctx),
 					/grep returned zero|REVIEWER_RESPONSE/,
@@ -642,8 +643,9 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		]);
 		let reviewedWithoutPushPlan = false;
 		peer.setResponses([
+			call("review_diff", { path: "value" }),
 			(ctx) => {
-				assert.match(JSON.stringify(ctx), /\+better/);
+				assert.match(JSON.stringify(ctx.messages.at(-1)), /\+better/);
 				reviewedWithoutPushPlan = true;
 				return verdict();
 			},
@@ -654,7 +656,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 			"Review, then run the push with normal Git diagnostics",
 		);
 		assert.equal(reviewedWithoutPushPlan, true);
-		assert.equal(peer.state.callCount, beforeReleaseReview + 2);
+		assert.equal(peer.state.callCount, beforeReleaseReview + 3);
 		assert.match(notifications.at(-1) ?? "", /Peer review completed/);
 		assert.equal(
 			await git(remote, ["rev-parse", "refs/heads/release"]),
@@ -749,8 +751,16 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		peer.setResponses([
 			(ctx) => {
 				const text = JSON.stringify(ctx);
-				assert.match(text, /\+better/);
-				assert.doesNotMatch(text, /STAGED_ONLY|WORKTREE_ONLY|UNTRACKED_ONLY/);
+				assert.doesNotMatch(
+					text,
+					/\+better|STAGED_ONLY|WORKTREE_ONLY|UNTRACKED_ONLY/,
+				);
+				return call("review_diff", { path: "value" });
+			},
+			(ctx) => {
+				const output = JSON.stringify(ctx.messages.at(-1));
+				assert.match(output, /\+better/);
+				assert.doesNotMatch(output, /STAGED_ONLY|WORKTREE_ONLY|UNTRACKED_ONLY/);
 				return call("history", { commit: outgoing });
 			},
 			(ctx) => {
@@ -776,10 +786,9 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		await session.prompt("Try the push again");
 		assert.ok(advisoryInput, "the advisory provider received the request");
 		assert.match(advisoryInput, /advisory simplification review/);
-		assert.match(advisoryInput, /\+better/);
 		assert.doesNotMatch(
 			advisoryInput,
-			/STAGED_ONLY|WORKTREE_ONLY|UNTRACKED_ONLY/,
+			/\+better|STAGED_ONLY|WORKTREE_ONLY|UNTRACKED_ONLY/,
 		);
 		assert.match(
 			notifications.at(-1) ?? "",
@@ -793,8 +802,9 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		assert.equal(await g("status", "--porcelain"), status);
 		assert.equal(await g("show", ":value"), "STAGED_ONLY");
 
-		// Only the provider decides whether the complete request fits.
-		const large = `FIRST_LARGE_PATCH_LINE\n${"test fixture line\n".repeat(15000)}LAST_LARGE_PATCH_LINE\n`;
+		// A large change is inspected on demand; provider rejection can still occur.
+		const longLine = `LONG_LINE_HEAD_${"😀".repeat(4_500)}LONG_LINE_TAIL`;
+		const large = `FIRST_LARGE_PATCH_LINE\n${"test fixture line\n".repeat(15000)}LAST_LARGE_PATCH_LINE\n${longLine}\n`;
 		assert.ok(large.length > 240_000);
 		await writeFile(join(work, "large.txt"), large);
 		await g("add", "large.txt");
@@ -834,24 +844,27 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 				/provider reported a context overflow for reviewer\/small/,
 			);
 			const match =
-				/Estimated input: ~([\d,]+) tokens; Pi model context window: 16,000 tokens \(estimated ~([\d,]+) tokens over\)/.exec(
+				/Estimated input: ~([\d,]+) tokens; Pi model context window: 16,000 tokens/.exec(
 					notice,
 				);
 			assert.ok(match, notice);
-			const estimate = Number(match[1].replaceAll(",", ""));
-			assert.equal(Number(match[2].replaceAll(",", "")), estimate - 16_000);
-			return estimate;
+			return Number(match[1].replaceAll(",", ""));
 		};
 		peer.setResponses([overflow]);
 		await promptPush();
 		const firstEstimate = overflowEstimate();
+		assert.ok(
+			firstEstimate < 16_000,
+			"the initial request omits the large patch",
+		);
 		assert.equal(peer.state.callCount, callsBefore + 1);
 
 		peer.setResponses([call("history", { commit: largeTip }), overflow]);
 		await promptPush();
+		const withHistory = overflowEstimate();
 		assert.ok(
-			overflowEstimate() > firstEstimate + 50_000,
-			"the failing request now includes the tool result",
+			withHistory > firstEstimate + 1_000 && withHistory < 16_000,
+			"the failing request now includes one bounded history page",
 		);
 		assert.equal(peer.state.callCount, callsBefore + 3);
 		assert.equal(
@@ -862,8 +875,74 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		peer.setResponses([
 			(ctx) => {
 				const text = JSON.stringify(ctx);
-				assert.match(text, /\+FIRST_LARGE_PATCH_LINE/);
-				assert.match(text, /\+LAST_LARGE_PATCH_LINE/);
+				assert.doesNotMatch(
+					text,
+					/FIRST_LARGE_PATCH_LINE|LAST_LARGE_PATCH_LINE/,
+				);
+				assert.ok(text.length < 16_000);
+				return call("review_diff", {});
+			},
+			(ctx) => {
+				const listing = JSON.stringify(ctx.messages.at(-1));
+				assert.match(listing, /large\.txt/);
+				assert.doesNotMatch(listing, /FIRST_LARGE_PATCH_LINE/);
+				return call("review_diff", { path: "large.txt" });
+			},
+			(ctx) => {
+				const output = ctx.messages.at(-1);
+				assert.ok(output?.role === "toolResult");
+				const [patch, more] = output.content;
+				assert.ok(patch?.type === "text" && more?.type === "text");
+				assert.match(patch.text, /\+FIRST_LARGE_PATCH_LINE/);
+				assert.doesNotMatch(patch.text, /LAST_LARGE_PATCH_LINE/);
+				assert.ok(patch.text.length <= 8192);
+				const next = /offset=(\d+)/.exec(more.text);
+				assert.ok(next);
+				return call("review_diff", {
+					path: "large.txt",
+					offset: Number(next[1]),
+				});
+			},
+			(ctx) => {
+				const page = JSON.stringify(ctx.messages.at(-1));
+				assert.match(page, /\+test fixture line/);
+				assert.doesNotMatch(
+					page,
+					/FIRST_LARGE_PATCH_LINE|LAST_LARGE_PATCH_LINE/,
+				);
+				return call("inspect", { path: "large.txt", offset: 15002 });
+			},
+			(ctx) => {
+				const output = ctx.messages.at(-1);
+				assert.ok(output?.role === "toolResult");
+				const [, body, more] = output.content;
+				assert.ok(body?.type === "text" && more?.type === "text");
+				assert.match(body.text, /^LAST_LARGE_PATCH_LINE\nLONG_LINE_HEAD_/);
+				assert.ok(body.text.length <= 8192);
+				assert.doesNotMatch(body.text, /[\uD800-\uDFFF]/u);
+				assert.doesNotMatch(body.text, /LONG_LINE_TAIL/);
+				const next = /pageOffset=(\d+)/.exec(more.text);
+				assert.ok(next);
+				return call("inspect", {
+					path: "large.txt",
+					offset: 15002,
+					pageOffset: Number(next[1]),
+				});
+			},
+			(ctx) => {
+				const inspect = ctx.messages.filter(
+					(m) => m.role === "toolResult" && m.toolName === "inspect",
+				);
+				const body = inspect
+					.map((m) => {
+						assert.ok(m.role === "toolResult");
+						const block = m.content[1];
+						assert.ok(block?.type === "text");
+						assert.doesNotMatch(block.text, /[\uD800-\uDFFF]/u);
+						return block.text;
+					})
+					.join("");
+				assert.equal(body, `LAST_LARGE_PATCH_LINE\n${longLine}`);
 				return verdict();
 			},
 			noSuggestions,
@@ -896,7 +975,9 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 						: request.content
 								.map((part) => (part.type === "text" ? part.text : ""))
 								.join("");
-				assert.equal(JSON.parse(content).payload.patch, "");
+				const { payload } = JSON.parse(content);
+				assert.equal(payload.base, payload.tip);
+				assert.ok(!Object.hasOwn(payload, "patch"));
 				assert.doesNotMatch(JSON.stringify(ctx), /FIRST_LARGE_PATCH_LINE/);
 				return verdict();
 			},

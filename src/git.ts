@@ -753,12 +753,24 @@ export async function committedGit(
 		},
 	);
 }
-const committedDiff = (s: Scope, options: string[], signal?: AbortSignal) =>
+const committedDiff = (
+	s: Scope,
+	options: string[],
+	signal?: AbortSignal,
+	paths: string[] = [],
+) =>
 	committedGit(
 		s.root,
 		s.tip,
 		"diff",
-		["--submodule=short", ...options, s.base, s.tip, "--"],
+		[
+			"--submodule=short",
+			...options,
+			s.base,
+			s.tip,
+			"--",
+			...paths.map((path) => `:(top,literal)${path}`),
+		],
 		signal,
 	);
 
@@ -766,9 +778,58 @@ const patchOptions = ["--patch", "--unified=3", "--inter-hunk-context=0"];
 export const diff = (s: Scope, signal?: AbortSignal) =>
 	committedDiff(s, patchOptions, signal);
 
-// Use repo-relative hunk paths regardless of user prefix settings.
-export const simplificationDiff = (s: Scope, signal?: AbortSignal) =>
-	committedDiff(s, [...patchOptions, "--no-prefix"], signal);
+export const hasTreeChanges = async (s: Scope, signal?: AbortSignal) => {
+	const [base, tip] = (
+		await localGit(
+			s.root,
+			["rev-parse", `${s.base}^{tree}`, `${s.tip}^{tree}`],
+			signal,
+		)
+	).split(/\r?\n/);
+	check(base && tip, "Git did not resolve the review trees");
+	return base !== tip;
+};
+
+export interface ChangedFile {
+	status: string;
+	path: string;
+	from?: string;
+}
+export async function changedFiles(
+	s: Scope,
+	signal?: AbortSignal,
+): Promise<ChangedFile[]> {
+	const output = await committedDiff(
+		s,
+		["--name-status", "-z", "--find-renames"],
+		signal,
+	);
+	if (!output) return [];
+	const fields = output.split("\0");
+	const files: ChangedFile[] = [];
+	for (let i = 0; i < fields.length - 1; ) {
+		const status = fields[i++];
+		const path = fields[i++];
+		check(status && path, "Malformed Git change list");
+		if (/^[RC]/.test(status)) {
+			const destination = fields[i++];
+			check(destination, "Malformed Git rename or copy");
+			files.push({ status, path: destination, from: path });
+		} else {
+			files.push({ status, path });
+		}
+	}
+	return files;
+}
+
+// Match both sides of a rename and use repo-relative paths for hunk anchors.
+export const fileDiff = (s: Scope, file: ChangedFile, signal?: AbortSignal) =>
+	committedDiff(
+		s,
+		[...patchOptions, "--find-renames", "--no-prefix"],
+		signal,
+		file.from ? [file.from, file.path] : [file.path],
+	);
 
 export async function scopeStats(s: Scope, signal?: AbortSignal) {
 	const [count, numstat] = await Promise.all([

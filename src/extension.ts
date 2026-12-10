@@ -11,10 +11,10 @@ import {
 	branchCheckout,
 	checkoutKey,
 	checkoutRoot,
-	diff,
 	localGit as git,
 	gitOperationInProgress,
 	hasGhRepoCreatePush,
+	hasTreeChanges,
 	intercept,
 	lock,
 	PushOutsideReview,
@@ -25,7 +25,6 @@ import {
 	same,
 	scope,
 	scopeStats,
-	simplificationDiff,
 	type Checkout,
 	type Intent,
 	type Scope,
@@ -265,7 +264,32 @@ export default function extension(pi: ExtensionAPI) {
 			r.wf = new Workflow(cfg, {
 				signal,
 				snapshot,
-				async create(s: Scope, purpose) {
+				hasChanges: (s) => hasTreeChanges(s, signal),
+				async create(s: Scope, purpose, round) {
+					if (purpose === "correctness") {
+						// Display-only statistics must not hold the reviewer for Git’s full timeout.
+						const stats = await scopeStats(
+							s,
+							AbortSignal.any([
+								signal,
+								AbortSignal.timeout(scopeStatsBudgetMs),
+							]),
+						).catch(() => undefined);
+						signal.throwIfAborted();
+						record(
+							r,
+							`Scope · Round ${round}`,
+							stats
+								? `${count(stats.commits, "commit")}, ${count(stats.files, "file")}, +${stats.added}/-${stats.deleted}`
+								: `Change counts unavailable (${s.base.slice(0, 12)}..${s.tip.slice(0, 12)})`,
+						);
+						record(
+							r,
+							"Git scope",
+							`${s.root}\n${s.base}..${s.tip}\n${s.source} → ${intent ? `${s.remote}/${s.dest}` : "manual review only"}`,
+							"debug",
+						);
+					}
 					const live = r.live;
 					check(live && resources, "Missing live Pi tool or resource context");
 					const inheritedResources = {
@@ -312,36 +336,6 @@ export default function extension(pi: ExtensionAPI) {
 					);
 					r.agent.bind(live);
 					return r.agent;
-				},
-				async patch(s, round, purpose) {
-					if (purpose === "simplification")
-						return simplificationDiff(s, signal);
-					const [patch, stats] = await Promise.all([
-						diff(s, signal),
-						// Display-only statistics must not hold the reviewer for Git’s full timeout.
-						scopeStats(
-							s,
-							AbortSignal.any([
-								signal,
-								AbortSignal.timeout(scopeStatsBudgetMs),
-							]),
-						).catch(() => undefined),
-					]);
-					signal.throwIfAborted();
-					record(
-						r,
-						`Scope · Round ${round}`,
-						stats
-							? `${count(stats.commits, "commit")}, ${count(stats.files, "file")}, +${stats.added}/-${stats.deleted}`
-							: `Change counts unavailable (${s.base.slice(0, 12)}..${s.tip.slice(0, 12)})`,
-					);
-					record(
-						r,
-						"Git scope",
-						`${s.root}\n${s.base}..${s.tip}\n${s.source} → ${intent ? `${s.remote}/${s.dest}` : "manual review only"}`,
-						"debug",
-					);
-					return patch;
 				},
 				note: (event) => {
 					if (r.transcriptRun === transcript.runId)

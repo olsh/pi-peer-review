@@ -246,7 +246,11 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 			advisory,
 			(ctx) => {
 				checkReview(ctx, "B", "initial B");
-				assert.match(JSON.stringify(ctx), /\+wrong/);
+				assert.doesNotMatch(JSON.stringify(ctx), /\+wrong/);
+				return call("review_diff", { path: "value" });
+			},
+			(ctx) => {
+				assert.match(last(ctx), /\+wrong/);
 				return verdict(finding);
 			},
 			reply(
@@ -258,12 +262,20 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 			),
 			(ctx) => {
 				checkReview(ctx, "B", "advisory B");
-				assert.match(JSON.stringify(ctx), /\+right/);
+				assert.doesNotMatch(JSON.stringify(ctx), /\+right/);
+				return call("review_diff", { path: "value" });
+			},
+			(ctx) => {
+				assert.match(last(ctx), /\+right/);
 				return advisory;
 			},
 			(ctx) => {
 				checkReview(ctx, "A", "advanced A");
-				assert.match(JSON.stringify(ctx), /\+unreviewed A change/);
+				assert.doesNotMatch(JSON.stringify(ctx), /\+unreviewed A change/);
+				return call("review_diff", { path: "advanced" });
+			},
+			(ctx) => {
+				assert.match(last(ctx), /\+unreviewed A change/);
 				return verdict();
 			},
 			advisory,
@@ -375,7 +387,7 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 			"advisory B",
 			"advanced A",
 		]);
-		assert.equal(peer.state.callCount, 7);
+		assert.equal(peer.state.callCount, 10);
 		assert.equal(await b.r("rev-parse", "refs/heads/reviewed"), await b.tip());
 		assert.equal(
 			await b.g("status", "--porcelain"),
@@ -420,7 +432,7 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 			await a.tip(),
 		);
 		assert.equal(await b.r("branch", "--list", "cancelled"), "");
-		assert.equal(peer.state.callCount, 9);
+		assert.equal(peer.state.callCount, 12);
 	} finally {
 		await session.extensionRunner.emit({
 			type: "session_shutdown",

@@ -13,7 +13,9 @@ import {
 	scopeStats,
 	lock,
 	diff,
-	simplificationDiff,
+	changedFiles,
+	fileDiff,
+	hasTreeChanges,
 	PushOutsideReview,
 	pushTarget,
 	pushTargetKey,
@@ -567,16 +569,17 @@ await test("scope statistics count commits and the net diff (including renamed a
 	await g("config", "diff.interHunkContext", "1000");
 	const middle = "unchanged middle\n".repeat(30);
 	await writeFile(join(work, "original name.txt"), "one\ntwo\nthree\n");
-	await writeFile(join(work, "notes.txt"), `before\n${middle}old\n`);
+	await writeFile(join(work, "notes [x].txt"), `before\n${middle}old\n`);
 	await g("add", ".");
 	await g("commit", "-m", "base");
 	const base = await g("rev-parse", "HEAD");
 
 	await rename(join(work, "original name.txt"), join(work, "renamed name.txt"));
-	await writeFile(join(work, "notes.txt"), `after\n${middle}old\nmore\n`);
+	await writeFile(join(work, "notes [x].txt"), `after\n${middle}old\nmore\n`);
 	await writeFile(join(work, "binary"), Buffer.from([0, 1, 2]));
 	await g("add", "-A");
 	await g("commit", "-m", "changes");
+	const beforeEmptyCommit = await g("rev-parse", "HEAD");
 	await g("commit", "--allow-empty", "-m", "empty commit");
 	const changed = await scope(work, undefined, undefined, base);
 	const patch = await diff(changed);
@@ -585,20 +588,45 @@ await test("scope statistics count commits and the net diff (including renamed a
 	assert.equal((patch.match(/^@@ /gm) ?? []).length, 2);
 	assert.ok(patch.split("unchanged middle").length < 10);
 	await g("config", "diff.dstPrefix", "custom/");
-	assert.match(await simplificationDiff(changed), /^\+\+\+ notes\.txt$/m);
+	const files = await changedFiles(changed);
+	assert.deepEqual(files, [
+		{ status: "A", path: "binary" },
+		{ status: "M", path: "notes [x].txt" },
+		{ status: "R100", path: "renamed name.txt", from: "original name.txt" },
+	]);
+	assert.equal(await hasTreeChanges(changed), true);
+	const literalPatch = await fileDiff(changed, files[1]);
+	assert.match(literalPatch, /^\+\+\+ notes \[x\]\.txt\t?$/m);
+	assert.match(literalPatch, /^\+after$/m);
+	assert.doesNotMatch(literalPatch, /rename from|Binary files/);
+	const renamed = await fileDiff(changed, files[2]);
+	assert.match(
+		renamed,
+		/rename from original name\.txt\nrename to renamed name\.txt/,
+	);
+	assert.doesNotMatch(renamed, /^@@ /m);
 	assert.deepEqual(await scopeStats(changed), {
 		commits: 2,
 		files: 3,
 		added: 2,
 		deleted: 1,
 	});
-	const unchanged = await scope(work, undefined, undefined, "HEAD");
-	assert.deepEqual(await scopeStats(unchanged), {
-		commits: 0,
-		files: 0,
-		added: 0,
-		deleted: 0,
-	});
+	const unchanged = await scope(work, undefined, undefined, beforeEmptyCommit);
+	assert.equal(
+		await hasTreeChanges(unchanged),
+		false,
+		"different commits can have the same tree",
+	);
+	assert.deepEqual(await changedFiles(unchanged), []);
+	assert.deepEqual(
+		await scopeStats(await scope(work, undefined, undefined, "HEAD")),
+		{
+			commits: 0,
+			files: 0,
+			added: 0,
+			deleted: 0,
+		},
+	);
 });
 
 await test("shell interpretation is restricted to a standalone supported refspec", () => {

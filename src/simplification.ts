@@ -86,25 +86,31 @@ function tipHunks(patch: string) {
 	return files;
 }
 
-export function parseSuggestions(value: unknown, patch: string): Suggestion[] {
+export function isTipHunkLine(
+	patch: string,
+	file: string,
+	line: number,
+): boolean {
+	return (
+		tipHunks(patch)
+			.get(file)
+			?.some(({ start, end }) => line >= start && line <= end) ?? false
+	);
+}
+
+export function parseSuggestions(value: unknown): Suggestion[] {
 	const { suggestions } = obj(value);
 	check(Array.isArray(suggestions), "Expected a suggestions array");
 	check(
 		suggestions.length <= maxSuggestions,
 		`Expected at most ${maxSuggestions} suggestions`,
 	);
-	if (!suggestions.length) return [];
-	const files = tipHunks(patch);
 	return suggestions.map((item) => {
 		const s = obj(item);
 		const category = categories.find((c) => c === s.category);
 		check(category, "Invalid simplification category");
 		const file = string(s.file);
 		const line = integer(s.line, 1, 1e9);
-		check(
-			files.get(file)?.some(({ start, end }) => line >= start && line <= end),
-			"Every suggestion must point to a tip-side line in a displayed hunk",
-		);
 		return {
 			category,
 			title: string(s.title),
