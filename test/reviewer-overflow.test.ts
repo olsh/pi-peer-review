@@ -14,6 +14,7 @@ await test("overflow prefers provider counts to local estimates without echoing 
 		"The input token count (213462) exceeds the maximum number of tokens allowed (200000)",
 		"prompt token count of 213462 exceeds the limit of 200000",
 		"This model's maximum context length is 200000 tokens. However, you requested 213462 tokens (including output).",
+		"This model's maximum context length is 200000 tokens, however you requested 213462 tokens.",
 		"This model's maximum prompt length is 200000 but the request contains 213462 tokens",
 		"Your request exceeded model token limit: 200000 (requested: 213462)",
 	]) {

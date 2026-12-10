@@ -6,7 +6,7 @@ const requestedAndLimit = [
 	/prompt (?:is )?too long:\s*(?<requested>[\d,]+) tokens?\s*>\s*(?<limit>[\d,]+) maximum/i,
 	/input (?:length|token count)\s*\((?<requested>[\d,]+)\) exceeds (?:the )?(?:model'?s )?maximum (?:context length|number of tokens allowed)\s*\((?<limit>[\d,]+)\)/i,
 	/prompt token count of (?<requested>[\d,]+) exceeds the limit of (?<limit>[\d,]+)\b/i,
-	/maximum context length is (?<limit>[\d,]+) tokens?\.\s+However, you requested (?<requested>[\d,]+) tokens?/i,
+	/maximum context length is (?<limit>[\d,]+) tokens?[.,]\s+however,?\s+you requested (?<requested>[\d,]+) tokens?/i,
 	/maximum prompt length is (?<limit>[\d,]+) but the request contains (?<requested>[\d,]+) tokens?/i,
 	/exceeded model token limit:\s*(?<limit>[\d,]+)\s*\(requested:\s*(?<requested>[\d,]+)\)/i,
 ];
