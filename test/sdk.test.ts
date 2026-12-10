@@ -844,23 +844,26 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		const heldBlob = join(dir, "held-blob");
 		await fs.rename(blobPath, heldBlob);
 		try {
-			peer.setResponses([
-				call("review_diff", { path: "large.txt" }),
-				(ctx) => {
-					const evidence = ctx.messages.at(-1);
-					assert.ok(evidence?.role === "toolResult" && evidence.isError);
-					return verdict();
-				},
-			]);
-			await promptPush();
-			assert.match(
-				notifications.at(-1) ?? "",
-				/could not obtain requested Git evidence/,
-			);
-			assert.equal(
-				await git(remote, ["rev-parse", "refs/heads/reviewed"]),
-				beforeLargePush,
-			);
+			for (const name of ["review_diff", "inspect"]) {
+				peer.setResponses([
+					call(name, { path: "large.txt" }),
+					(ctx) => {
+						const evidence = ctx.messages.at(-1);
+						assert.ok(evidence?.role === "toolResult" && evidence.isError);
+						return verdict();
+					},
+				]);
+				await promptPush();
+				assert.match(
+					notifications.at(-1) ?? "",
+					/could not obtain requested Git evidence/,
+					name,
+				);
+				assert.equal(
+					await git(remote, ["rev-parse", "refs/heads/reviewed"]),
+					beforeLargePush,
+				);
+			}
 		} finally {
 			await fs.rename(heldBlob, blobPath);
 		}
@@ -912,6 +915,12 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 					/FIRST_LARGE_PATCH_LINE|LAST_LARGE_PATCH_LINE/,
 				);
 				assert.ok(text.length < 16_000);
+				return call("inspect", { path: "large.tx" });
+			},
+			(ctx) => {
+				const lookup = ctx.messages.at(-1);
+				assert.ok(lookup?.role === "toolResult" && lookup.isError);
+				assert.match(JSON.stringify(lookup), /No committed file at that path/);
 				return call("review_diff", {});
 			},
 			(ctx) => {
@@ -963,7 +972,8 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 			},
 			(ctx) => {
 				const inspect = ctx.messages.filter(
-					(m) => m.role === "toolResult" && m.toolName === "inspect",
+					(m) =>
+						m.role === "toolResult" && m.toolName === "inspect" && !m.isError,
 				);
 				const body = inspect
 					.map((m) => {
@@ -980,6 +990,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 			noSuggestions,
 		]);
 		await promptPush();
+		assert.match(notifications.at(-1) ?? "", /Peer review completed/);
 		assert.equal(
 			await git(remote, ["rev-parse", "refs/heads/reviewed"]),
 			largeTip,

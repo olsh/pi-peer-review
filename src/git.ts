@@ -723,6 +723,28 @@ export async function changesets(
 		signal,
 	);
 }
+const explicitPathspecEnv: NodeJS.ProcessEnv = {
+	GIT_LITERAL_PATHSPECS: undefined,
+	GIT_GLOB_PATHSPECS: undefined,
+	GIT_NOGLOB_PATHSPECS: undefined,
+	GIT_ICASE_PATHSPECS: undefined,
+};
+
+export async function committedBlobId(
+	s: Scope,
+	path: string,
+	signal?: AbortSignal,
+) {
+	const entry = await localGit(
+		s.root,
+		["ls-tree", "--full-tree", s.tip, "--", `:(literal)${path}`],
+		signal,
+		false,
+		explicitPathspecEnv,
+	);
+	return /^\d{6} blob ([0-9a-f]{40}(?:[0-9a-f]{24})?)\t/.exec(entry)?.[1];
+}
+
 export async function committedGit(
 	root: string,
 	tree: string,
@@ -749,6 +771,7 @@ export async function committedGit(
 		signal,
 		false,
 		{
+			...explicitPathspecEnv,
 			GIT_DIR: dir,
 			GIT_WORK_TREE: undefined,
 			GIT_INDEX_FILE: resolve(tmpdir(), `pi-peer-review-${randomUUID()}.index`),
@@ -844,16 +867,10 @@ export async function fileDiff(
 		);
 	}
 	// Invalid UTF-8 bytes cannot be passed literally in a Node argv string.
-	// Likewise, a descendant exclusion would remove one end of an overlapping
-	// rename. Filter Git's quoted sections locally for these exceptional paths.
-	const patch = await committedDiff(
-		s,
-		options,
-		signal,
-		paths.some((path) => path.startsWith("./"))
-			? []
-			: paths.map((path) => `:(top,literal)${path}`),
-	);
+	// For overlapping renames, a restricted candidate set can also change
+	// Git's pairing. Use the same candidates as the inventory and filter its
+	// quoted patch sections locally; unrelated sections never reach the model.
+	const patch = await committedDiff(s, options, signal);
 	const header = `diff --git ${file.quotedFrom ?? file.quotedPath} ${file.quotedPath}\n`;
 	return patch
 		.split(/(?=^diff --git )/m)

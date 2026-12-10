@@ -16,6 +16,7 @@ import {
 	lock,
 	diff,
 	changedFiles,
+	committedBlobId,
 	fileDiff,
 	hasTreeChanges,
 	PushOutsideReview,
@@ -645,18 +646,21 @@ await test("file patches exclude descendants but retain overlapping rename endpo
 	await g("init", "-b", "main");
 	await g("config", "user.name", "Fixture");
 	await g("config", "user.email", "fixture@example.invalid");
+	const original = Array.from({ length: 50 }, (_, i) => `line ${i}\n`).join("");
 	await writeFile(join(work, "config"), "old config\n");
-	await writeFile(join(work, "moved"), "moved unchanged\n");
+	await writeFile(join(work, "moved"), original);
+	await mkdir(join(work, "old"));
+	await writeFile(join(work, "old", "sibling"), original);
 	await g("add", ".");
 	await g("commit", "-m", "base");
 	const base = await g("rev-parse", "HEAD");
 	await rm(join(work, "config"));
 	await mkdir(join(work, "config"));
 	await writeFile(join(work, "config", "default.toml"), "new child\n");
-	await rename(join(work, "moved"), join(work, "tmp"));
+	await rm(join(work, "moved"));
 	await mkdir(join(work, "moved"));
-	await rename(join(work, "tmp"), join(work, "moved", "leaf"));
-	await writeFile(join(work, "moved", "sibling"), "new sibling\n");
+	await writeFile(join(work, "moved", "leaf"), `${original}leaf addition\n`);
+	await rename(join(work, "old", "sibling"), join(work, "moved", "sibling"));
 	await g("add", "-A");
 	await g("commit", "-m", "reshape");
 	const s = await scope(work, undefined, undefined, base);
@@ -665,11 +669,28 @@ await test("file patches exclude descendants but retain overlapping rename endpo
 	const moved = files.find((f) => f.path === "moved/leaf");
 	assert.equal(deleted?.status, "D");
 	assert.ok(deleted && moved?.from === "moved");
-	const deletion = await fileDiff(s, deleted);
-	assert.match(deletion, /^-old config$/m);
-	assert.doesNotMatch(deletion, /default\.toml|new child/);
+	assert.equal(
+		files.find((f) => f.path === "moved/sibling")?.from,
+		"old/sibling",
+	);
+	const previous = process.env.GIT_LITERAL_PATHSPECS;
+	process.env.GIT_LITERAL_PATHSPECS = "1";
+	try {
+		const deletion = await fileDiff(s, deleted);
+		assert.match(deletion, /^-old config$/m);
+		assert.doesNotMatch(deletion, /default\.toml|new child/);
+		assert.equal(
+			await committedBlobId(s, "moved/leaf"),
+			await g("rev-parse", "HEAD:moved/leaf"),
+		);
+		assert.equal(await committedBlobId(s, "moved/unknown"), undefined);
+	} finally {
+		if (previous === undefined) delete process.env.GIT_LITERAL_PATHSPECS;
+		else process.env.GIT_LITERAL_PATHSPECS = previous;
+	}
 	const renamePatch = await fileDiff(s, moved);
 	assert.match(renamePatch, /rename from moved\nrename to moved\/leaf/);
+	assert.match(renamePatch, /^\+leaf addition$/m);
 	assert.doesNotMatch(renamePatch, /sibling/);
 });
 

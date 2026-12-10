@@ -26,6 +26,7 @@ import type { Config } from "./config.ts";
 import {
 	changedFiles,
 	changesets,
+	committedBlobId,
 	committedGit,
 	fileDiff,
 	localGit as git,
@@ -238,6 +239,7 @@ export function reviewer(
 			baseDir,
 		}),
 	);
+	const evidence = new ReviewEvidence();
 	const read: AgentTool = {
 		name: "inspect",
 		label: "Inspect committed source or skill",
@@ -274,10 +276,13 @@ export function reviewer(
 					rel && !isAbsolute(rel) && !rel.split(sep).includes(".."),
 					"Path outside reviewed tree/skills",
 				);
-				data = await git(
-					scope.root,
-					["cat-file", "blob", `${scope.tip}:${rel.split(sep).join("/")}`],
-					s,
+				const repoPath = rel.split(sep).join("/");
+				const oid = await evidence.read(`tree:${repoPath}`, () =>
+					committedBlobId(scope, repoPath, s),
+				);
+				check(oid, "No committed file at that path");
+				data = await evidence.read(`blob:${oid}`, () =>
+					git(scope.root, ["cat-file", "blob", oid], s),
 				);
 			}
 			const lines = data.split("\n");
@@ -319,7 +324,6 @@ export function reviewer(
 			);
 		},
 	};
-	const evidence = new ReviewEvidence();
 	const advisoryBudget =
 		purpose === "simplification" ? AbortSignal.timeout(2 * 60_000) : undefined;
 	let index: ReturnType<typeof changedFiles> | undefined;
