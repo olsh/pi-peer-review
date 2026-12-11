@@ -62,7 +62,9 @@ The primary can call `peer_review` with an optional `base`. `peer_review_exchang
 
 Manual and pre-push reviews automatically run a separate simplification pass once the correctness review and any fixes are complete. A fresh reviewer using the same configured model inspects the final committed net diff and reports up to three evidence-backed suggestions: duplicate tests, redundant checks, unneeded code, or a simpler way to preserve behavior. Empty diffs skip the pass, and no suggestions is a normal result.
 
-Suggestions appear in their own advisory section in `/peer-review transcript`. They carry no severity and do not affect the correctness verdict or push handoff. In its final reply, the primary reports them separately as **recommended, not required**, says whether it agrees, and briefly explains any disagreement. It leaves edits for a separate follow-up. If the pass fails, the result says it was unavailable.
+The primary must assess each suggestion. It applies, tests, and commits verified cleanups that preserve behavior and meaningful coverage. It can decline any suggestion with a concrete reason, including disagreement, lack of evidence, or an inability to apply it safely. Declines and an unavailable simplification pass do not fail correctness review. The transcript and final reply report applied and declined suggestions separately from correctness fixes.
+
+If any cleanup is committed, a fresh correctness round reviews the new tip before handoff, even if the normal round limit was reached. There is only one simplification pass per review. If all suggestions are declined, the already-reviewed tip stays eligible without another round.
 
 The primary also gives a short recap of the fixes committed during review, including earlier rounds when the last round finds nothing. The completion notification still shows counts rather than the fix list.
 
@@ -76,7 +78,8 @@ The primary also gives a short recap of the fixes committed during review, inclu
    - If approval is needed but `ask_user` is unavailable, the primary reports the finding as unresolved and ends the review without a push handoff before asking in chat. If you approve later, the primary commits the approved change and starts a fresh review of the original checkout and scope. If the original push is still requested and covered by pre-push review, the same standalone push triggers the fresh review before anything is published.
    - The primary commits only the fixes and leaves unrelated staged and unstaged changes alone. It reports HEAD and explains what addressed each finding or why it remains unresolved. The extension checks HEAD against the checkout and requires a new commit for any claimed fix. Committed fixes still count if another finding remains unresolved, but the review fails and there is no push handoff. The extension does not run or require tests, and local edits do not block approval, even on files changed by a fix commit.
 6. **Only continuation** uses the severity threshold. Fixed P0/P1 defects still cause another fresh review at threshold P1 if rounds remain. Withdrawn P1s don't. Confirmed P2/P3s are fixed even when no further round is needed. Disputed findings prevent a successful review handoff, but do not prevent remediation of other confirmed findings. The final permitted round still debates and fixes; its fixes are explicitly reported as not independently re-reviewed.
-7. After successful review, the extension reports the checkout and final reviewed commit. The main session retries the original push as a normal shell command. Git owns authentication, hooks, timeouts, and diagnostics. Review completion does not mean a push happened.
+7. The primary applies or declines any simplification suggestions. Committed cleanups get a fresh correctness review; declines do not block the push.
+8. After successful review, the extension reports the checkout and final reviewed commit. The main session retries the original push as a normal shell command. Git owns authentication, hooks, timeouts, and diagnostics. Review completion does not mean a push happened.
 
 ### Scope, permission and enforcement boundaries
 

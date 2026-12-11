@@ -93,6 +93,11 @@ export type Reviewer = {
 	revision?: Finding;
 };
 export type Fix = { id: string; status: "fixed" | "failed"; evidence: string };
+export type SimplificationDecision = {
+	id: string;
+	status: "applied" | "declined";
+	evidence: string;
+};
 export type MessageType =
 	| "REVIEW_REQUEST"
 	| "REVIEW_FINDINGS"
@@ -100,6 +105,8 @@ export type MessageType =
 	| "REVIEWER_RESPONSE"
 	| "FIX_REQUEST"
 	| "FIX_RESULT"
+	| "SIMPLIFICATION_REQUEST"
+	| "SIMPLIFICATION_RESULT"
 	| "REVIEW_COMPLETED"
 	| "REVIEW_FAILED";
 export const message = (
@@ -119,11 +126,11 @@ function rows(
 	value: unknown,
 	type: MessageType,
 	round: number,
-	expected: Finding[],
+	expected: readonly string[],
 ) {
 	const p = replyPayload(value, type, round);
 	check(Array.isArray(p.items), "Missing payload.items");
-	const ids = new Set(expected.map((f) => f.id));
+	const ids = new Set(expected);
 	const items = p.items.map((item) => {
 		const r = obj(item);
 		const id = string(r.id);
@@ -134,7 +141,12 @@ function rows(
 	return { items, p };
 }
 export function author(value: unknown, r: number, open: Finding[]): Author[] {
-	return rows(value, "AUTHOR_RESPONSE", r, open).items.map(({ row, id }) => {
+	return rows(
+		value,
+		"AUTHOR_RESPONSE",
+		r,
+		open.map(({ id }) => id),
+	).items.map(({ row, id }) => {
 		const decision = row.decision;
 		check(
 			decision === "accept" ||
@@ -169,7 +181,12 @@ export function replies(
 	r: number,
 	open: Finding[],
 ): Reviewer[] {
-	return rows(value, "REVIEWER_RESPONSE", r, open).items.map(({ row, id }) => {
+	return rows(
+		value,
+		"REVIEWER_RESPONSE",
+		r,
+		open.map(({ id }) => id),
+	).items.map(({ row, id }) => {
 		const decision = row.decision;
 		check(
 			decision === "confirm" ||
@@ -187,12 +204,35 @@ export function replies(
 	});
 }
 export function fixes(value: unknown, r: number, confirmed: Finding[]) {
-	const { items, p } = rows(value, "FIX_RESULT", r, confirmed);
+	const { items, p } = rows(
+		value,
+		"FIX_RESULT",
+		r,
+		confirmed.map(({ id }) => id),
+	);
 	return {
 		head: string(p.head),
 		items: items.map(({ row, id }): Fix => {
 			const status = row.status;
 			check(status === "fixed" || status === "failed", "Invalid fix status");
+			return { id, status, evidence: string(row.evidence) };
+		}),
+	};
+}
+export function simplificationResult(
+	value: unknown,
+	round: number,
+	ids: readonly string[],
+) {
+	const { items, p } = rows(value, "SIMPLIFICATION_RESULT", round, ids);
+	return {
+		head: string(p.head),
+		items: items.map(({ row, id }): SimplificationDecision => {
+			const status = row.status;
+			check(
+				status === "applied" || status === "declined",
+				"Invalid simplification status",
+			);
 			return { id, status, evidence: string(row.evidence) };
 		}),
 	};

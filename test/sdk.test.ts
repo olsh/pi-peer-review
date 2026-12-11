@@ -14,6 +14,7 @@ import {
 	SettingsManager,
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
+import type { TranscriptContext } from "@earendil-works/pi-ai";
 import {
 	fauxProvider,
 	fauxAssistantMessage as reply,
@@ -505,7 +506,25 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 					}),
 				),
 			async (ctx) => {
-				assert.match(JSON.stringify(ctx), /Drop the test-only wrapper/);
+				assert.match(
+					JSON.stringify(ctx.messages.at(-1)),
+					/SIMPLIFICATION_REQUEST.*Drop the test-only wrapper/,
+				);
+				return exchange(
+					message("SIMPLIFICATION_RESULT", 1, {
+						head: await g("rev-parse", "HEAD"),
+						items: [
+							{
+								id: "S1",
+								status: "declined",
+								evidence: "The wrapper has other fixture callers.",
+							},
+						],
+					}),
+				);
+			},
+			async (ctx) => {
+				assert.match(JSON.stringify(ctx.messages.at(-1)), /REVIEW_COMPLETED/);
 				assert.equal(footerStatus, "PR (test) 1/3: P2 1");
 				await session.prompt(followUp, { streamingBehavior: "followUp" });
 				assert.equal(footerStatus, "PR (test) 1/3: P2 1");
@@ -1463,7 +1482,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 			},
 		);
 
-		// Advisory suggestions do not delay the handoff or include staged edits.
+		// Declining a suggestion preserves staged edits and the reviewed tip.
 		assert.equal(await g("status", "--porcelain"), status);
 		await writeFile(
 			join(work, "cleanup-example.txt"),
@@ -1485,43 +1504,55 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		const advisoryPush = call("bash", {
 			command: "git push origin HEAD:refs/heads/advisory",
 		});
-		peer.setResponses([
-			verdict(),
-			(ctx) => {
-				assert.match(JSON.stringify(ctx), /Advisory simplification review/i);
-				return reply(
-					JSON.stringify({
-						suggestions: [
-							{
-								category: "unneeded-code",
-								title: "Drop the duplicate fixture row",
-								file: "cleanup-example.txt",
-								line: 2,
-								evidence:
-									"The first fixture row already contains the same value.",
-								change: "Keep the first fixture row only.",
-							},
-						],
-					}),
-				);
-			},
-		]);
+		const cleanupReview = (ctx: TranscriptContext) => {
+			assert.match(JSON.stringify(ctx), /Advisory simplification review/i);
+			return reply(
+				JSON.stringify({
+					suggestions: [
+						{
+							category: "unneeded-code",
+							title: "Drop the duplicate fixture row",
+							file: "cleanup-example.txt",
+							line: 2,
+							evidence:
+								"The first fixture row already contains the same value.",
+							change: "Keep the first fixture row only.",
+						},
+					],
+				}),
+			);
+		};
+		peer.setResponses([verdict(), cleanupReview]);
 		primary.setResponses([
 			advisoryPush,
 			exchange({}),
 			async (ctx) => {
 				assert.equal(await git(remote, ["branch", "--list", "advisory"]), "");
 				const text = JSON.stringify(ctx.messages.at(-1));
-				assert.match(text, /REVIEW_COMPLETED/);
+				assert.match(text, /SIMPLIFICATION_REQUEST/);
 				assert.match(text, /Drop the duplicate fixture row/);
-				assert.match(
-					text,
-					/recommended, not required.*explain any disagreement/,
+				assert.doesNotMatch(text, /may now run the original git push/);
+				return exchange(
+					message("SIMPLIFICATION_RESULT", 1, {
+						head: advisoryTip,
+						items: [
+							{
+								id: "S1",
+								status: "declined",
+								evidence:
+									"The same file has a staged change that must be left alone.",
+							},
+						],
+					}),
 				);
+			},
+			(ctx) => {
+				const text = JSON.stringify(ctx.messages.at(-1));
+				assert.match(text, /REVIEW_COMPLETED/);
 				assert.match(text, /may now run the original git push/);
 				return advisoryPush;
 			},
-			reply("Pushed the reviewed commit without applying suggestions."),
+			reply("Pushed the reviewed commit after declining the suggestion."),
 		]);
 		const beforeAdvisory = peer.state.callCount;
 		await session.prompt("Push the reviewed changes");
@@ -1535,6 +1566,96 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		assert.equal(await g("status", "--porcelain"), advisoryStatus);
 		assert.equal(await g("show", ":cleanup-example.txt"), "keep fixture row");
 		await g("restore", "--staged", "--worktree", "--", "cleanup-example.txt");
+		assert.equal(await g("status", "--porcelain"), status);
+
+		const cleanupPush = call("bash", {
+			command: "git push origin HEAD:refs/heads/cleanup-applied",
+		});
+		let cleanupTip = "";
+		peer.setResponses([
+			verdict(),
+			cleanupReview,
+			(ctx) => {
+				assert.match(
+					JSON.stringify(ctx.messages.at(-1)),
+					new RegExp(cleanupTip),
+				);
+				assert.doesNotMatch(
+					JSON.stringify(ctx.messages),
+					/Drop the duplicate fixture row/,
+				);
+				return call("review_diff", { path: "cleanup-example.txt" });
+			},
+			(ctx) => {
+				assert.match(JSON.stringify(ctx.messages.at(-1)), /\+keep fixture row/);
+				assert.equal(
+					JSON.stringify(ctx.messages.at(-1)).match(/\+keep fixture row/g)
+						?.length,
+					1,
+				);
+				return verdict();
+			},
+		]);
+		primary.setResponses([
+			cleanupPush,
+			exchange({}),
+			async (ctx) => {
+				const text = JSON.stringify(ctx.messages.at(-1));
+				assert.match(text, /SIMPLIFICATION_REQUEST/);
+				assert.doesNotMatch(text, /may now run the original git push/);
+				await writeFile(
+					join(work, "cleanup-example.txt"),
+					"keep fixture row\n",
+				);
+				await g(
+					"commit",
+					"--only",
+					"-m",
+					"Simplify fixture",
+					"--",
+					"cleanup-example.txt",
+				);
+				cleanupTip = await g("rev-parse", "HEAD");
+				return exchange(
+					message("SIMPLIFICATION_RESULT", 1, {
+						head: cleanupTip,
+						items: [
+							{
+								id: "S1",
+								status: "applied",
+								evidence:
+									"The committed fixture now has one row instead of two.",
+							},
+						],
+					}),
+				);
+			},
+			async (ctx) => {
+				const text = JSON.stringify(ctx.messages.at(-1));
+				assert.match(text, /fresh correctness round 2/);
+				assert.doesNotMatch(text, /may now run the original git push/);
+				assert.equal(
+					await git(remote, ["branch", "--list", "cleanup-applied"]),
+					"",
+				);
+				return exchange({});
+			},
+			(ctx) => {
+				const text = JSON.stringify(ctx.messages.at(-1));
+				assert.match(text, /REVIEW_COMPLETED/);
+				assert.match(text, /may now run the original git push/);
+				assert.ok(text.includes(cleanupTip));
+				return cleanupPush;
+			},
+			reply("Pushed after reviewing the committed cleanup."),
+		]);
+		const beforeCleanup = peer.state.callCount;
+		await session.prompt("Apply useful simplifications before pushing");
+		assert.equal(peer.state.callCount, beforeCleanup + 4);
+		assert.equal(
+			await git(remote, ["rev-parse", "refs/heads/cleanup-applied"]),
+			cleanupTip,
+		);
 		assert.equal(await g("status", "--porcelain"), status);
 
 		const approveWithoutPushing = async (pushCall: ReturnType<typeof call>) => {
@@ -1583,7 +1704,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		await session.prompt("Push after fresh review");
 		assert.equal(
 			await git(remote, ["rev-parse", "refs/heads/revoked"]),
-			advisoryTip,
+			cleanupTip,
 		);
 
 		await approveWithoutPushing(revokedPush);
@@ -1633,7 +1754,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		await session.prompt("Push with the trigger disabled");
 		assert.equal(
 			await git(remote, ["rev-parse", "refs/heads/disabled"]),
-			advisoryTip,
+			cleanupTip,
 		);
 		await configure("test");
 		primary.setResponses([

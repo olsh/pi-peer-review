@@ -136,7 +136,7 @@ for (const ps of [[0], [1], [2], [3], [3, 0, 2]])
 		assert.match(request, /Fix bugs and edge cases without asking/);
 		assert.match(request, /restores intended behavior/);
 		assert.match(request, /not by patch size or finding severity/);
-		assert.match(request, /Simplification suggestions are advisory/);
+		assert.match(request, /separate apply-or-decline step/);
 		assert.match(request, /committed diff from headBeforeFix to HEAD/);
 		assert.match(request, /"headBeforeFix":"a"/);
 		assert.equal(r.w.phase, "remediate");
@@ -155,6 +155,19 @@ for (const ps of [[0], [1], [2], [3], [3, 0, 2]])
 			assert.match(r.snapshots[1][0], /"base":"base","tip":"b"/);
 			assert.doesNotMatch(r.snapshots[1][0], /caller/);
 		}
+		assert.equal(r.w.phase, "simplify");
+		out = await r.w.step(
+			message("SIMPLIFICATION_RESULT", r.w.round, {
+				head: "b",
+				items: [
+					{
+						id: "S1",
+						status: "declined",
+						evidence: "The existing test covers another failure path.",
+					},
+				],
+			}),
+		);
 		assert.equal(r.w.phase, "complete");
 		assert.equal(r.w.summary().fixed, ps.length);
 		const completion = JSON.parse(out);
@@ -591,32 +604,92 @@ await test("invalid advisory output is reported separately and does not fail the
 		/Simplification review unavailable[\s\S]+Completed/,
 	);
 });
-await test("the author assesses non-blocking recommendations only in the final reply", async () => {
-	const r = rig([verdict([]), { suggestions: [sampleSuggestion] }], 1);
-	const result = JSON.parse(await r.w.step({}));
+const decline = {
+	id: "S1",
+	status: "declined",
+	evidence: "The retained case would not cover the boundary input.",
+};
+const apply = {
+	id: "S1",
+	status: "applied",
+	evidence:
+		"Removed the duplicate; the retained case still exercises the same failure.",
+};
+const suggest = { suggestions: [sampleSuggestion] };
+
+await test("a decision is required for every suggestion, but declining leaves correctness and the tip unchanged", async () => {
+	const r = rig([verdict([]), suggest], 1);
+	const request = JSON.parse(await r.w.step({}));
+	assert.equal(request.type, "SIMPLIFICATION_REQUEST");
+	assert.equal(request.payload.headBeforeCleanup, "a");
+	assert.deepEqual(request.payload.items, [{ ...sampleSuggestion, id: "S1" }]);
+	assert.equal(r.w.phase, "simplify");
+	assert.match(
+		request.payload.task,
+		/Apply each verified, in-scope simplification/,
+	);
+	assert.match(request.payload.task, /concrete reason for each decline/);
+	assert.match(
+		await r.w.step(
+			message("SIMPLIFICATION_RESULT", 1, { head: "a", items: [] }),
+		),
+		/Missing IDs/,
+	);
+	const report = { head: "a", items: [decline] };
+	const result = JSON.parse(
+		await r.w.step(message("SIMPLIFICATION_RESULT", 1, report)),
+	);
 	assert.equal(result.type, "REVIEW_COMPLETED");
-	assert.deepEqual(result.payload.simplification, {
-		status: "complete",
-		suggestions: [sampleSuggestion],
-	});
+	assert.equal(result.payload.findings, 0);
+	assert.deepEqual(result.payload.simplificationReport, report);
 	assert.equal(r.w.phase, "complete");
 	assert.equal(r.w.scope?.tip, "a");
-	assert.deepEqual(result.payload.fixedChanges, []);
-	assert.match(result.payload.task, /If none were made, say so/);
-	assert.match(result.payload.task, /Independently assess/);
-	assert.match(result.payload.task, /separately as recommended, not required/);
-	assert.match(result.payload.task, /briefly explain any disagreement/);
-	assert.match(result.payload.task, /Do not apply them or ask for approval/);
-	assert.match(
-		result.payload.task,
-		/does not delay an otherwise authorized push/,
-	);
 	assert.match(
 		r.transcript.snapshot(),
-		/Simplification \(advisory\)[\s\S]+Recommended \(not required\):[\s\S]+Completed/,
+		/Simplification \(advisory\)[\s\S]+S1 · Declined[\s\S]+Completed/,
 	);
 	assert.deepEqual(r.purposes, ["correctness", "simplification"]);
 	assert.equal(r.disposals(), 2);
+});
+
+await test("applied cleanups get a fresh correctness round even at the limit, without another suggestion pass", async () => {
+	const r = rig([verdict([]), suggest, verdict([])], 1);
+	await r.w.step({});
+	r.commit();
+	const report = { head: "b", items: [apply] };
+	assert.match(
+		await r.w.step(message("SIMPLIFICATION_RESULT", 1, report)),
+		/fresh correctness round 2/,
+	);
+	assert.equal(r.w.phase, "investigate");
+	assert.equal(r.w.roundLimit, 2);
+	const result = JSON.parse(await r.w.step({}));
+	assert.equal(result.type, "REVIEW_COMPLETED");
+	assert.deepEqual(result.payload.simplificationReport, report);
+	assert.equal(result.payload.rounds, 2);
+	assert.match(r.snapshots[2][0], /"base":"base","tip":"b"/);
+	assert.deepEqual(r.purposes, [
+		"correctness",
+		"simplification",
+		"correctness",
+	]);
+});
+
+await test("simplification reports cannot claim an uncommitted cleanup or give an incorrect HEAD", async () => {
+	for (const [item, head, commit, error] of [
+		[apply, "a", false, /requires a new commit/],
+		[apply, "wrong", true, /does not match the current review tip/],
+		[decline, "b", true, /HEAD changed without any applied/],
+	] as const) {
+		const r = rig([verdict([]), suggest]);
+		await r.w.step({});
+		if (commit) r.commit();
+		await assert.rejects(
+			r.w.step(message("SIMPLIFICATION_RESULT", 1, { head, items: [item] })),
+			error,
+		);
+		assert.notEqual(r.w.phase, "complete");
+	}
 });
 await test("an empty final net diff skips the simplification model call", async () => {
 	const r = rig([verdict([])]);

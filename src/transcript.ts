@@ -312,15 +312,23 @@ export class Transcript {
 				else if (result.status === "complete") {
 					if (!result.suggestions.length)
 						this.add(label, "No simplification suggestions.", { role });
-					for (const s of result.suggestions)
+					for (const [i, s] of result.suggestions.entries())
 						this.add(
 							label,
-							`${s.title} (${s.category})\n${s.file}:${s.line}\nEvidence: ${s.evidence}\nRecommended (not required): ${s.change}`,
+							`S${i + 1} · ${s.title} (${s.category})\n${s.file}:${s.line}\nEvidence: ${s.evidence}\nSuggested change: ${s.change}`,
 							{ role },
 						);
 				}
 				break;
 			}
+			case "simplification-result":
+				for (const { id, status, evidence } of event.report.items)
+					this.add(
+						`${speaker("author", authorModel)} · Simplification · ${event.report.head.slice(0, 12)}`,
+						`${id} · ${status === "applied" ? "Applied" : "Declined"}\n${evidence}`,
+						{ role: "author" },
+					);
+				break;
 			case "fixes":
 				for (const { id, status, evidence } of event.report.items)
 					this.add(

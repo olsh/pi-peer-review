@@ -11,6 +11,7 @@ import {
 	string,
 	repeat,
 	resolve,
+	simplificationResult,
 	type Finding,
 } from "./protocol.ts";
 import {
@@ -30,6 +31,10 @@ export type WorkflowEvent =
 	| { type: "dispute"; ids: string[] }
 	| { type: "reviewer-retry"; round: number; purpose?: ReviewPurpose }
 	| { type: "simplification"; result: SimplificationResult }
+	| {
+			type: "simplification-result";
+			report: ReturnType<typeof simplificationResult>;
+	  }
 	| { type: "findings"; round: number; items: Finding[]; explanation: string }
 	| { type: "author"; round: number; items: ReturnType<typeof author> }
 	| { type: "reviewer"; round: number; items: ReturnType<typeof replies> }
@@ -54,6 +59,7 @@ export type Phase =
 	| "investigate"
 	| "debate"
 	| "remediate"
+	| "simplify"
 	| "complete"
 	| "failed";
 async function structured<T>(
@@ -91,6 +97,11 @@ export class Workflow {
 		evidence: string;
 	}[] = [];
 	simplification: SimplificationResult = { status: "not-run" };
+	private simplificationReport?: ReturnType<typeof simplificationResult>;
+	private verificationRound = 0;
+	get roundLimit() {
+		return Math.max(this.cfg.review.maxRounds, this.verificationRound);
+	}
 	current: Finding[] = [];
 	agent?: Reviewer;
 	scope?: Scope;
@@ -121,7 +132,7 @@ export class Workflow {
 					reason,
 					summary: this.summary(),
 					fixedChanges: this.fixedChanges,
-					task: "Tell the user why the review did not complete. Briefly summarize any committed fixes in fixedChanges without implying that the review passed or that a push is ready.",
+					task: "Tell the user why the review did not complete. Briefly summarize any committed fixes in fixedChanges and committed simplifications in summary.simplificationReport without implying that the review passed or that a push is ready.",
 				}),
 			),
 		);
@@ -144,6 +155,7 @@ export class Workflow {
 			disputed: counts("disputed"),
 			fixed: this.history.filter((f) => f.fix === "fixed").length,
 			simplification: this.simplification,
+			simplificationReport: this.simplificationReport,
 			stopReason: this.stopReason,
 		};
 	}
@@ -208,7 +220,7 @@ export class Workflow {
 				"Debate limit reached with disputed findings; user resolution required",
 			);
 		const more = repeat(this.current, this.cfg.review.continueThreshold);
-		if (more && this.round < this.cfg.review.maxRounds) {
+		if (more && this.round < this.roundLimit) {
 			this.nextRound();
 			this.host.note({
 				type: "status",
@@ -218,18 +230,95 @@ export class Workflow {
 				`Confirmed severity requires a fresh round ${this.round}. Call peer_review_exchange with reply={}.`,
 			);
 		}
-		this.scope = await this.host.snapshot();
+		if (this.simplification.status === "not-run") {
+			const scope = await this.host.snapshot();
+			this.scope = scope;
+			this.host.signal.throwIfAborted();
+			const simplification = await this.simplify(scope);
+			this.host.signal.throwIfAborted();
+			await this.host.snapshot();
+			this.host.signal.throwIfAborted();
+			this.simplification = simplification;
+			this.host.note({ type: "simplification", result: simplification });
+			const items = this.simplificationItems();
+			if (items.length) {
+				this.phase = "simplify";
+				this.host.note({
+					type: "status",
+					text: "Waiting for the author to apply or decline simplification suggestions.",
+				});
+				return this.output(
+					JSON.stringify(
+						message("SIMPLIFICATION_REQUEST", this.round, {
+							checkout: scope.root,
+							headBeforeCleanup: scope.tip,
+							items,
+							task: [
+								"Independently assess every suggestion against the code, callers and tests. Apply each verified, in-scope simplification that preserves behavior and meaningful coverage now; do not leave an agreed safe change for later.",
+								"Decline any suggestion you disagree with, cannot verify, or cannot safely apply and test. Give a concrete reason for each decline; declining does not fail correctness review. Do not expand scope or ask for permission to expand it in this step.",
+								"Work only in the specified checkout. Leave unrelated staged and unstaged edits alone and decline changes that cannot be isolated. Run relevant checks, and commit only the verified cleanup as a new commit without amending or rewriting history. If a change cannot be completed safely, leave no edits from the attempt and report it declined.",
+								"Do not push. If anything was applied, inspect the committed diff from headBeforeCleanup to HEAD before reporting what changed and what passed. The new tip must receive a fresh correctness review before handoff. If everything was declined, leave HEAD unchanged.",
+								`Submit peer_review_exchange with reply={version:1,type:"SIMPLIFICATION_RESULT",round:${this.round},payload:{items:[{id,status:"applied"|"declined",evidence:"specific change and checks, or reason for declining"}],head:"<full commit at HEAD>"}}.`,
+							].join(" "),
+						}),
+					),
+				);
+			}
+		} else {
+			await this.host.snapshot();
+			this.host.signal.throwIfAborted();
+		}
+		return this.complete();
+	}
+	private simplificationItems() {
+		return this.simplification.status === "complete"
+			? this.simplification.suggestions.map((item, i) => ({
+					...item,
+					id: `S${i + 1}`,
+				}))
+			: [];
+	}
+	private async recordSimplifications(value: unknown) {
+		let report: ReturnType<typeof simplificationResult>;
+		try {
+			report = simplificationResult(
+				value,
+				this.round,
+				this.simplificationItems().map(({ id }) => id),
+			);
+		} catch (e) {
+			return this.repair(e);
+		}
+		this.invalid = 0;
+		const applied = report.items.some(({ status }) => status === "applied");
+		const scope = await this.host.snapshot(applied ? "fix" : undefined);
 		this.host.signal.throwIfAborted();
-		const simplification = await this.simplify(this.scope);
-		// Git-state changes or cancellation during the advisory pass fail the workflow.
-		this.host.signal.throwIfAborted();
-		await this.host.snapshot();
-		this.host.signal.throwIfAborted();
-		this.simplification = simplification;
-		this.host.note({ type: "simplification", result: simplification });
+		check(
+			report.head === scope.tip,
+			"Simplification report HEAD does not match the current review tip",
+		);
+		check(
+			applied === (scope.tip !== this.scope?.tip),
+			applied
+				? "Applying a simplification requires a new commit"
+				: "HEAD changed without any applied simplifications",
+		);
+		this.simplificationReport = report;
+		this.host.note({ type: "simplification-result", report });
+		if (!applied) return this.complete();
+		this.scope = scope;
+		this.nextRound();
+		this.verificationRound = this.round;
+		const text = `Review the committed simplifications in fresh correctness round ${this.round}. Call peer_review_exchange with reply={}.`;
+		this.host.note({ type: "status", text });
+		return this.output(text);
+	}
+	private complete() {
 		this.phase = "complete";
 		this.stopReason =
-			(more ? "Round limit reached" : "Continuation threshold not met") +
+			(repeat(this.current, this.cfg.review.continueThreshold)
+				? "Round limit reached"
+				: "Continuation threshold not met") +
 			(this.current.some((f) => f.fix === "fixed")
 				? "; final fixes have not had another independent full review"
 				: "");
@@ -245,7 +334,7 @@ export class Workflow {
 					fixedChanges: this.fixedChanges,
 					task: [
 						"In your final reply to the user, briefly report the review outcome and what changed to fix confirmed findings across all rounds, even if the last round found nothing. Use fixedChanges to describe the actual committed changes, not just the issue titles or counts. Group related fixes. If none were made, say so.",
-						"Independently assess any simplification suggestions and list them separately as recommended, not required. Say whether you agree, and briefly explain any disagreement or uncertainty. Do not apply them or ask for approval as part of this review. Assessment is for the final reply only: it requires no further exchange and does not delay an otherwise authorized push.",
+						"Report simplification outcomes separately from correctness findings. If simplificationReport is present, briefly summarize what was applied and why any suggestions were declined. Do not reapply them or start another simplification pass.",
 					].join(" "),
 				}),
 			),
@@ -295,6 +384,7 @@ export class Workflow {
 			this.phase = "debate";
 			return this.authorRequest();
 		}
+		if (this.phase === "simplify") return this.recordSimplifications(value);
 		const confirmed = this.current.filter((f) => f.state === "confirmed");
 		const open = this.current.filter((f) => f.state === "open");
 		if (this.phase === "remediate") {
@@ -390,7 +480,7 @@ export class Workflow {
 					debate: answer,
 					task: [
 						"Address every confirmed defect, regardless of priority. Prefer the smallest in-scope fix supported by the evidence; confirming a defect does not endorse the reviewer's proposed remedy or speculative extensions.",
-						"Fix bugs and edge cases without asking when the fix restores intended behavior. Judge scope by what the change does, not by patch size or finding severity. Simplification suggestions are advisory, not remediation tasks.",
+						"Fix bugs and edge cases without asking when the fix restores intended behavior. Judge scope by what the change does, not by patch size or finding severity. Keep simplification suggestions out of correctness fixes; they have a separate apply-or-decline step.",
 						"Before making a fix that adds functionality or substantially changes intended behavior, use ask_user if available in the primary session. Explain the specific proposed behavior change and why it would address the finding. Wait for explicit approval before editing; a declined, missing, canceled, or ambiguous answer is not approval.",
 						"Without approval, use an in-scope fix if possible. Otherwise report the finding as unresolved (status failed), explaining what would change and why it was not applied. Still fix and report other confirmed findings that can be addressed. Submit FIX_RESULT to close the review without a push handoff; do not retry the push.",
 						"If ask_user was unavailable and no in-scope fix existed, submit FIX_RESULT and wait for the review to end before asking in chat whether to make the specific change. Do not ask again if the user already declined. If the user later explicitly approves, apply only the approved change, commit it, and start a fresh review of the original checkout and scope; do not resume the failed review.",

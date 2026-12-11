@@ -88,7 +88,7 @@ export default function extension(pi: ExtensionAPI) {
 			.join(", ");
 		ctx.ui.setStatus(
 			statusKey,
-			`PR (${w.cfg.reviewer.model}${cost ? ` ${cost}` : ""}) ${w.round}/${w.cfg.review.maxRounds}${counts ? `: ${counts}` : ""}`,
+			`PR (${w.cfg.reviewer.model}${cost ? ` ${cost}` : ""}) ${w.round}/${w.roundLimit}${counts ? `: ${counts}` : ""}`,
 		);
 	};
 	async function close(ctx: ExtensionContext, r: Run, reason?: string) {
@@ -141,9 +141,12 @@ export default function extension(pi: ExtensionAPI) {
 		const costText = cost ? ` · Reviewer ${cost}` : "";
 		const result = r.wf?.summary();
 		const advisory = result?.simplification;
+		const applied = result?.simplificationReport?.items.filter(
+			({ status }) => status === "applied",
+		).length;
 		const advisoryText =
 			advisory?.status === "complete"
-				? ` · ${count(advisory.suggestions.length, "simplification suggestion")}`
+				? ` · ${count(advisory.suggestions.length, "simplification suggestion")}${applied === undefined ? "" : ` · ${applied} applied`}`
 				: advisory?.status === "unavailable"
 					? " · Simplification review unavailable"
 					: "";
