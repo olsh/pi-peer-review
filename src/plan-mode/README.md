@@ -8,7 +8,7 @@ Adapted from Pi 1.8.0’s [Plan Mode](https://github.com/earendil-works/pi/tree/
 
 ## Revisions and warnings
 
-When the advisor prompts a revision, Plan Mode aligns corresponding steps and compares their original Markdown, including the heading, goal, constraints, continuation lines, and nested blocks. Shared text appears once. The terminal strikes through removed spans and highlights additions. RPC and print use `⟦−old text⟧` and `⟦+new text⟧`. Inserted, deleted, substantially rewritten, or very large blocks use whole-line `−` and `+` prefixes instead. Version 2 stores the clean Markdown separately; both legacy line-diff formats still render and recover the clean plan.
+When the advisor prompts a revision, Plan Mode publishes only the revised Markdown, without a diff. Saved plan diffs are still read as clean plans in the interactive terminal and model context; existing transcripts are not rewritten.
 
 Plan Mode adds no per-run request, context, evidence, or time budgets. Pi and the selected providers still enforce their own limits, and you can cancel a run at any time.
 
@@ -20,4 +20,4 @@ The primary drafts and revises privately; its requests use Pi’s system-aware c
 
 Active workspace-scoped native readers and `plan_git` are available to both models, subject to Pi permissions. `plan_git` can read root Git status, staged/unstaged diffs, and recent history. `plan_batch {}` lists available inspections or accepts `calls` with `name` and `args`. Other shells, writers, unrestricted runners and unverified custom/MCP tools stay out. These guards are not an OS sandbox.
 
-With the advisor On, its provider receives the draft, explicit goal and unmodified Refine text (if any), workspace guidance and permitted inspection results. These can include uncommitted or ignored files. Ordinary chat history, reasoning and the primary’s private evidence are not forwarded to the advisor. Nested tool activity can appear in Pi’s RPC events and metadata; the final diff intentionally retains struck-through lines. Old transcripts are not rewritten.
+With the advisor On, its provider receives the draft, explicit goal and unmodified Refine text (if any), workspace guidance and permitted inspection results. These can include uncommitted or ignored files. Ordinary chat history, reasoning and the primary’s private evidence are not forwarded to the advisor. Nested tool activity can appear in Pi’s RPC events and metadata.

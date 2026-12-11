@@ -34,10 +34,6 @@ import { Type } from "typebox";
 import { localGit } from "../src/git.ts";
 import { loadAdvisor } from "../src/plan-mode/advisor.ts";
 import {
-	cleanPlanMessage,
-	planMessage,
-} from "../src/plan-mode/plan-display.ts";
-import {
 	batchTool,
 	gitTool,
 	handoffTool,
@@ -52,8 +48,9 @@ const draft =
 	"Plan:\nGoal: Move safely\n1. **Prepare.**\n2. **Switch all callers.**";
 const revised =
 	"## Plan:\nGoal: Move safely\n1. **Prepare.**\n2. **Roll out gradually.**";
-const diff =
+const legacyDiff =
 	"⟦+## ⟧Plan:\nGoal: Move safely\n1. **Prepare.**\n− 2. **Switch all callers.**\n+ 2. **Roll out gradually.**";
+const processFinalPlan = "Plan:\n1. Keep this line instead.";
 const concern = "SECRET_CRITIQUE: rollback is missing";
 const deniedBash = "printf '%s\\n' DENIED_BASH_OUTPUT";
 const execute = "Execute the plan (track progress)";
@@ -438,7 +435,7 @@ await test("settings have only toggle and model; legacy On keeps its model but c
 	assert.equal((await loadAdvisor(f.home))?.enabled, false);
 });
 
-await test("streams no draft or critique, publishes one diff, and executes only the clean final plan", async (t) => {
+await test("publishes and executes only the final plan without leaking the draft or critique", async (t) => {
 	const f = await setup(t);
 	await f.enable();
 	f.primary.setResponses([reply("Old answer")]);
@@ -503,7 +500,7 @@ await test("streams no draft or critique, publishes one diff, and executes only 
 		},
 	);
 	assert.equal(f.advisor.state.callCount, 1);
-	assert.deepEqual(f.presentedPlans, [diff]);
+	assert.deepEqual(f.presentedPlans, [revised]);
 	assert.match(f.status.get("plan-mode") ?? "", /1\/2/);
 	assert.deepEqual(f.widget, [
 		"☑ 1. <b>Prepare.</b>",
@@ -516,16 +513,12 @@ await test("streams no draft or critique, publishes one diff, and executes only 
 		publicStream,
 		/Switch all callers|Roll out gradually|SECRET_CRITIQUE|HIDDEN_THINKING|DRAFT_PREAMBLE|REVISION_RATIONALE/,
 	);
-	assert.doesNotMatch(
-		f.publicEvents.join("\n"),
-		/SECRET_CRITIQUE|HIDDEN_THINKING|DRAFT_PREAMBLE|REVISION_RATIONALE|plan-todo-list/,
-	);
+	const privateText =
+		/Switch all callers|SECRET_CRITIQUE|HIDDEN_THINKING|DRAFT_PREAMBLE|REVISION_RATIONALE|plan-todo-list/;
+	assert.doesNotMatch(f.publicEvents.join("\n"), privateText);
 	await f.resume();
 	const replay = JSON.stringify(f.session.sessionManager.getBranch());
-	assert.doesNotMatch(
-		replay,
-		/SECRET_CRITIQUE|HIDDEN_THINKING|DRAFT_PREAMBLE|REVISION_RATIONALE|plan-todo-list/,
-	);
+	assert.doesNotMatch(replay, privateText);
 	assert.equal(
 		f.session.sessionManager
 			.getBranch()
@@ -575,13 +568,11 @@ await test("the primary receives an unfenced plan example and Markdown headings 
 	assert.ok(
 		final?.type === "custom_message" && final.customType === "plan-final",
 	);
-	assert.equal(
-		cleanPlanMessage(final.content, final.details),
-		markdownRevision,
-	);
+	assert.equal(final.content, markdownRevision);
+	assert.equal(final.details, undefined);
 });
 
-await test("after Stay and resume, the next request gets only clean plans from all three formats", async (t) => {
+await test("after Stay and resume, the next request gets only clean plans from new and legacy messages", async (t) => {
 	const f = await setup(t);
 	const manager = f.session.sessionManager;
 	const lines = [
@@ -599,12 +590,21 @@ await test("after Stay and resume, the next request gets only clean plans from a
 		changes: [{ kind: "remove", line: "1. OBSOLETE_OBJECT" }],
 		clean: "Plan:\n1. Clean object plan",
 	});
+	manager.appendCustomMessageEntry(
+		"plan-final",
+		"Plan:\n1. ⟦−OBSOLETE_INLINE⟧⟦+Clean inline plan⟧",
+		true,
+		{
+			version: 2,
+			clean: "Plan:\n1. Clean inline plan",
+		},
+	);
 	await f.resume();
 	await f.enable();
 	await f.session.prompt("/plan");
 	f.advisor.setResponses([approve(concern), approve()]);
 	await f.plan(reply(draft), reply(revised));
-	assert.deepEqual(f.presentedPlans, [diff]);
+	assert.deepEqual(f.presentedPlans, [revised]);
 	await f.resume();
 	let checked = false;
 	await f.plan((ctx) => {
@@ -612,18 +612,16 @@ await test("after Stay and resume, the next request gets only clean plans from a
 		for (const plan of [
 			"Plan:\n1. Clean array plan",
 			"Plan:\n1. Clean object plan",
+			"Plan:\n1. Clean inline plan",
 			revised,
 		])
 			assert.ok(text.includes(JSON.stringify(plan).slice(1, -1)), text);
-		assert.doesNotMatch(
-			text,
-			/OBSOLETE_ARRAY|OBSOLETE_OBJECT|Switch all callers|⟦/,
-		);
+		assert.doesNotMatch(text, /OBSOLETE_|Switch all callers|⟦/);
 		checked = true;
 		return reply(revised);
 	});
 	assert.ok(checked);
-	assert.deepEqual(f.presentedPlans, [diff, revised]);
+	assert.deepEqual(f.presentedPlans, [revised, revised]);
 });
 
 await test("clarifying questions are published without review or an execution prompt", async (t) => {
@@ -696,7 +694,7 @@ await test("refining uses only the preceding clean plan and the refinement; no s
 	});
 	assert.deepEqual(
 		f.presentedPlans,
-		[diff, revised],
+		[revised, revised],
 		f.notifications.join("\n"),
 	);
 });
@@ -1018,7 +1016,7 @@ await test("the planner and advisor can each make more than nine requests with a
 	);
 	assert.equal(f.primary.state.callCount, readCount + 2);
 	assert.equal(f.advisor.state.callCount, readCount + 1);
-	assert.deepEqual(f.presentedPlans, [diff], f.notifications.join("\n"));
+	assert.deepEqual(f.presentedPlans, [revised], f.notifications.join("\n"));
 });
 
 await test("invalid, failed, interrupted and truncated drafts warn without exposing private content", async (t) => {
@@ -1357,7 +1355,7 @@ await test("only the primary gets native images and private evidence survives in
 			return reply(revised);
 		},
 	);
-	assert.deepEqual(f.presentedPlans, [diff]);
+	assert.deepEqual(f.presentedPlans, [revised]);
 	assert.match(authorEvidence, /"type":"image"/);
 	assert.match(authorEvidence, /REDACTION_APPLIED/);
 	assert.doesNotMatch(authorEvidence, /REDACTION_SENTINEL/);
@@ -1492,7 +1490,7 @@ await test("replay restores selection, keeps clean printed text and preserves no
 		...assistant,
 		provider: "pi-private-plan-prior",
 		timestamp,
-		content: [{ type: "text", text: diff }],
+		content: [{ type: "text", text: legacyDiff }],
 	});
 	const model = f.advisor.getModel();
 	sm.appendCustomEntry("plan-primary-selection", {
@@ -1553,7 +1551,7 @@ async function processFixture(t: TestContext) {
 	];
 }
 await test(
-	"real Pi print emits the final diff and exits nonzero on advisor or draft failure",
+	"real Pi print emits only the final plan and exits nonzero on advisor or draft failure",
 	{ timeout: 15_000 },
 	async (t) => {
 		const args = await processFixture(t);
@@ -1563,10 +1561,7 @@ await test(
 				windowsHide: true,
 			});
 		const { stdout } = await run("print");
-		assert.equal(
-			stdout.trim().replace(/\r\n/g, "\n"),
-			"Plan:\n1. ⟦−Remove⟧⟦+Keep⟧ this line⟦+ instead⟧.",
-		);
+		assert.equal(stdout.trim().replace(/\r\n/g, "\n"), processFinalPlan);
 		for (const [mode, warning] of [
 			["print-fail", "Plan Advisor unavailable. No plan was published."],
 			["print-draft-fail", "Plan draft request failed. No plan was published."],
@@ -1590,42 +1585,8 @@ await test(
 	},
 );
 
-await test("plan diffs have a plain-text fallback and distinguish insertions, deletions and unchanged text", () => {
-	assert.equal(planMessage(revised, draft).content, diff);
-	assert.equal(planMessage(revised, revised).content, revised);
-	assert.equal(
-		planMessage("Plan:\n1. Keep", "Plan:\n1. Keep\n2. Remove").content,
-		"Plan:\n1. Keep\n− 2. Remove",
-	);
-	assert.equal(
-		planMessage("Plan:\n1. Keep\n2. Add", "Plan:\n1. Keep").content,
-		"Plan:\n1. Keep\n+ 2. Add",
-	);
-});
-
-await test("the final plan terminal renderer applies a struck-through removal and highlighted addition", async (t) => {
-	const f = await setup(t);
-	const renderer = f.session.extensionRunner.getMessageRenderer("plan-final");
-	assert.ok(renderer);
-	const theme = {
-		style: (
-			line: string,
-			options: { fg: string; strikethrough?: boolean; bold?: boolean },
-		) => `${options.fg}:${options.strikethrough ? "strike" : "bold"} ${line}`,
-	} as ExtensionUIContext["theme"];
-	const lines =
-		renderer(
-			{ ...planMessage(revised, draft), role: "custom", timestamp: Date.now() },
-			{ expanded: false, outputPad: 1, keyText: () => "", keyHint: () => "" },
-			theme,
-		)
-			?.render(80)
-			.join("\n") ?? "";
-	assert.match(lines, /error:strike − 2\. \*\*Switch all callers/);
-	assert.match(lines, /success:bold \+ 2\. \*\*Roll out gradually/);
-});
 await test(
-	"real Pi RPC sends only the final diff and replays it once",
+	"real Pi RPC sends only the final plan and replays it once",
 	{ timeout: 15_000 },
 	async (t) => {
 		const child = spawn(process.execPath, await processFixture(t), {
@@ -1681,18 +1642,30 @@ await test(
 		}
 		assert.ok(entries, stderr);
 		assert.ok(lastFinal >= 0 && menuIndex > lastFinal);
-		assert.doesNotMatch(output.join("\n"), /PRIVATE_RPC_|extension_error/);
+		assert.doesNotMatch(
+			output.join("\n"),
+			/PRIVATE_RPC_|extension_error|Remove this line|⟦/,
+		);
 		assert.doesNotMatch(
 			output
 				.filter((line) => line.includes('"type":"message_update"'))
 				.join("\n"),
 			/Remove this line|Keep this line instead/,
 		);
-		assert.match(
-			output[lastFinal],
-			/1\. ⟦−Remove⟧⟦\+Keep⟧ this line⟦\+ instead⟧\./,
+		assert.equal(
+			JSON.parse(output[lastFinal]).message.content,
+			processFinalPlan,
 		);
-		assert.equal((entries.match(/"customType":"plan-final"/g) ?? []).length, 1);
+		const replay = JSON.parse(entries).data.entries as {
+			customType?: string;
+			content?: string;
+		}[];
+		assert.deepEqual(
+			replay
+				.filter(({ customType }) => customType === "plan-final")
+				.map(({ content }) => content),
+			[processFinalPlan],
+		);
 	},
 );
 

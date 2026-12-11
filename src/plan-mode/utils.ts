@@ -118,7 +118,7 @@ function scanPlan(lines: readonly string[]) {
 /** Parse a plan; diagnostics must not quote the private reply. */
 export function parsePlanBlock(
 	message: string,
-): { plan: Plan; starts: number[] } | { error: string } {
+): { plan: Plan } | { error: string } {
 	const lines = message.split(/\r?\n/);
 	const { heading, prose } = scanPlan(lines);
 	if (heading < 0)
@@ -136,7 +136,6 @@ export function parsePlanBlock(
 		};
 	const baseIndent = first[1].length;
 	const steps: TodoItem[] = [];
-	const starts: number[] = [];
 	const seen = new Set<number>();
 	let bodyIndent = baseIndent;
 	let nestedIndent: number | undefined;
@@ -207,27 +206,13 @@ export function parsePlanBlock(
 		seen.add(step);
 		bodyIndent = baseIndent + match[2].length + 1 + match[3].length;
 		steps.push({ step, text: match[4].trim(), completed: false });
-		starts.push(i - heading);
 	}
-	return {
-		plan: { text: lines.slice(heading, i).join("\n").trim(), steps },
-		starts,
-	};
+	return { plan: { text: lines.slice(heading, i).join("\n").trim(), steps } };
 }
 
 export function extractPlan(message: string) {
 	const parsed = parsePlanBlock(message);
 	return "plan" in parsed ? parsed.plan : undefined;
-}
-
-/** Split an accepted plan using the same top-level item boundaries as progress tracking. */
-export function planSourceBlocks(text: string): string[] | undefined {
-	const parsed = parsePlanBlock(text);
-	if ("error" in parsed || parsed.plan.text !== text) return;
-	const lines = text.split("\n");
-	return [0, ...parsed.starts].map((start, i) =>
-		lines.slice(start, parsed.starts[i]).join("\n"),
-	);
 }
 
 function completionMarker(line: string): number | undefined {

@@ -42,7 +42,7 @@ New settings automatically share callable tools marked read-only by Pi, subject 
 
 Automatic advisor feedback is off by default. Run `/plan-advisor-settings` to select a **Model**, then reopen it and set **Advisor → On**. Legacy settings retain their model and start Off. With the advisor On, the draft and permitted workspace evidence can be sent to that provider, including uncommitted content. Native inspection is automatic; Pi permissions still apply. The primary can use active Bash to draft the plan, but the advisor cannot.
 
-`/plan` shows one final plan with deletions struck through and additions highlighted. The draft and critique stay private, and only **Execute** starts work on the clean plan. See the [Plan Mode README](src/plan-mode/README.md) for tool scope and data sharing.
+`/plan` shows only the final plan, without a diff. The draft and critique stay private, and only **Execute** starts work on the plan. See the [Plan Mode README](src/plan-mode/README.md) for tool scope and data sharing.
 
 ## Use it
 

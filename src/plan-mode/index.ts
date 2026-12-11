@@ -115,7 +115,7 @@ type Planning = {
 	bridgeId?: string;
 	callId?: string;
 	result?:
-		| { plan: Plan; before?: string; status: string }
+		| { plan: Plan; status: string }
 		| { question: string }
 		| { error: string };
 };
@@ -331,8 +331,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 		if (!flow.print) return;
 		if ("error" in flow.result) return { error: flow.result.error };
 		if ("question" in flow.result) return { text: flow.result.question };
-		const { plan, before } = flow.result;
-		return { text: planMessage(plan.text, before).content };
+		return { text: flow.result.plan.text };
 	}
 	function abortedDraft(flow: Planning): DispatchAnswer {
 		// Print mode needs an error stop reason; the UI notification isn't printed.
@@ -499,7 +498,6 @@ export function installPlanMode(pi: ExtensionAPI) {
 			} else if (revising) {
 				flow.result = {
 					plan: parsed.plan,
-					before: flow.draft?.text,
 					status:
 						"Plan mode — revised after advisor feedback (not re-reviewed)",
 				};
@@ -1286,12 +1284,12 @@ export function installPlanMode(pi: ExtensionAPI) {
 			);
 			return;
 		}
-		const { plan, before, status } = result;
+		const { plan, status } = result;
 		const published = generation;
 		todoItems = plan.steps;
 		persistState();
 		if (!flow.print)
-			pi.sendMessage(planMessage(plan.text, before), { triggerTurn: false });
+			pi.sendMessage(planMessage(plan.text), { triggerTurn: false });
 		if (!ctx.hasUI) return;
 		const choice = await ctx.ui.select(status, [
 			"Execute the plan (track progress)",
