@@ -1,11 +1,12 @@
 // Scripted providers, real Pi JSON-RPC serialization. No credentials required.
 import { fileURLToPath } from "node:url";
-import { getCurrentSystemPrompt } from "@earendil-works/pi-ai";
+import { getCurrentTools } from "@earendil-works/pi-ai";
 import {
 	fauxAssistantMessage,
 	fauxProvider,
 	fauxText,
 	fauxThinking,
+	fauxToolCall,
 } from "@earendil-works/pi-ai/providers/faux";
 import {
 	createAgentSession,
@@ -17,6 +18,7 @@ import {
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import { submitPlan } from "../src/plan-mode/plan-submission.ts";
 
 const [cwd, agentDir, mode] = process.argv.slice(2);
 process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -28,10 +30,14 @@ const advisor = fauxProvider({
 	provider: "rpc-advisor",
 	models: [{ id: "test" }],
 });
-const draft = fauxAssistantMessage([
-	fauxThinking("PRIVATE_RPC_THINKING"),
-	fauxText("PRIVATE_RPC_DRAFT_PREAMBLE\n\nPlan:\n1. Remove this line."),
-]);
+const draft = fauxAssistantMessage(
+	[
+		fauxThinking("PRIVATE_RPC_THINKING"),
+		fauxText("PRIVATE_RPC_DRAFT_PREAMBLE"),
+		fauxToolCall(submitPlan, { steps: [{ title: "Remove this line." }] }),
+	],
+	{ stopReason: "toolUse" },
+);
 if (mode === "print-draft-fail") {
 	primary.setResponses([
 		fauxAssistantMessage("PRIVATE_RPC_INVALID_DRAFT", {
@@ -45,28 +51,26 @@ if (mode === "print-draft-fail") {
 	primary.setResponses([
 		draft,
 		(ctx) => {
-			const plan =
-				"PRIVATE_RPC_REVISION_RATIONALE\n\nPlan:\n1. Keep this line instead.";
-			const askedForRecap = getCurrentSystemPrompt(ctx.messages).includes(
-				'"decisions"',
+			const askedForRecap = getCurrentTools(ctx.messages).some(
+				({ name, parameters }) =>
+					name === submitPlan && "decisions" in parameters.properties,
 			);
-			if (mode === "print")
-				// Model a budget with room for the Markdown response, but not the recap.
-				return fauxAssistantMessage(plan, {
-					stopReason: askedForRecap ? "length" : "stop",
-				});
+			const steps = [{ title: "Keep this line instead." }];
+			const decisions = [
+				{ id: 1, outcome: "accepted", suggestion: "rollout", reason: "risk" },
+			];
 			return fauxAssistantMessage(
-				JSON.stringify({
-					plan,
-					decisions: [
-						{
-							id: 1,
-							outcome: "accepted",
-							suggestion: "rollout",
-							reason: "risk",
-						},
-					],
-				}),
+				[
+					fauxText("PRIVATE_RPC_REVISION_RATIONALE"),
+					fauxToolCall(
+						submitPlan,
+						askedForRecap ? { steps, decisions } : { steps },
+					),
+				],
+				// Model a budget with room for the plan steps, but not the recap.
+				{
+					stopReason: mode === "print" && askedForRecap ? "length" : "toolUse",
+				},
 			);
 		},
 	]);

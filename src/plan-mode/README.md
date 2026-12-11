@@ -2,7 +2,7 @@
 
 Adapted from Pi 1.8.0’s [Plan Mode](https://github.com/earendil-works/pi/tree/800bd82733d8ef7bbface0d9dc687b9bb857af19/packages/coding-agent/examples/extensions/plan-mode) under the [MIT license](LICENSE). Loaded by default with `pi-peer-review`. See the [package README](../../README.md#plan-mode-and-plan-advisor) for configuration.
 
-- Run `/plan` (Ctrl+Alt+P or `--plan`) and request a numbered plan. `/plan <goal>` supplies a separate goal. Bold step titles become progress labels.
+- Run `/plan` (Ctrl+Alt+P or `--plan`) and describe what to plan. `/plan <goal>` supplies a separate goal. Plan Mode numbers the steps and uses their titles as progress labels.
 - Automatic feedback is off by default. Use `/plan-advisor-settings` to select a model and turn the advisor On. Legacy settings keep their model but start Off.
 - **Execute**, **Stay**, and **Refine** operate on the clean plan. `/todos` shows progress. Standalone `<!-- [DONE:n] -->` comments (or legacy `[DONE:n]`) mark steps complete and update the checklist. Mode and progress follow the active branch.
 
@@ -14,7 +14,9 @@ The recap is a terminal/RPC UI notification, not part of the plan, saved history
 
 Plan Mode adds no per-run request, context, evidence, or time budgets. Pi and the selected providers still enforce their own limits, and you can cancel a run at any time.
 
-An invalid-draft warning means Plan Mode did not accept the primary planner’s reply. It does not mean the advisor rejected it. The expected format is an unfenced `Plan:` heading with top-level numbered steps. Standalone Markdown variants such as `## Plan` and `**Plan**:` also work. The warning reports the validation failure (for example, a missing heading or duplicate step numbers) without quoting the private reply. Failed, interrupted, and output-limited requests have separate messages. Warnings omit provider diagnostics. An invalid draft or an unsuccessful or cancelled review or revision never offers a plan for execution.
+The primary submits drafts and revisions as structured steps through `plan_submit`. This private output channel cannot execute tools or start work. Plan Mode validates the steps and generates the Markdown heading, numbering, and checklist itself. The primary model must support tool calls; a free-form Markdown reply is not treated as a plan.
+
+An invalid-draft warning means Plan Mode did not accept the primary planner’s submission, not that the advisor rejected it. Warnings distinguish missing or invalid submissions from failed, interrupted, or output-limited requests without quoting the private reply or exposing provider diagnostics. An invalid draft or an unsuccessful or cancelled review or revision never offers a plan for execution.
 
 ## Tools and data
 

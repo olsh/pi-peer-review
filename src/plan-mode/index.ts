@@ -22,7 +22,6 @@ import { Type } from "typebox";
 import { check } from "../protocol.ts";
 import {
 	advisorDecisions,
-	revisionEnvelope,
 	reviseWithRecap,
 	reviseWithoutRecap,
 	type AdvisorConcern,
@@ -44,11 +43,11 @@ import {
 	renderPlan,
 } from "./plan-display.ts";
 import {
-	normalizePlanningText,
-	planningText,
-	visibleText,
-	within,
-} from "./private-planner.ts";
+	parsePlanSubmission,
+	planSubmissionTool,
+	submitPlan,
+} from "./plan-submission.ts";
+import { planningText, visibleText, within } from "./private-planner.ts";
 import {
 	batchTool,
 	eligibleTool,
@@ -66,7 +65,6 @@ import {
 	completedSteps,
 	CompletionScanner,
 	markCompletedSteps,
-	parsePlanBlock,
 	type Plan,
 	type TodoItem,
 } from "./utils.ts";
@@ -76,15 +74,9 @@ const progressInstructions = `As soon as you finish a step, report what you comp
 <!-- [DONE:1] -->
 
 Use the exact step number and keep the comment delimiters. Do not put the marker in thinking or a code block, and do not save up markers for the final reply. End with a short summary of changes and verification, not a list of markers.`;
-const planFormat = `Write the literal line Plan: by itself. Do not wrap the plan in a code fence. After the heading, add optional Goal: and Constraints: lines, then a top-level numbered list with short, specific bold action titles. Use this format:
-
-Plan:
-1. **Inspect the affected code.** Identify the callers.
-2. **Verify the change.** Run the focused tests.
-
-Keep raw diagnostic output and private context out of the plan.`;
+const submissionInstructions = `When the plan is complete, call ${submitPlan} once with all steps in order. Do not combine the submission with inspection calls. Write short action titles and add detail only where useful. Plan Mode renders and numbers the plan. Keep raw diagnostic output and private context out of the submission.`;
 const drafting = `You are in Plan Mode. Plan the latest user request using the conversation and available tools. Use Bash only to inspect the workspace. Do not make changes or execute the plan. If plan_batch is available, use {} to list inspection tools. If you cannot verify something, note your assumption.
-Return only the complete plan. ${planFormat}
+${submissionInstructions}
 If you cannot draft without an answer from the user, instead return just one short paragraph starting with Question: and ending in a question mark.`;
 const questionType = "plan-question";
 const bridgeResult = "Planning run ended.";
@@ -388,6 +380,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 		);
 		const concerns = flow.concerns;
 		const revising = !!concerns;
+		const withDecisions = revising && recapEnabled(flow);
 		const fail = (reason: string) => {
 			flow.result = { error: `${reason} No plan was published.` };
 			return localResult(flow);
@@ -445,7 +438,8 @@ export function installPlanMode(pi: ExtensionAPI) {
 				{
 					role: "system" as const,
 					content: getCurrentSystemPrompt(context.messages),
-					toolsAdded: tools,
+					// This schema is an output channel, not an inspection capability.
+					toolsAdded: [...tools, planSubmissionTool(withDecisions)],
 					timestamp: Date.now(),
 				},
 				...history,
@@ -480,12 +474,42 @@ export function installPlanMode(pi: ExtensionAPI) {
 				return fail(`${request} did not complete.`);
 			const calls = response.content.filter((part) => part.type === "toolCall");
 			if (calls.length) {
-				if (
-					revising ||
-					(response.stopReason !== "toolUse" && response.stopReason !== "stop")
-				)
+				if (response.stopReason !== "toolUse" && response.stopReason !== "stop")
+					return invalid("The reply did not complete its tool calls.");
+				const submission = calls.find(({ name }) => name === submitPlan);
+				if (submission) {
+					if (calls.length !== 1)
+						return invalid(
+							"Submit the plan in a single call without other tool calls.",
+						);
+					if (submission.argumentsError !== undefined)
+						return invalid(
+							"The plan submission arguments were not valid JSON.",
+						);
+					const parsed = parsePlanSubmission(
+						submission.arguments,
+						withDecisions,
+					);
+					if ("error" in parsed) return invalid(parsed.error);
+					if (revising) {
+						flow.result = {
+							plan: parsed.plan,
+							status:
+								"Plan mode — revised after advisor feedback (not re-reviewed)",
+							advisorDecisions: withDecisions
+								? advisorDecisions(concerns, parsed.decisions)
+								: undefined,
+						};
+						return localResult(flow);
+					}
+					flow.draft = parsed.plan;
+					flow.bridgeId = bridgeId;
+					flow.readiness = "advisor";
+					return "bridge";
+				}
+				if (revising)
 					return invalid(
-						"The reply contained tool calls where text was required.",
+						`Expected a ${submitPlan} call, not an inspection call.`,
 					);
 				if (calls.some((call) => !tools.some(({ name }) => name === call.name)))
 					return fail("The planner requested an unavailable inspection tool.");
@@ -497,6 +521,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 			}
 			if (response.stopReason !== "stop")
 				return invalid("The provider reported tool use without a tool call.");
+			if (revising) return invalid(`Expected a ${submitPlan} call.`);
 			let raw: string;
 			try {
 				raw = planningText(response);
@@ -504,44 +529,19 @@ export function installPlanMode(pi: ExtensionAPI) {
 				return invalid("The reply contained unsupported control characters.");
 			}
 			if (!raw) return invalid("The reply contained no visible text.");
-			let decisions: unknown;
-			if (revising && recapEnabled(flow)) {
-				try {
-					const revision = revisionEnvelope(raw);
-					raw = normalizePlanningText(revision.plan);
-					decisions = revision.decisions;
-				} catch {
-					return invalid("Expected a JSON object with a valid plan string.");
-				}
-			}
-			const parsed = parsePlanBlock(raw);
-			if ("error" in parsed) {
-				if (revising || !raw.startsWith("Question:"))
-					return invalid(parsed.error);
-				const prefix = /^Question:[ \t]+/u.exec(raw)?.[0];
-				const question = prefix ? raw.slice(prefix.length) : "";
-				if (
-					question.length < 2 ||
-					!question.endsWith("?") ||
-					/[\r\n]/u.test(question)
-				)
-					return invalid("Expected one line in the form Question: …?");
-				flow.result = { question };
-			} else if (revising) {
-				flow.result = {
-					plan: parsed.plan,
-					status:
-						"Plan mode — revised after advisor feedback (not re-reviewed)",
-					advisorDecisions: recapEnabled(flow)
-						? advisorDecisions(concerns, decisions)
-						: undefined,
-				};
-			} else {
-				flow.draft = parsed.plan;
-				flow.bridgeId = bridgeId;
-				flow.readiness = "advisor";
-				return "bridge";
-			}
+			if (!raw.startsWith("Question:"))
+				return invalid(
+					`Expected a ${submitPlan} call or a clarifying question.`,
+				);
+			const prefix = /^Question:[ \t]+/u.exec(raw)?.[0];
+			const question = prefix ? raw.slice(prefix.length) : "";
+			if (
+				question.length < 2 ||
+				!question.endsWith("?") ||
+				/[\r\n]/u.test(question)
+			)
+				return invalid("Expected one line in the form Question: …?");
+			flow.result = { question };
 		} catch {
 			// The settled handler reports cancellation of the whole run.
 			if (flow.turn.aborted) return abortedDraft(flow);
@@ -1014,7 +1014,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 				: undefined;
 		const hasBridge = dispatching && bridgeAvailable();
 		const instructions = flow?.concerns
-			? `${planFormat}\n\n${recapEnabled(flow) ? reviseWithRecap : reviseWithoutRecap}`
+			? `${recapEnabled(flow) ? reviseWithRecap : reviseWithoutRecap}\n\n${submissionInstructions}`
 			: drafting;
 		const messages = event.messages.map((message, i) =>
 			message.role === "system"

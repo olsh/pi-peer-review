@@ -38,7 +38,11 @@ import {
 	gitTool,
 	handoffTool,
 } from "../src/plan-mode/project-tools.ts";
-import { CompletionScanner, extractPlan } from "../src/plan-mode/utils.ts";
+import {
+	parsePlanSubmission,
+	submitPlan,
+} from "../src/plan-mode/plan-submission.ts";
+import { CompletionScanner } from "../src/plan-mode/utils.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const entry = fileURLToPath(
@@ -47,10 +51,18 @@ const entry = fileURLToPath(
 const draft =
 	"Plan:\nGoal: Move safely\n1. **Prepare.**\n2. **Switch all callers.**";
 const revised =
-	"## Plan:\nGoal: Move safely\n1. **Prepare.**\n2. **Roll out gradually.**";
+	"Plan:\nGoal: Move safely\n1. **Prepare.**\n2. **Roll out gradually.**";
 const legacyDiff =
 	"⟦+## ⟧Plan:\nGoal: Move safely\n1. **Prepare.**\n− 2. **Switch all callers.**\n+ 2. **Roll out gradually.**";
-const processFinalPlan = "Plan:\n1. Keep this line instead.";
+const draftSteps = {
+	goal: "Move safely",
+	steps: [{ title: "Prepare." }, { title: "Switch all callers." }],
+};
+const revisedSteps = {
+	...draftSteps,
+	steps: [{ title: "Prepare." }, { title: "Roll out gradually." }],
+};
+const processFinalPlan = "Plan:\n1. **Keep this line instead.**";
 const concern = "SECRET_CRITIQUE: rollback is missing";
 const deniedBash = "printf '%s\\n' DENIED_BASH_OUTPUT";
 const execute = "Execute the plan (track progress)";
@@ -59,8 +71,14 @@ const refine = "Refine the plan";
 const useTool = (name: string, args = {}) =>
 	reply(fauxToolCall(name, args), { stopReason: "toolUse" });
 const approve = (...concerns: string[]) => reply(JSON.stringify({ concerns }));
-const revise = (plan: string, decisions?: unknown) =>
-	reply(JSON.stringify({ plan, decisions }));
+const submit = (args: Parameters<typeof fauxToolCall>[1] = draftSteps) =>
+	useTool(submitPlan, args);
+const revise = (decisions?: unknown) =>
+	submit(
+		decisions === undefined
+			? revisedSteps
+			: ({ ...revisedSteps, decisions } as Parameters<typeof fauxToolCall>[1]),
+	);
 const accepted = {
 	id: 1,
 	outcome: "accepted",
@@ -389,7 +407,7 @@ await test("installing the package exposes Plan Advisor settings without enablin
 		model: f.model,
 	});
 	await f.resume(undefined, true);
-	await f.plan(reply(draft));
+	await f.plan(submit());
 	assert.equal(f.menus, 1);
 	assert.equal(f.advisor.state.callCount, 0);
 });
@@ -439,7 +457,7 @@ await test("settings have only toggle and model; legacy On keeps its model but c
 		});
 	}
 	await f.session.prompt("/plan");
-	await f.plan(reply(draft));
+	await f.plan(submit());
 	assert.equal(f.advisor.state.callCount, 0);
 	await f.selectModel("other");
 	assert.deepEqual(f.settingsOptions, [
@@ -487,20 +505,33 @@ await test("publishes and executes only the final plan without leaking the draft
 			);
 			assert.match(JSON.stringify(ctx.messages), /REDACTION_APPLIED/);
 			assert.doesNotMatch(JSON.stringify(ctx.messages), /REDACTION_SENTINEL/);
-			return reply([
-				fauxThinking("HIDDEN_THINKING"),
-				fauxText(`DRAFT_PREAMBLE\n\n${draft}`),
-			]);
+			return reply(
+				[
+					fauxThinking("HIDDEN_THINKING"),
+					fauxText("DRAFT_PREAMBLE"),
+					fauxToolCall(submitPlan, draftSteps),
+				],
+				{ stopReason: "toolUse" },
+			);
 		},
 		(ctx) => {
-			assert.deepEqual(names(ctx), []);
+			assert.deepEqual(names(ctx), [submitPlan]);
 			const prompt = ctx.messages.at(-1);
 			assert.ok(prompt?.role === "user" && typeof prompt.content === "string");
 			assert.deepEqual(JSON.parse(prompt.content).concerns, [
 				{ id: 1, text: concern },
 				{ id: 2, text: "SECRET_CRITIQUE: add another test cluster" },
 			]);
-			return revise(`REVISION_RATIONALE\n\n${revised}`, [discarded, accepted]);
+			return reply(
+				[
+					fauxText("REVISION_RATIONALE"),
+					fauxToolCall(submitPlan, {
+						...revisedSteps,
+						decisions: [discarded, accepted],
+					}),
+				],
+				{ stopReason: "toolUse" },
+			);
 		},
 		(ctx) => {
 			const selected = ctx.messages
@@ -545,7 +576,7 @@ await test("publishes and executes only the final plan without leaking the draft
 		/Switch all callers|Roll out gradually|SECRET_CRITIQUE|HIDDEN_THINKING|DRAFT_PREAMBLE|REVISION_RATIONALE/,
 	);
 	const privateText =
-		/Switch all callers|SECRET_CRITIQUE|HIDDEN_THINKING|DRAFT_PREAMBLE|REVISION_RATIONALE|Reduces implementation risk|Already covered by the plan|plan-todo-list/;
+		/Switch all callers|SECRET_CRITIQUE|HIDDEN_THINKING|DRAFT_PREAMBLE|REVISION_RATIONALE|Reduces implementation risk|Already covered by the plan|plan-todo-list|plan_submit/;
 	assert.doesNotMatch(f.publicEvents.join("\n"), privateText);
 	await f.resume();
 	const replay = JSON.stringify(f.session.sessionManager.getBranch());
@@ -605,7 +636,7 @@ await test("duplicate, missing and invalid decisions never fall back to raw conc
 		f.advisor.setResponses([
 			approve(concern, "PRIVATE_ADVISOR_SECOND", "PRIVATE_ADVISOR_THIRD"),
 		]);
-		await f.plan(reply(draft), revise(revised, decisions));
+		await f.plan(submit(), revise(decisions));
 		assert.equal(f.notifications.at(-1), unreported);
 		assert.equal(f.presentedPlans.at(-1), revised);
 	}
@@ -619,12 +650,12 @@ await test("duplicate, missing and invalid decisions never fall back to raw conc
 await test("the recap distinguishes no material gaps from an advisor that did not run", async (t) => {
 	const f = await setup(t);
 	await f.session.prompt("/plan");
-	await f.plan(reply(draft));
+	await f.plan(submit());
 	assert.doesNotMatch(f.notifications.join("\n"), /Plan Advisor:/);
 	await f.enable();
 	f.advisor.setResponses([approve()]);
 	const before = f.primary.state.callCount;
-	await f.plan(reply(draft));
+	await f.plan(submit());
 	assert.equal(
 		f.primary.state.callCount - before,
 		1,
@@ -634,26 +665,54 @@ await test("the recap distinguishes no material gaps from an advisor that did no
 	assert.deepEqual(f.presentedPlans, [draft, draft]);
 });
 
-await test("the primary receives an unfenced plan example and Markdown headings work in both draft and revision", async (t) => {
+await test("only the private primary submits structured drafts and revisions", async (t) => {
 	const f = await setup(t);
 	await f.enable();
 	await f.session.prompt("/plan");
-	const markdownDraft = draft.replace("Plan:", "## Plan");
-	const markdownRevision = revised.replace("## Plan:", "**Plan**:");
-	const author =
-		(response: ReturnType<typeof reply>) => (ctx: TranscriptContext) => {
-			assert.match(getCurrentSystemPrompt(ctx.messages), /^Plan:\n1\. \*\*/m);
-			return response;
-		};
-	f.advisor.setResponses([approve(concern)]);
-	await f.plan(author(reply(markdownDraft)), author(revise(markdownRevision)));
+	assert.ok(
+		!f.session.extensionRunner
+			.getAllRegisteredTools()
+			.some(({ definition }) => definition.name === submitPlan),
+	);
+	f.advisor.setResponses([
+		(ctx) => {
+			assert.ok(!names(ctx).includes(submitPlan));
+			return approve(concern);
+		},
+	]);
+	await f.plan(
+		(ctx) => {
+			assert.match(
+				getCurrentSystemPrompt(ctx.messages),
+				/call plan_submit once/,
+			);
+			const output = getCurrentTools(ctx.messages).find(
+				({ name }) => name === submitPlan,
+			);
+			assert.ok(output);
+			assert.doesNotMatch(JSON.stringify(output.parameters), /"decisions"/);
+			return submit();
+		},
+		(ctx) => {
+			assert.deepEqual(names(ctx), [submitPlan]);
+			assert.match(
+				JSON.stringify(getCurrentTools(ctx.messages)[0].parameters),
+				/"decisions"/,
+			);
+			// Some providers report a final tool call with a normal stop reason.
+			return reply(fauxToolCall(submitPlan, revisedSteps), {
+				stopReason: "stop",
+			});
+		},
+	);
 	assert.equal(f.advisor.state.callCount, 1, f.notifications.join("\n"));
 	assert.equal(f.menus, 1, f.notifications.join("\n"));
+	assert.ok(!f.calls.some(({ name }) => name === submitPlan));
 	const final = f.session.sessionManager.getBranch().at(-1);
 	assert.ok(
 		final?.type === "custom_message" && final.customType === "plan-final",
 	);
-	assert.equal(final.content, markdownRevision);
+	assert.equal(final.content, revised);
 	assert.equal(final.details, undefined);
 });
 
@@ -688,7 +747,7 @@ await test("after Stay and resume, the next request gets only clean plans from n
 	await f.enable();
 	await f.session.prompt("/plan");
 	f.advisor.setResponses([approve(concern), approve()]);
-	await f.plan(reply(draft), revise(revised));
+	await f.plan(submit(), revise());
 	assert.deepEqual(f.presentedPlans, [revised]);
 	await f.resume();
 	let checked = false;
@@ -703,7 +762,7 @@ await test("after Stay and resume, the next request gets only clean plans from n
 			assert.ok(text.includes(JSON.stringify(plan).slice(1, -1)), text);
 		assert.doesNotMatch(text, /OBSOLETE_|Switch all callers|⟦/);
 		checked = true;
-		return reply(revised);
+		return submit(revisedSteps);
 	});
 	assert.ok(checked);
 	assert.deepEqual(f.presentedPlans, [revised, revised]);
@@ -766,7 +825,7 @@ await test("refining uses only the preceding clean plan and the refinement; no s
 		},
 	]);
 	f.choose(refine, "Add a canary");
-	await f.plan(reply(draft), revise(revised, [accepted]), (ctx) => {
+	await f.plan(submit(), revise([accepted]), (ctx) => {
 		const text = JSON.stringify(ctx.messages);
 		assert.match(text, /Roll out gradually/);
 		assert.match(text, /Add a canary/);
@@ -775,7 +834,7 @@ await test("refining uses only the preceding clean plan and the refinement; no s
 			text,
 			/Switch all callers|SECRET_CRITIQUE|Reduces implementation risk|pi-peer-review-refinement-source/,
 		);
-		return reply(revised);
+		return submit(revisedSteps);
 	});
 	assert.deepEqual(
 		f.presentedPlans,
@@ -804,9 +863,9 @@ await test("provider-context additions to a refinement are never authorized for 
 		},
 	]);
 	f.choose(refine, "PRIVATE_APPEND_TARGET");
-	await f.plan(reply(draft), (ctx) => {
+	await f.plan(submit(), (ctx) => {
 		assert.match(JSON.stringify(ctx.messages), /PRIMARY_ONLY_APPEND/);
-		return reply(revised);
+		return submit(revisedSteps);
 	});
 	assert.equal(audited, true);
 	assert.deepEqual(f.presentedPlans, [draft, revised]);
@@ -848,7 +907,7 @@ await test("native inspection is automatic with or without review, and batch sub
 			);
 			assert.match(JSON.stringify(ctx.messages), /KEEP_THE_EXPLICIT_GOAL/);
 			assert.match(JSON.stringify(ctx.messages.at(-1)), /WORKSPACE_GUIDANCE/);
-			return reply(draft);
+			return submit();
 		},
 	);
 	assert.equal(f.advisor.state.callCount, 0);
@@ -875,7 +934,7 @@ await test("native inspection is automatic with or without review, and batch sub
 			return approve();
 		},
 	]);
-	await f.plan(reply(draft));
+	await f.plan(submit());
 	assert.equal(f.extensionRuns, 0);
 	assert.deepEqual(f.presentedPlans, [draft, draft]);
 	assert.doesNotMatch(
@@ -902,7 +961,7 @@ await test("native inspection is automatic with or without review, and batch sub
 	await f.plan((ctx) => {
 		assert.ok(!names(ctx).includes("read"));
 		assert.ok(!names(ctx).includes("bash"));
-		return reply(draft);
+		return submit();
 	});
 	assert.match(
 		f.status.get("plan-inspection") ?? "",
@@ -960,7 +1019,7 @@ await test("the planner can use active Bash, but the advisor cannot", async (t) 
 				JSON.stringify(results[1].content),
 				/blocked by Pi permissions/,
 			);
-			return reply(draft);
+			return submit();
 		},
 	);
 	assert.deepEqual(f.presentedPlans, [draft]);
@@ -1010,7 +1069,7 @@ await test("a request filter removing Bash updates planner status and blocks it 
 		},
 		(ctx) => {
 			assert.match(JSON.stringify(ctx.messages.at(-1)), /bash: unavailable/);
-			return reply(draft);
+			return submit();
 		},
 	);
 	assert.deepEqual(f.presentedPlans, [draft]);
@@ -1060,7 +1119,7 @@ await test("the planner and advisor can inspect more than twelve times and still
 		},
 		(ctx) => {
 			assert.match(JSON.stringify(ctx.messages.at(-1)), /LATE_BATCH_EVIDENCE/);
-			return reply(draft);
+			return submit();
 		},
 	);
 	assert.deepEqual(f.presentedPlans, [draft], f.notifications.join("\n"));
@@ -1095,9 +1154,9 @@ await test("the planner and advisor can each make more than nine requests with a
 		...Array.from({ length: readCount }, read),
 		(ctx) => {
 			assertEvidence(ctx);
-			return reply(draft);
+			return submit();
 		},
-		revise(revised),
+		revise(),
 	);
 	assert.equal(f.primary.state.callCount, readCount + 2);
 	assert.equal(f.advisor.state.callCount, readCount + 1);
@@ -1112,24 +1171,46 @@ await test("invalid, failed, interrupted and truncated drafts warn without expos
 	const invalid = "The planner returned an invalid plan draft.";
 	const cases = [
 		[
-			reply("PRIVATE_DRAFT_TEXT (not a plan)"),
-			`${invalid} Expected a standalone Plan: heading outside a code block.`,
+			reply("PRIVATE_DRAFT_TEXT\n\nPlan:\n1. Not a submission."),
+			`${invalid} Expected a plan_submit call or a clarifying question.`,
 		],
 		[
-			reply("Plan:\n- PRIVATE_DRAFT_TEXT"),
-			`${invalid} Expected a top-level numbered step after the plan heading and optional metadata.`,
+			submit({ steps: [] }),
+			`${invalid} The plan submission must include at least one step.`,
 		],
 		[
-			reply(`${privatePlan}\n1. PRIVATE_DRAFT_TEXT`),
-			`${invalid} Two steps have the same number.`,
+			submit({ steps: [{ title: "PRIVATE_DRAFT_TEXT\n2. Fake step" }] }),
+			`${invalid} Each step needs a nonempty single-line title and, if supplied, detail.`,
 		],
 		[
-			reply("Plan:\n0. PRIVATE_DRAFT_TEXT"),
-			`${invalid} A step is numbered zero.`,
+			reply(
+				{
+					...fauxToolCall(submitPlan, draftSteps),
+					argumentsError: "PRIVATE_DRAFT_TEXT",
+				},
+				{ stopReason: "toolUse" },
+			),
+			`${invalid} The plan submission arguments were not valid JSON.`,
 		],
 		[
-			reply(`${privatePlan}\n\n- PRIVATE_DRAFT_TEXT\n2. PRIVATE_DRAFT_TEXT`),
-			`${invalid} The numbered list has an ambiguous break between steps.`,
+			reply(
+				[
+					fauxToolCall(submitPlan, draftSteps),
+					fauxToolCall("read", { path: "PRIVATE_DRAFT_TEXT" }),
+				],
+				{ stopReason: "toolUse" },
+			),
+			`${invalid} Submit the plan in a single call without other tool calls.`,
+		],
+		[
+			reply(
+				[
+					fauxToolCall(submitPlan, draftSteps),
+					fauxToolCall(submitPlan, revisedSteps),
+				],
+				{ stopReason: "toolUse" },
+			),
+			`${invalid} Submit the plan in a single call without other tool calls.`,
 		],
 		[
 			reply("Question: PRIVATE_DRAFT_TEXT\nWhat now?"),
@@ -1159,7 +1240,12 @@ await test("invalid, failed, interrupted and truncated drafts warn without expos
 			"Plan draft request was interrupted.",
 		],
 		[
-			reply(privatePlan, { stopReason: "length" }),
+			reply(
+				fauxToolCall(submitPlan, { steps: [{ title: "PRIVATE_DRAFT_TEXT" }] }),
+				{
+					stopReason: "length",
+				},
+			),
 			"Plan draft request reached the output limit.",
 		],
 	] as const;
@@ -1167,6 +1253,7 @@ await test("invalid, failed, interrupted and truncated drafts warn without expos
 		await f.plan(response);
 		assert.equal(f.notifications.at(-1), `${warning} No plan was published.`);
 	}
+	assert.deepEqual(f.calls, [], "Invalid submissions must not dispatch tools");
 	assert.equal(f.menus, 0);
 	assert.equal(f.advisor.state.callCount, 0);
 	assert.doesNotMatch(
@@ -1184,23 +1271,28 @@ await test("failed advisor or invalid revision leaves nothing to execute or repl
 	await f.enable();
 	await f.session.prompt("/plan");
 	f.advisor.setResponses([reply("MALFORMED_SECRET_FEEDBACK")]);
-	await f.plan(reply(draft));
+	await f.plan(submit());
 	assert.match(f.notifications.at(-1) ?? "", /Advisor unavailable/);
 	f.advisor.setResponses([approve(concern)]);
-	await f.plan(reply(draft), reply("INVALID_PRIVATE_REVISION"));
+	await f.plan(submit(), reply("INVALID_PRIVATE_REVISION"));
 	assert.equal(
 		f.notifications.at(-1),
-		"No valid revision after advisor feedback. Expected a JSON object with a valid plan string. No plan was published.",
-	);
-	f.advisor.setResponses([approve(concern)]);
-	await f.plan(reply(draft), revise("INVALID_PRIVATE_REVISION", [accepted]));
-	assert.equal(
-		f.notifications.at(-1),
-		"No valid revision after advisor feedback. Expected a standalone Plan: heading outside a code block. No plan was published.",
+		"No valid revision after advisor feedback. Expected a plan_submit call. No plan was published.",
 	);
 	f.advisor.setResponses([approve(concern)]);
 	await f.plan(
-		reply(draft),
+		submit(),
+		submit({
+			steps: [{ title: "INVALID_PRIVATE_REVISION", detail: "\u001b[0m" }],
+		}),
+	);
+	assert.equal(
+		f.notifications.at(-1),
+		"No valid revision after advisor feedback. Each step needs a nonempty single-line title and, if supplied, detail. No plan was published.",
+	);
+	f.advisor.setResponses([approve(concern)]);
+	await f.plan(
+		submit(),
 		reply(revised, {
 			stopReason: "error",
 			errorMessage: "PRIVATE_REVISION_ERROR",
@@ -1241,7 +1333,7 @@ await test("cancelling a private review never falls back to its draft", async (t
 				return approve(concern);
 			},
 		]);
-		const turn = f.plan(reply(draft));
+		const turn = f.plan(submit());
 		await started;
 		await f.session.abort();
 		await turn;
@@ -1269,7 +1361,7 @@ await test("advisor settings are checked after guidance and before subsequent re
 	await f.enable();
 	await f.session.prompt("/plan");
 	f.onInspectionResult((name) => (name === "read" ? disable() : undefined));
-	await f.plan(reply(draft));
+	await f.plan(submit());
 	assert.equal(f.advisor.state.callCount, 0);
 	assert.equal(f.menus, 0);
 	await f.enable();
@@ -1287,7 +1379,7 @@ await test("advisor settings are checked after guidance and before subsequent re
 			return useTool("read", { path: "AGENTS.md" });
 		},
 	]);
-	await f.plan(reply(draft));
+	await f.plan(submit());
 	assert.equal(f.advisor.state.callCount, 1);
 	assert.equal(f.calls.filter(({ name }) => name === "read").length, 2);
 	assert.equal(f.menus, 0);
@@ -1298,7 +1390,7 @@ await test("advisor settings are checked after guidance and before subsequent re
 			return approve(concern);
 		},
 	]);
-	await f.plan(reply(draft));
+	await f.plan(submit());
 	assert.equal(f.menus, 0);
 });
 
@@ -1318,7 +1410,7 @@ await test("toggling Plan Mode off aborts a draft before it can reach the adviso
 		const run = f.plan(async () => {
 			started();
 			await wait;
-			return reply(draft);
+			return submit();
 		});
 		await ready;
 		const runner = f.session.extensionRunner;
@@ -1344,7 +1436,7 @@ await test("revoked inspection evidence stays out of advisor requests, including
 	f.onInspectionResult((name) => {
 		if (name === "read") disableRead();
 	});
-	await f.plan(reply(draft));
+	await f.plan(submit());
 	assert.equal(f.advisor.state.callCount, 0);
 	f.session.setActiveToolsByName(original);
 	f.onInspectionResult((name) => {
@@ -1358,7 +1450,7 @@ await test("revoked inspection evidence stays out of advisor requests, including
 			],
 		}),
 	]);
-	await f.plan(reply(draft));
+	await f.plan(submit());
 	assert.equal(f.advisor.state.callCount, 1);
 	assert.equal(f.menus, 0);
 });
@@ -1368,7 +1460,7 @@ await test("ordinary and custom follow-ups keep clean plan context and do not st
 	await f.enable();
 	await f.session.prompt("/plan");
 	f.advisor.setResponses([approve(concern)]);
-	await f.plan(reply(draft), revise(revised));
+	await f.plan(submit(), revise());
 	f.primary.setResponses([
 		(ctx) => {
 			assert.deepEqual(names(ctx), []);
@@ -1436,15 +1528,15 @@ await test("only the primary gets native images and private evidence survives in
 			authorEvidence = JSON.stringify(
 				ctx.messages.filter((msg) => msg.role === "toolResult"),
 			);
-			return reply(draft);
+			return submit();
 		},
 		(ctx) => {
 			assert.match(JSON.stringify(ctx.messages), /PRIMARY_EVIDENCE_FIXTURE/);
 			assert.match(JSON.stringify(ctx.messages), /evidence\.txt/);
 			assert.match(JSON.stringify(ctx.messages), /REDACTION_APPLIED/);
 			assert.doesNotMatch(JSON.stringify(ctx.messages), /REDACTION_SENTINEL/);
-			assert.deepEqual(names(ctx), []);
-			return revise(revised, [
+			assert.deepEqual(names(ctx), [submitPlan]);
+			return revise([
 				{ ...accepted, reason: "Reduces risk around PRIMARY_EVIDENCE_FIXTURE" },
 			]);
 		},
@@ -1473,7 +1565,7 @@ await test("advisor-directed revision cannot dispatch tools", async (t) => {
 	await f.session.prompt("/plan");
 	f.advisor.setResponses([approve(concern)]);
 	await f.plan(
-		reply(draft),
+		submit(),
 		useTool("write", { path: "never.txt", content: "blocked" }),
 	);
 	assert.equal(f.menus, 0);
@@ -1488,14 +1580,15 @@ await test("large plans reach the advisor without a local context estimate and c
 	const f = await setup(t, "standalone", 1500);
 	await f.enable();
 	await f.session.prompt("/plan");
-	const longDraft = `Plan:\n1. **Verify.**\n${"   Check this fixture.\n".repeat(3500).trimEnd()}`;
+	const detail = "Check this fixture. ".repeat(3500).trimEnd();
+	const longDraft = `Plan:\n1. **Verify.** ${detail}`;
 	f.advisor.setResponses([
 		(ctx) => {
 			assert.match(JSON.stringify(ctx.messages), /Check this fixture/);
 			return approve();
 		},
 	]);
-	await f.plan(reply(longDraft));
+	await f.plan(submit({ steps: [{ title: "Verify.", detail }] }));
 	assert.equal(f.advisor.state.callCount, 1);
 	assert.deepEqual(f.presentedPlans, [longDraft], f.notifications.join("\n"));
 });
@@ -1527,7 +1620,7 @@ await test(
 				start();
 				return blocked;
 			});
-			const turn = f.plan(read, reply(draft));
+			const turn = f.plan(read, submit());
 			await started;
 			await f.session.abort();
 			await turn;
@@ -1673,7 +1766,7 @@ await test(
 			["print-draft-fail", "Plan draft request failed. No plan was published."],
 			[
 				"print-draft-invalid",
-				"The planner returned an invalid plan draft. Expected a standalone Plan: heading outside a code block. No plan was published.",
+				"The planner returned an invalid plan draft. Expected a plan_submit call or a clarifying question. No plan was published.",
 			],
 		]) {
 			await assert.rejects(run(mode), (error: unknown) => {
@@ -1795,147 +1888,50 @@ await test(
 	},
 );
 
-await test("plan parsing preserves short steps, exact action text and identifiers; stops at the next section", () => {
-	const content =
-		"Plan:\n3. Build\n   1. Nested note\n\n7. Run the integration tests\n\nOpen questions:\n1. Should we run a pilot?\n";
-	assert.deepEqual(extractPlan(content), {
-		text: "Plan:\n3. Build\n   1. Nested note\n\n7. Run the integration tests",
-		steps: [
-			{ step: 3, text: "Build", completed: false },
-			{ step: 7, text: "Run the integration tests", completed: false },
-		],
-	});
-	assert.equal(
-		extractPlan("```text\nPlan:\n1. Not a proposal.\n```"),
-		undefined,
-	);
-	assert.equal(extractPlan("Plan:\n1. Build")?.steps[0].text, "Build");
-	for (const separator of ["***", "* * *", "___", "---"]) {
-		assert.equal(
-			extractPlan(
-				`Plan:\n1. Build\n${separator}\nInternal diagnostic: do not share`,
-			)?.text,
-			"Plan:\n1. Build",
-		);
-	}
-	assert.equal(
-		extractPlan("- ~~~text\n  Plan:\n  1. Example only\n  ~~~"),
-		undefined,
-	);
-	const indented =
-		"Plan:\n1. Switch traffic\n   only after the replica is healthy.\n   1. Internal note\n      not another executable action.\n2. Verify rollout";
-	assert.deepEqual(extractPlan(indented), {
-		text: indented,
-		steps: [
-			{
-				step: 1,
-				text: "Switch traffic only after the replica is healthy.",
-				completed: false,
-			},
-			{ step: 2, text: "Verify rollout", completed: false },
-		],
-	});
-	const wrapped =
-		"Plan:\nGoal: Cut over\nConstraints: Zero downtime\n1. Switch traffic\nonly after the replica is healthy.\n2. Verify the rollout";
-	assert.deepEqual(extractPlan(wrapped), {
-		text: wrapped,
-		steps: [
-			{
-				step: 1,
-				text: "Switch traffic only after the replica is healthy.",
-				completed: false,
-			},
-			{ step: 2, text: "Verify the rollout", completed: false },
-		],
-	});
-	assert.equal(
-		extractPlan(
-			"Plan:\n1. Switch traffic\n\nA paragraph of uncertain scope.\n\n2. Verify the rollout",
-		),
-		undefined,
-	);
-});
-
-await test("plan heading variants preserve source Markdown without accepting fenced examples or unrelated headings", () => {
-	for (const heading of [
-		"Plan:",
-		"**Plan:**",
-		"**Plan**:",
-		"__Plan__:",
-		"## Plan",
-		"## **Plan:** ##",
-		"### Plan: ###",
-	]) {
-		const text = `${heading}\n\n1. Build`;
-		assert.deepEqual(extractPlan(text), {
-			text,
-			steps: [{ step: 1, text: "Build", completed: false }],
-		});
-		assert.equal(extractPlan(`\`\`\`markdown\n${text}\n\`\`\``), undefined);
-		assert.equal(extractPlan(`${heading}\n- Not a numbered step`), undefined);
-	}
-	for (const heading of [
-		"Plan",
-		"## Rollout Plan",
-		"## Plan: draft",
-		"> ## Plan",
-	]) {
-		assert.equal(extractPlan(`${heading}\n1. Build`), undefined);
-	}
-});
-
-await test("nested plan headings do not replace a standalone plan or promote its substeps", () => {
-	const nested =
-		"\n\n   ## Plan\n\n   1. Replay updates.\n   2. Verify the replica.";
-	const text = `Plan:\n1. Back up the data.\n2. Migrate the data.${nested}`;
-	assert.deepEqual(extractPlan(text), {
-		text,
-		steps: [
-			{ step: 1, text: "Back up the data.", completed: false },
-			{ step: 2, text: "Migrate the data.", completed: false },
-		],
-	});
+await test("structured steps supply one canonical plan and checklist with application-owned numbering", () => {
 	assert.deepEqual(
-		extractPlan(text.replace("## Plan", "**Plan**:"))?.steps,
-		extractPlan(text)?.steps,
+		parsePlanSubmission(
+			{
+				goal: " Cut over ",
+				constraints: "No downtime",
+				steps: [
+					{
+						title: "Switch traffic.",
+						detail: "Only after `replica` is healthy.",
+					},
+					{ title: "Verify." },
+				],
+			},
+			false,
+		),
+		{
+			plan: {
+				text: "Plan:\nGoal: Cut over\nConstraints: No downtime\n1. **Switch traffic.** Only after `replica` is healthy.\n2. **Verify.**",
+				steps: [
+					{
+						step: 1,
+						text: "**Switch traffic.** Only after `replica` is healthy.",
+						completed: false,
+					},
+					{ step: 2, text: "**Verify.**", completed: false },
+				],
+			},
+			decisions: undefined,
+		},
 	);
-	assert.equal(extractPlan(`1. Example only.${nested}`), undefined);
-	assert.equal(
-		extractPlan("- Example only.\n  ## Plan\n  1. Substep"),
-		undefined,
-	);
-
-	const final = "## Plan\n1. Verify the migration.";
-	assert.equal(extractPlan(`${text}\n\n  ${final}`)?.text, final);
 });
 
-await test("wrapped steps and fence-led list items keep their nested headings", () => {
-	const text =
-		"Plan:\n1. Back up the data\nbefore migrating.\n\n   ## Plan\n   1. Example substep";
-	assert.deepEqual(extractPlan(text), {
-		text,
-		steps: [
-			{ step: 1, text: "Back up the data before migrating.", completed: false },
-		],
-	});
-	const fenceLed =
-		"- ~~~text\n  example\n  ~~~\n\n  ## Plan\n  1. Example substep";
-	assert.equal(extractPlan(fenceLed), undefined);
-	assert.equal(
-		extractPlan(`${fenceLed}\n\n## Plan\n1. Build`)?.text,
-		"## Plan\n1. Build",
-	);
-});
-
-await test("commented plan headings are ignored and rules do not open lists", () => {
-	const text = "Plan:\n1. Build";
-	const comment = "<!--\n## Plan\n1. Example only\n-->";
-	assert.equal(extractPlan(comment), undefined);
-	assert.equal(extractPlan(`${text}\n\n${comment}`)?.text, text);
-	assert.equal(
-		extractPlan("- - -\n\n  Plan:\n  1. Build")?.text,
-		"Plan:\n  1. Build",
-	);
+await test("structured plan validation does not trust provider schema enforcement", () => {
+	for (const args of [
+		"Plan:\n1. Verify",
+		{ steps: [{ title: " " }] },
+		{ steps: [{ title: "Verify.", step: 0 }] },
+		{ steps: [{ title: "Verify.", detail: 1 }] },
+		{ steps: [{ title: "Verify.", detail: "\u2028another line" }] },
+		{ steps: [{ title: "Verify." }], goal: "Hidden\n1. extra step" },
+		{ steps: [{ title: "Verify." }], decisions: [] },
+	])
+		assert.ok("error" in parsePlanSubmission(args, false));
 });
 
 await test("streamed completion markers respect line endings and fences across chunks", () => {
