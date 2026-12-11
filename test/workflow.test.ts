@@ -115,7 +115,10 @@ await test("confirmed, withdrawn, and disputed findings can coexist at completio
 	);
 	const request = JSON.parse(await r.workflow.step({}));
 	assert.equal(request.type, "REVIEW_FINDINGS");
-	assert.match(request.payload.task, /without editing/);
+	assert.equal(request.payload.checkout, "/repo");
+	assert.equal(request.payload.base, "base");
+	assert.equal(request.payload.tip, "tip");
+	assert.match(request.payload.task, /Inspect the frozen base and tip/);
 	const result = JSON.parse(
 		await r.workflow.step(
 			assess(
@@ -133,6 +136,11 @@ await test("confirmed, withdrawn, and disputed findings can coexist at completio
 		["confirmed", "withdrawn", "disputed"],
 	);
 	assert.deepEqual(result.payload.byPriority, { P0: 1, P1: 1, P2: 0, P3: 1 });
+	assert.deepEqual(result.payload.reviewerReplies, [
+		answer(first),
+		answer(second, "withdraw"),
+		answer(third),
+	]);
 	assert.match(
 		r.transcript.snapshot(),
 		/Unresolved disputes[\s\S]+Completed · Discussion ended with disputed findings/,

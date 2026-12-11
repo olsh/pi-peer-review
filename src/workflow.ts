@@ -123,7 +123,7 @@ export class Workflow {
 	private reviewerRetry = () =>
 		this.host.note({ type: "reviewer-retry", round: this.round });
 
-	private complete() {
+	private complete(reviewerReplies: ReturnType<typeof replies> = []) {
 		this.dispose();
 		this.phase = "complete";
 		this.stopReason = this.findings.some((f) => f.state === "disputed")
@@ -141,7 +141,8 @@ export class Workflow {
 				message("REVIEW_COMPLETED", this.round, {
 					...this.summary(),
 					items: this.findings,
-					task: "Briefly summarize confirmed and disputed findings for the user. Note any disputed findings without implying consensus. This is advisory; the extension does not ask you to edit or commit anything.",
+					reviewerReplies,
+					task: "Briefly summarize confirmed and disputed findings for the user, using the discussion and closing reviewer replies. Note any disputed findings without implying consensus. This is advisory; the extension does not ask you to edit or commit anything.",
 				}),
 			),
 		);
@@ -219,7 +220,7 @@ export class Workflow {
 			});
 		if (this.findings.some((f) => f.state === "open"))
 			return this.authorRequest(answer);
-		return this.complete();
+		return this.complete(answer);
 	}
 	private repair(e: unknown) {
 		if (++this.invalid > 1)
@@ -238,10 +239,13 @@ export class Workflow {
 		return this.output(
 			JSON.stringify(
 				message("REVIEW_FINDINGS", this.round, {
+					checkout: this.host.scope.root,
+					base: this.host.scope.base,
+					tip: this.host.scope.tip,
 					items: this.findings.filter((f) => f.state === "open"),
 					counterarguments,
 					task: [
-						"Discuss the findings without editing. For EVERY open finding, try to disprove it before agreeing: independently inspect the reviewed code, callers, requirements, and relevant tests. Check both what the code does and why it matters for a supported input, a reachable caller, or a documented invariant. A hypothetical example alone does not establish that it applies; a reported production incident is not required.",
+						"Discuss the findings without editing. Inspect the frozen base and tip in the specified checkout, not the working tree or current HEAD. For EVERY open finding, try to disprove it before agreeing: independently inspect the reviewed code, callers, requirements, and relevant tests. Check both what the code does and why it matters for a supported input, a reachable caller, or a documented invariant. A hypothetical example alone does not establish that it applies; a reported production incident is not required.",
 						"Accept only an independently supported defect. Challenge with counterevidence. If a material premise is unverified, use needs_evidence and ask a specific question. Do not accept based on reviewer confidence, and do not manufacture objections. On follow-up, check the actual reply or revision.",
 						"Judge the defect separately from the suggested remedy: note any unsupported scope in establishes, even when accepting the defect. In checked, cite specific locations, checks performed, or evidence searched for; in establishes, say what those checks do and do not show. Use question for an unresolved material premise of the finding, or null if none (required for accept).",
 						`Submit peer_review_exchange with reply={version:1,type:"AUTHOR_RESPONSE",round:${this.round},payload:{items:[{id,decision:"accept"|"challenge"|"needs_evidence",evidence:{checked:"...",establishes:"...",question:null|"specific question"}}]}}.`,
