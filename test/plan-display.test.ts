@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { stripVTControlCharacters } from "node:util";
 import {
 	initTheme,
 	type ExtensionUIContext,
@@ -12,13 +13,15 @@ import {
 	renderPlan,
 } from "../src/plan-mode/plan-display.ts";
 
-const clean = "## Plan\n\n1. **Pilot the rollout.**\n   Verify the canary.";
+const clean =
+	"## Plan\n\n1. **Pilot the rollout.**\n   Check the logs.\n3. Verify the canary.";
 const lines = [
 	{ kind: "keep", line: "## Plan" },
 	{ kind: "keep", line: "" },
 	{ kind: "remove", line: "1. Roll out all at once." },
 	{ kind: "add", line: "1. **Pilot the rollout.**" },
-	{ kind: "add", line: "   Verify the canary." },
+	{ kind: "add", line: "   Check the logs." },
+	{ kind: "keep", line: "3. Verify the canary." },
 ];
 
 await test("a new plan message stores only final Markdown", () => {
@@ -47,9 +50,10 @@ await test("new and legacy plan messages render only their final Markdown", () =
 			{} as ExtensionUIContext["theme"],
 		);
 		assert.ok(rendered instanceof Markdown);
-		const text = rendered.render(80).join("\n");
-		assert.match(text, /Pilot the rollout\./);
-		assert.match(text, /Verify the canary\./);
+		const text = stripVTControlCharacters(rendered.render(80).join("\n"));
+		assert.match(text, /^ +1\. Pilot the rollout\./m);
+		assert.match(text, /Check the logs\./);
+		assert.match(text, /^ +3\. Verify the canary\./m);
 		assert.doesNotMatch(text, /all at once|⟦|\*\*Pilot/);
 	}
 });

@@ -45,4 +45,6 @@ export const renderPlan: MessageRenderer = (message, { outputPad }) =>
 		outputPad,
 		0,
 		getMarkdownTheme(),
+		undefined,
+		{ preserveOrderedListMarkers: true },
 	);
