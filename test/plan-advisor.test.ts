@@ -59,6 +59,22 @@ const refine = "Refine the plan";
 const useTool = (name: string, args = {}) =>
 	reply(fauxToolCall(name, args), { stopReason: "toolUse" });
 const approve = (...concerns: string[]) => reply(JSON.stringify({ concerns }));
+const revise = (plan: string, decisions?: unknown) =>
+	reply(JSON.stringify({ plan, decisions }));
+const accepted = {
+	id: 1,
+	outcome: "accepted",
+	suggestion: "Phase the rollout",
+	reason: "Limits cutover risk",
+};
+const discarded = {
+	id: 2,
+	outcome: "discarded",
+	suggestion: "Add a second staging environment",
+	reason: "Existing staging covers the checks",
+};
+const recap =
+	"Plan Advisor:\nSuggestion 1: Accepted — Phase the rollout — Limits cutover risk\nSuggestion 2: Discarded — Add a second staging environment — Existing staging covers the checks";
 const names = (ctx: TranscriptContext) =>
 	getCurrentTools(ctx.messages).map(({ name }) => name);
 
@@ -246,6 +262,12 @@ async function setup(
 			return refinementText;
 		},
 		notify(text) {
+			if (text.startsWith("Plan Advisor:")) {
+				const last = session.sessionManager.getBranch().at(-1);
+				assert.ok(
+					last?.type === "custom_message" && last.customType === "plan-final",
+				);
+			}
 			notifications.push(text);
 		},
 		setStatus(key, text) {
@@ -453,7 +475,7 @@ await test("publishes and executes only the final plan without leaking the draft
 			);
 			assert.equal(opts?.cacheRetention, "none");
 			assert.equal(f.menus, 0);
-			return approve(concern);
+			return approve(concern, "SECRET_CRITIQUE: add another test cluster");
 		},
 	]);
 	f.choose(execute);
@@ -472,8 +494,13 @@ await test("publishes and executes only the final plan without leaking the draft
 		},
 		(ctx) => {
 			assert.deepEqual(names(ctx), []);
-			assert.match(JSON.stringify(ctx.messages), /SECRET_CRITIQUE/);
-			return reply(`REVISION_RATIONALE\n\n${revised}`);
+			const prompt = ctx.messages.at(-1);
+			assert.ok(prompt?.role === "user" && typeof prompt.content === "string");
+			assert.deepEqual(JSON.parse(prompt.content).concerns, [
+				{ id: 1, text: concern },
+				{ id: 2, text: "SECRET_CRITIQUE: add another test cluster" },
+			]);
+			return revise(`REVISION_RATIONALE\n\n${revised}`, [discarded, accepted]);
 		},
 		(ctx) => {
 			const selected = ctx.messages
@@ -494,13 +521,17 @@ await test("publishes and executes only the final plan without leaking the draft
 			);
 			assert.doesNotMatch(
 				JSON.stringify(ctx.messages),
-				/Switch all callers|SECRET_CRITIQUE|REVISION_RATIONALE|⟦|− |\+ 2\./,
+				/Switch all callers|SECRET_CRITIQUE|REVISION_RATIONALE|Phase the rollout|Existing staging covers|⟦|− |\+ 2\./,
 			);
 			return reply("Implemented the first step.\n\n<!-- [DONE:1] -->");
 		},
 	);
 	assert.equal(f.advisor.state.callCount, 1);
 	assert.deepEqual(f.presentedPlans, [revised]);
+	assert.deepEqual(
+		f.notifications.filter((line) => line.startsWith("Plan Advisor:")),
+		[recap],
+	);
 	assert.match(f.status.get("plan-mode") ?? "", /1\/2/);
 	assert.deepEqual(f.widget, [
 		"☑ 1. <b>Prepare.</b>",
@@ -514,7 +545,7 @@ await test("publishes and executes only the final plan without leaking the draft
 		/Switch all callers|Roll out gradually|SECRET_CRITIQUE|HIDDEN_THINKING|DRAFT_PREAMBLE|REVISION_RATIONALE/,
 	);
 	const privateText =
-		/Switch all callers|SECRET_CRITIQUE|HIDDEN_THINKING|DRAFT_PREAMBLE|REVISION_RATIONALE|plan-todo-list/;
+		/Switch all callers|SECRET_CRITIQUE|HIDDEN_THINKING|DRAFT_PREAMBLE|REVISION_RATIONALE|Phase the rollout|Existing staging covers|plan-todo-list/;
 	assert.doesNotMatch(f.publicEvents.join("\n"), privateText);
 	await f.resume();
 	const replay = JSON.stringify(f.session.sessionManager.getBranch());
@@ -550,18 +581,72 @@ await test("publishes and executes only the final plan without leaking the draft
 	);
 });
 
+await test("duplicate, missing and invalid decisions never fall back to raw concerns", async (t) => {
+	const f = await setup(t);
+	await f.enable();
+	await f.session.prompt("/plan");
+	const unreported =
+		"Plan Advisor:\nSuggestion 1: Not reported\nSuggestion 2: Not reported\nSuggestion 3: Not reported";
+	for (const decisions of [
+		[
+			{ ...accepted, id: 99 },
+			accepted,
+			{ id: accepted.id, outcome: "unrecognized" },
+			{ ...discarded, suggestion: "Unescaped\u001b[2J" },
+		],
+		[
+			{ ...accepted, suggestion: concern },
+			{ ...discarded, reason: "x".repeat(101) },
+			{ ...accepted, id: 3, reason: "Not one\nline" },
+		],
+		undefined,
+		{ decisions: [accepted] },
+	]) {
+		f.advisor.setResponses([
+			approve(concern, "PRIVATE_ADVISOR_SECOND", "PRIVATE_ADVISOR_THIRD"),
+		]);
+		await f.plan(reply(draft), revise(revised, decisions));
+		assert.equal(f.notifications.at(-1), unreported);
+		assert.equal(f.presentedPlans.at(-1), revised);
+	}
+	assert.equal(f.menus, 4);
+	assert.doesNotMatch(
+		f.notifications.join("\n"),
+		/SECRET_CRITIQUE|PRIVATE_ADVISOR_/,
+	);
+});
+
+await test("the recap distinguishes no material gaps from an advisor that did not run", async (t) => {
+	const f = await setup(t);
+	await f.session.prompt("/plan");
+	await f.plan(reply(draft));
+	assert.doesNotMatch(f.notifications.join("\n"), /Plan Advisor:/);
+	await f.enable();
+	f.advisor.setResponses([approve()]);
+	const before = f.primary.state.callCount;
+	await f.plan(reply(draft));
+	assert.equal(
+		f.primary.state.callCount - before,
+		1,
+		"Empty review does not trigger a revision",
+	);
+	assert.equal(f.notifications.at(-1), "Plan Advisor: No material gaps found.");
+	assert.deepEqual(f.presentedPlans, [draft, draft]);
+});
+
 await test("the primary receives an unfenced plan example and Markdown headings work in both draft and revision", async (t) => {
 	const f = await setup(t);
 	await f.enable();
 	await f.session.prompt("/plan");
 	const markdownDraft = draft.replace("Plan:", "## Plan");
 	const markdownRevision = revised.replace("## Plan:", "**Plan**:");
-	const author = (plan: string) => (ctx: TranscriptContext) => {
-		assert.match(getCurrentSystemPrompt(ctx.messages), /^Plan:\n1\. \*\*/m);
-		return reply(plan);
-	};
+	const author =
+		(response: ReturnType<typeof reply>) => (ctx: TranscriptContext) => {
+			assert.match(getCurrentSystemPrompt(ctx.messages), /^Plan:\n1\. \*\*/m);
+			return response;
+		};
 	f.advisor.setResponses([approve(concern)]);
-	await f.plan(author(markdownDraft), author(markdownRevision));
+	await f.plan(author(reply(markdownDraft)), author(revise(markdownRevision)));
 	assert.equal(f.advisor.state.callCount, 1, f.notifications.join("\n"));
 	assert.equal(f.menus, 1, f.notifications.join("\n"));
 	const final = f.session.sessionManager.getBranch().at(-1);
@@ -603,7 +688,7 @@ await test("after Stay and resume, the next request gets only clean plans from n
 	await f.enable();
 	await f.session.prompt("/plan");
 	f.advisor.setResponses([approve(concern), approve()]);
-	await f.plan(reply(draft), reply(revised));
+	await f.plan(reply(draft), revise(revised));
 	assert.deepEqual(f.presentedPlans, [revised]);
 	await f.resume();
 	let checked = false;
@@ -681,14 +766,14 @@ await test("refining uses only the preceding clean plan and the refinement; no s
 		},
 	]);
 	f.choose(refine, "Add a canary");
-	await f.plan(reply(draft), reply(revised), (ctx) => {
+	await f.plan(reply(draft), revise(revised, [accepted]), (ctx) => {
 		const text = JSON.stringify(ctx.messages);
 		assert.match(text, /Roll out gradually/);
 		assert.match(text, /Add a canary/);
 		assert.match(text, /ADDITIONAL_PRIMARY_CONTEXT/);
 		assert.doesNotMatch(
 			text,
-			/Switch all callers|SECRET_CRITIQUE|pi-peer-review-refinement-source/,
+			/Switch all callers|SECRET_CRITIQUE|Phase the rollout|pi-peer-review-refinement-source/,
 		);
 		return reply(revised);
 	});
@@ -1012,7 +1097,7 @@ await test("the planner and advisor can each make more than nine requests with a
 			assertEvidence(ctx);
 			return reply(draft);
 		},
-		reply(revised),
+		revise(revised),
 	);
 	assert.equal(f.primary.state.callCount, readCount + 2);
 	assert.equal(f.advisor.state.callCount, readCount + 1);
@@ -1105,6 +1190,12 @@ await test("failed advisor or invalid revision leaves nothing to execute or repl
 	await f.plan(reply(draft), reply("INVALID_PRIVATE_REVISION"));
 	assert.equal(
 		f.notifications.at(-1),
+		"No valid revision after advisor feedback. Expected a JSON object with a valid plan string. No plan was published.",
+	);
+	f.advisor.setResponses([approve(concern)]);
+	await f.plan(reply(draft), revise("INVALID_PRIVATE_REVISION", [accepted]));
+	assert.equal(
+		f.notifications.at(-1),
 		"No valid revision after advisor feedback. Expected a standalone Plan: heading outside a code block. No plan was published.",
 	);
 	f.advisor.setResponses([approve(concern)]);
@@ -1126,7 +1217,7 @@ await test("failed advisor or invalid revision leaves nothing to execute or repl
 			f.publicEvents,
 			f.session.sessionManager.getBranch(),
 		]),
-		/SECRET_CRITIQUE|MALFORMED_SECRET_FEEDBACK|INVALID_PRIVATE_REVISION|PRIVATE_REVISION_ERROR|Switch all callers|Roll out gradually/,
+		/Plan Advisor:|SECRET_CRITIQUE|MALFORMED_SECRET_FEEDBACK|INVALID_PRIVATE_REVISION|PRIVATE_REVISION_ERROR|Switch all callers|Roll out gradually/,
 	);
 });
 
@@ -1157,6 +1248,7 @@ await test("cancelling a private review never falls back to its draft", async (t
 		assert.equal(f.menus, 0);
 		assert.equal(f.status.get("plan-advisor"), undefined);
 		assert.match(f.notifications.at(-1) ?? "", /cancelled/);
+		assert.doesNotMatch(f.notifications.join("\n"), /Plan Advisor:/);
 		assert.doesNotMatch(
 			f.publicEvents.join("\n"),
 			/Switch all callers|SECRET_CRITIQUE/,
@@ -1276,7 +1368,7 @@ await test("ordinary and custom follow-ups keep clean plan context and do not st
 	await f.enable();
 	await f.session.prompt("/plan");
 	f.advisor.setResponses([approve(concern)]);
-	await f.plan(reply(draft), reply(revised));
+	await f.plan(reply(draft), revise(revised));
 	f.primary.setResponses([
 		(ctx) => {
 			assert.deepEqual(names(ctx), []);
@@ -1352,10 +1444,20 @@ await test("only the primary gets native images and private evidence survives in
 			assert.match(JSON.stringify(ctx.messages), /REDACTION_APPLIED/);
 			assert.doesNotMatch(JSON.stringify(ctx.messages), /REDACTION_SENTINEL/);
 			assert.deepEqual(names(ctx), []);
-			return reply(revised);
+			return revise(revised, [
+				{ ...accepted, reason: "PRIMARY_EVIDENCE_FIXTURE REDACTION_APPLIED" },
+			]);
 		},
 	);
 	assert.deepEqual(f.presentedPlans, [revised]);
+	assert.equal(
+		f.notifications.at(-1),
+		"Plan Advisor:\nSuggestion 1: Not reported",
+	);
+	assert.doesNotMatch(
+		f.notifications.join("\n"),
+		/PRIMARY_EVIDENCE_FIXTURE|REDACTION_APPLIED/,
+	);
 	assert.match(authorEvidence, /"type":"image"/);
 	assert.match(authorEvidence, /REDACTION_APPLIED/);
 	assert.doesNotMatch(authorEvidence, /REDACTION_SENTINEL/);
@@ -1560,8 +1662,9 @@ await test(
 				timeout: 12_000,
 				windowsHide: true,
 			});
-		const { stdout } = await run("print");
+		const { stdout, stderr } = await run("print");
 		assert.equal(stdout.trim().replace(/\r\n/g, "\n"), processFinalPlan);
+		assert.doesNotMatch(stderr, /Plan Advisor:|Trial the migration/);
 		for (const [mode, warning] of [
 			["print-fail", "Plan Advisor unavailable. No plan was published."],
 			["print-draft-fail", "Plan draft request failed. No plan was published."],
@@ -1586,7 +1689,7 @@ await test(
 );
 
 await test(
-	"real Pi RPC sends only the final plan and replays it once",
+	"real Pi RPC shows the recap before the menu but replays only the final plan",
 	{ timeout: 15_000 },
 	async (t) => {
 		const child = spawn(process.execPath, await processFixture(t), {
@@ -1608,6 +1711,7 @@ await test(
 		let entries: string | undefined;
 		const output: string[] = [];
 		let menuIndex = -1;
+		let recapIndex = -1;
 		let lastFinal = -1;
 		send({ type: "prompt", id: "prompt", message: "Plan my migration" });
 		for await (const line of lines) {
@@ -1617,12 +1721,25 @@ await test(
 				options?: string[];
 				id?: string;
 				success?: boolean;
-				message?: { customType?: string };
+				message?: { customType?: string } | string;
 			};
 			output.push(line);
 			if (
+				event.type === "extension_ui_request" &&
+				event.method === "notify" &&
+				typeof event.message === "string" &&
+				event.message.startsWith("Plan Advisor:")
+			) {
+				recapIndex = output.length - 1;
+				assert.equal(
+					event.message,
+					"Plan Advisor:\nSuggestion 1: Accepted — Trial the migration — Limits disruption",
+				);
+			}
+			if (
 				event.type === "message_end" &&
-				event.message?.customType === "plan-final"
+				typeof event.message === "object" &&
+				event.message.customType === "plan-final"
 			)
 				lastFinal = output.length - 1;
 			if (
@@ -1641,7 +1758,13 @@ await test(
 			}
 		}
 		assert.ok(entries, stderr);
-		assert.ok(lastFinal >= 0 && menuIndex > lastFinal);
+		assert.ok(
+			lastFinal >= 0 && recapIndex > lastFinal && menuIndex > recapIndex,
+		);
+		assert.doesNotMatch(
+			entries,
+			/Plan Advisor:|Trial the migration|Limits disruption/,
+		);
 		assert.doesNotMatch(
 			output.join("\n"),
 			/PRIVATE_RPC_|extension_error|Remove this line|⟦/,

@@ -44,7 +44,17 @@ if (mode === "print-draft-fail") {
 	primary.setResponses([
 		draft,
 		fauxAssistantMessage(
-			"PRIVATE_RPC_REVISION_RATIONALE\n\nPlan:\n1. Keep this line instead.",
+			JSON.stringify({
+				plan: "PRIVATE_RPC_REVISION_RATIONALE\n\nPlan:\n1. Keep this line instead.",
+				decisions: [
+					{
+						id: 1,
+						outcome: "accepted",
+						suggestion: "Trial the migration",
+						reason: "Limits disruption",
+					},
+				],
+			}),
 		),
 	]);
 }

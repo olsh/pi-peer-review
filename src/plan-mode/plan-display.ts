@@ -3,8 +3,25 @@ import {
 	type MessageRenderer,
 } from "@earendil-works/pi-coding-agent";
 import { Markdown } from "@earendil-works/pi-tui";
+import type { AdvisorDecision } from "./advisor-revision.ts";
 
 export const finalPlanType = "plan-final";
+
+export function formatAdvisorRecap(
+	decisions: readonly (AdvisorDecision | undefined)[],
+) {
+	if (!decisions.length) return "Plan Advisor: No material gaps found.";
+	return [
+		"Plan Advisor:",
+		...decisions.map((decision, index) => {
+			const label = `Suggestion ${index + 1}`;
+			if (!decision) return `${label}: Not reported`;
+			const outcome =
+				decision.outcome === "accepted" ? "Accepted" : "Discarded";
+			return `${label}: ${outcome} — ${decision.suggestion} — ${decision.reason}`;
+		}),
+	].join("\n");
+}
 
 export function planMessage(text: string) {
 	return {

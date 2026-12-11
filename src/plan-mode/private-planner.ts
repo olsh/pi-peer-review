@@ -26,8 +26,8 @@ export function visibleText(message: AssistantMessage) {
 		.join("\n");
 }
 
-export function planningText(message: AssistantMessage) {
-	const text = visibleText(message).replace(/\r\n/g, "\n").trim();
+export function normalizePlanningText(raw: string) {
+	const text = raw.replace(/\r\n/g, "\n").trim();
 	for (let i = 0; i < text.length; i++) {
 		const code = text.charCodeAt(i);
 		check(
@@ -36,6 +36,10 @@ export function planningText(message: AssistantMessage) {
 		);
 	}
 	return text;
+}
+
+export function planningText(message: AssistantMessage) {
+	return normalizePlanningText(visibleText(message));
 }
 
 export async function advisorReply(

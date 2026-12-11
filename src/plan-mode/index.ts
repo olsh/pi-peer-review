@@ -20,6 +20,13 @@ import { Key, Text } from "@earendil-works/pi-tui";
 import { realpath } from "node:fs/promises";
 import { Type } from "typebox";
 import { check } from "../protocol.ts";
+import {
+	advisorDecisions,
+	revisionEnvelope,
+	revisingPlan,
+	type AdvisorConcern,
+	type AdvisorDecision,
+} from "./advisor-revision.ts";
 import { advisorSettings, consultAdvisor, loadAdvisor } from "./advisor.ts";
 import {
 	dispatchModel,
@@ -31,10 +38,16 @@ import {
 import {
 	cleanPlanMessage,
 	finalPlanType,
+	formatAdvisorRecap,
 	planMessage,
 	renderPlan,
 } from "./plan-display.ts";
-import { planningText, visibleText, within } from "./private-planner.ts";
+import {
+	normalizePlanningText,
+	planningText,
+	visibleText,
+	within,
+} from "./private-planner.ts";
 import {
 	batchTool,
 	eligibleTool,
@@ -62,14 +75,15 @@ const progressInstructions = `As soon as you finish a step, report what you comp
 <!-- [DONE:1] -->
 
 Use the exact step number and keep the comment delimiters. Do not put the marker in thinking or a code block, and do not save up markers for the final reply. End with a short summary of changes and verification, not a list of markers.`;
-const drafting = `You are in Plan Mode. Plan the latest user request using the conversation and available tools. Use Bash only to inspect the workspace. Do not make changes or execute the plan. If plan_batch is available, use {} to list inspection tools. If you cannot verify something, note your assumption.
-Return only the complete plan. Write the literal line Plan: by itself. Do not wrap the plan in a code fence. After the heading, add optional Goal: and Constraints: lines, then a top-level numbered list with short, specific bold action titles. Use this format:
+const planFormat = `Write the literal line Plan: by itself. Do not wrap the plan in a code fence. After the heading, add optional Goal: and Constraints: lines, then a top-level numbered list with short, specific bold action titles. Use this format:
 
 Plan:
 1. **Inspect the affected code.** Identify the callers.
 2. **Verify the change.** Run the focused tests.
 
-Keep raw diagnostic output and private context out of the plan.
+Keep raw diagnostic output and private context out of the plan.`;
+const drafting = `You are in Plan Mode. Plan the latest user request using the conversation and available tools. Use Bash only to inspect the workspace. Do not make changes or execute the plan. If plan_batch is available, use {} to list inspection tools. If you cannot verify something, note your assumption.
+Return only the complete plan. ${planFormat}
 If you cannot draft without an answer from the user, instead return just one short paragraph starting with Question: and ending in a question mark.`;
 const questionType = "plan-question";
 const bridgeResult = "Planning run ended.";
@@ -110,12 +124,16 @@ type Planning = {
 	history: AgentMessage[];
 	calls?: ToolCall[];
 	draft?: Plan;
-	concerns?: string[];
+	concerns?: AdvisorConcern[];
 	readiness?: "inspect" | "advisor";
 	bridgeId?: string;
 	callId?: string;
 	result?:
-		| { plan: Plan; status: string }
+		| {
+				plan: Plan;
+				status: string;
+				advisorDecisions?: (AdvisorDecision | undefined)[];
+		  }
 		| { question: string }
 		| { error: string };
 };
@@ -365,7 +383,8 @@ export function installPlanMode(pi: ExtensionAPI) {
 		const signal = AbortSignal.any(
 			options?.signal ? [flow.turn, options.signal] : [flow.turn],
 		);
-		const revising = !!flow.concerns;
+		const concerns = flow.concerns;
+		const revising = !!concerns;
 		const fail = (reason: string) => {
 			flow.result = { error: `${reason} No plan was published.` };
 			return localResult(flow);
@@ -482,6 +501,16 @@ export function installPlanMode(pi: ExtensionAPI) {
 				return invalid("The reply contained unsupported control characters.");
 			}
 			if (!raw) return invalid("The reply contained no visible text.");
+			let decisions: unknown;
+			if (revising) {
+				try {
+					const revision = revisionEnvelope(raw);
+					raw = normalizePlanningText(revision.plan);
+					decisions = revision.decisions;
+				} catch {
+					return invalid("Expected a JSON object with a valid plan string.");
+				}
+			}
 			const parsed = parsePlanBlock(raw);
 			if ("error" in parsed) {
 				if (revising || !raw.startsWith("Question:"))
@@ -500,6 +529,19 @@ export function installPlanMode(pi: ExtensionAPI) {
 					plan: parsed.plan,
 					status:
 						"Plan mode — revised after advisor feedback (not re-reviewed)",
+					advisorDecisions: flow.print
+						? undefined
+						: advisorDecisions(
+								concerns,
+								decisions,
+								history.flatMap((message) =>
+									message.role === "toolResult"
+										? message.content.flatMap((part) =>
+												part.type === "text" ? [part.text] : [],
+											)
+										: [],
+								),
+							),
 				};
 			} else {
 				flow.draft = parsed.plan;
@@ -712,9 +754,14 @@ export function installPlanMode(pi: ExtensionAPI) {
 					else if (!advice.concerns.length) {
 						flow.result = {
 							plan: draft,
-							status: "Plan mode — advisor found no material gaps",
+							status: "Plan mode - what next?",
+							advisorDecisions: [],
 						};
-					} else flow.concerns = advice.concerns;
+					} else
+						flow.concerns = advice.concerns.map((text, index) => ({
+							id: index + 1,
+							text,
+						}));
 				}
 			} catch {
 				if (!turn.aborted)
@@ -980,7 +1027,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 						...(dispatching &&
 							i === 0 &&
 							!flow?.result && {
-								content: `${typeof message.content === "string" ? message.content : message.content.map(({ text }) => text).join("\n")}\n\n${drafting}${flow?.concerns ? "\nRevise the draft in one pass using the private evidence and critique. Do not call tools, implement the plan, or quote the feedback. Return only the complete revised plan in the format above." : ""}`,
+								content: `${typeof message.content === "string" ? message.content : message.content.map(({ text }) => text).join("\n")}\n\n${flow?.concerns ? `${planFormat}\n\n${revisingPlan}` : drafting}`,
 							}),
 						toolsAdded: message.toolsAdded?.filter(({ name }) =>
 							dispatching
@@ -1284,13 +1331,15 @@ export function installPlanMode(pi: ExtensionAPI) {
 			);
 			return;
 		}
-		const { plan, status } = result;
+		const { plan, status, advisorDecisions } = result;
 		const published = generation;
 		todoItems = plan.steps;
 		persistState();
 		if (!flow.print)
 			pi.sendMessage(planMessage(plan.text), { triggerTurn: false });
 		if (!ctx.hasUI) return;
+		if (!flow.print && advisorDecisions)
+			ctx.ui.notify(formatAdvisorRecap(advisorDecisions), "info");
 		const choice = await ctx.ui.select(status, [
 			"Execute the plan (track progress)",
 			"Stay in plan mode",
