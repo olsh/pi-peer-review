@@ -1619,30 +1619,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 			command: "git push origin HEAD:refs/heads/cleanup-applied",
 		});
 		let cleanupTip = "";
-		peer.setResponses([
-			verdict(),
-			cleanupReview,
-			(ctx) => {
-				assert.match(
-					JSON.stringify(ctx.messages.at(-1)),
-					new RegExp(cleanupTip),
-				);
-				assert.doesNotMatch(
-					JSON.stringify(ctx.messages),
-					/Drop the duplicate fixture row/,
-				);
-				return call("review_diff", { path: "cleanup-example.txt" });
-			},
-			(ctx) => {
-				assert.match(JSON.stringify(ctx.messages.at(-1)), /\+keep fixture row/);
-				assert.equal(
-					JSON.stringify(ctx.messages.at(-1)).match(/\+keep fixture row/g)
-						?.length,
-					1,
-				);
-				return verdict();
-			},
-		]);
+		peer.setResponses([verdict(), cleanupReview]);
 		primary.setResponses([
 			cleanupPush,
 			exchange({}),
@@ -1679,26 +1656,24 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 			},
 			async (ctx) => {
 				const text = JSON.stringify(ctx.messages.at(-1));
-				assert.match(text, /fresh correctness round 2/);
-				assert.doesNotMatch(text, /may now run the original git push/);
+				assert.match(text, /REVIEW_COMPLETED/);
+				assert.match(
+					text,
+					/simplifications were not independently re-reviewed/,
+				);
+				assert.match(text, /may now run the original git push/);
+				assert.ok(text.includes(`with HEAD at ${cleanupTip}`));
 				assert.equal(
 					await git(remote, ["branch", "--list", "cleanup-applied"]),
 					"",
 				);
-				return exchange({});
-			},
-			(ctx) => {
-				const text = JSON.stringify(ctx.messages.at(-1));
-				assert.match(text, /REVIEW_COMPLETED/);
-				assert.match(text, /may now run the original git push/);
-				assert.ok(text.includes(cleanupTip));
 				return cleanupPush;
 			},
-			reply("Pushed after reviewing the committed cleanup."),
+			reply("Pushed the cleanup without another review round."),
 		]);
 		const beforeCleanup = peer.state.callCount;
 		await session.prompt("Apply useful simplifications before pushing");
-		assert.equal(peer.state.callCount, beforeCleanup + 4);
+		assert.equal(peer.state.callCount, beforeCleanup + 2);
 		assert.equal(
 			await git(remote, ["rev-parse", "refs/heads/cleanup-applied"]),
 			cleanupTip,

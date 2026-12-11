@@ -653,27 +653,24 @@ await test("a decision is required for every suggestion, but declining leaves co
 	assert.equal(r.disposals(), 2);
 });
 
-await test("applied cleanups get a fresh correctness round even at the limit, without another suggestion pass", async () => {
-	const r = rig([verdict([]), suggest, verdict([])], 1);
+await test("applied cleanups complete review at the new tip even when rounds remain", async () => {
+	const r = rig([verdict([]), suggest]);
 	await r.w.step({});
 	r.commit();
 	const report = { head: "b", items: [apply] };
-	assert.match(
+	const result = JSON.parse(
 		await r.w.step(message("SIMPLIFICATION_RESULT", 1, report)),
-		/fresh correctness round 2/,
 	);
-	assert.equal(r.w.phase, "investigate");
-	assert.equal(r.w.roundLimit, 2);
-	const result = JSON.parse(await r.w.step({}));
 	assert.equal(result.type, "REVIEW_COMPLETED");
+	assert.equal(r.w.phase, "complete");
+	assert.equal(r.w.scope?.tip, "b");
 	assert.deepEqual(result.payload.simplificationReport, report);
-	assert.equal(result.payload.rounds, 2);
-	assert.match(r.snapshots[2][0], /"base":"base","tip":"b"/);
-	assert.deepEqual(r.purposes, [
-		"correctness",
-		"simplification",
-		"correctness",
-	]);
+	assert.equal(result.payload.rounds, 1);
+	assert.match(
+		result.payload.stopReason,
+		/simplifications were not independently re-reviewed/,
+	);
+	assert.deepEqual(r.purposes, ["correctness", "simplification"]);
 });
 
 await test("simplification reports cannot claim an uncommitted cleanup or give an incorrect HEAD", async () => {

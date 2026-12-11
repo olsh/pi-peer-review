@@ -99,10 +99,6 @@ export class Workflow {
 	}[] = [];
 	simplification: SimplificationResult = { status: "not-run" };
 	private simplificationReport?: ReturnType<typeof simplificationResult>;
-	private verificationRound = 0;
-	get roundLimit() {
-		return Math.max(this.cfg.review.maxRounds, this.verificationRound);
-	}
 	current: Finding[] = [];
 	agent?: Reviewer;
 	scope?: Scope;
@@ -221,8 +217,10 @@ export class Workflow {
 				"Debate limit reached with disputed findings; user resolution required",
 			);
 		const more = repeat(this.current, this.cfg.review.continueThreshold);
-		if (more && this.round < this.roundLimit) {
-			this.nextRound();
+		if (more && this.round < this.cfg.review.maxRounds) {
+			this.round++;
+			this.turn = 0;
+			this.phase = "investigate";
 			this.host.note({
 				type: "status",
 				text: `Confirmed severity requires a fresh review in round ${this.round}.`,
@@ -231,57 +229,52 @@ export class Workflow {
 				`Confirmed severity requires a fresh round ${this.round}. Call peer_review_exchange with reply={}.`,
 			);
 		}
-		if (this.simplification.status === "not-run") {
-			const scope = await this.host.snapshot();
-			this.scope = scope;
-			this.host.signal.throwIfAborted();
-			const simplification = await this.simplify(scope);
-			this.host.signal.throwIfAborted();
-			const cleanupBlocked =
-				simplification.status === "complete" &&
-				simplification.suggestions.length > 0 &&
-				(await this.host.gitOperationInProgress(scope));
-			await this.host.snapshot();
-			this.host.signal.throwIfAborted();
-			this.simplification = simplification;
-			this.host.note({ type: "simplification", result: simplification });
-			const items = this.simplificationItems();
-			if (cleanupBlocked) {
-				this.noteSimplificationReport({
-					head: scope.tip,
-					items: items.map(({ id }) => ({
-						id,
-						status: "declined",
-						evidence:
-							"A Git operation is in progress; cleanup must not edit or commit in this checkout.",
-					})),
-				});
-			} else if (items.length) {
-				this.phase = "simplify";
-				this.host.note({
-					type: "status",
-					text: "Waiting for the author to apply or decline simplification suggestions.",
-				});
-				return this.output(
-					JSON.stringify(
-						message("SIMPLIFICATION_REQUEST", this.round, {
-							checkout: scope.root,
-							headBeforeCleanup: scope.tip,
-							items,
-							task: [
-								"Independently assess every suggestion against the code, callers and tests. Apply each verified, in-scope simplification that preserves behavior and meaningful coverage now; do not leave an agreed safe change for later.",
-								"Decline any suggestion you disagree with, cannot verify, or cannot safely apply and test. Give a concrete reason for each decline; declining does not fail correctness review. Do not expand scope or ask for permission to expand it in this step.",
-								"Work only in the specified checkout. Leave unrelated staged and unstaged edits alone and decline changes that cannot be isolated or if a Git operation is in progress. Do not continue or abort the operator's Git operation. Run relevant checks, and commit only the verified cleanup as a new commit without amending or rewriting history. If a change cannot be completed safely, leave no edits from the attempt and report it declined.",
-								"Do not push. If anything was applied, inspect the committed diff from headBeforeCleanup to HEAD before reporting what changed and what passed. The new tip must receive a fresh correctness review before handoff. If everything was declined, leave HEAD unchanged.",
-								`Submit peer_review_exchange with reply={version:1,type:"SIMPLIFICATION_RESULT",round:${this.round},payload:{items:[{id,status:"applied"|"declined",evidence:"specific change and checks, or reason for declining"}],head:"<full commit at HEAD>"}}.`,
-							].join(" "),
-						}),
-					),
-				);
-			}
-		} else {
-			await this.host.snapshot();
-			this.host.signal.throwIfAborted();
+		const scope = await this.host.snapshot();
+		this.scope = scope;
+		this.host.signal.throwIfAborted();
+		const simplification = await this.simplify(scope);
+		this.host.signal.throwIfAborted();
+		const cleanupBlocked =
+			simplification.status === "complete" &&
+			simplification.suggestions.length > 0 &&
+			(await this.host.gitOperationInProgress(scope));
+		await this.host.snapshot();
+		this.host.signal.throwIfAborted();
+		this.simplification = simplification;
+		this.host.note({ type: "simplification", result: simplification });
+		const items = this.simplificationItems();
+		if (cleanupBlocked) {
+			this.noteSimplificationReport({
+				head: scope.tip,
+				items: items.map(({ id }) => ({
+					id,
+					status: "declined",
+					evidence:
+						"A Git operation is in progress; cleanup must not edit or commit in this checkout.",
+				})),
+			});
+		} else if (items.length) {
+			this.phase = "simplify";
+			this.host.note({
+				type: "status",
+				text: "Waiting for the author to apply or decline simplification suggestions.",
+			});
+			return this.output(
+				JSON.stringify(
+					message("SIMPLIFICATION_REQUEST", this.round, {
+						checkout: scope.root,
+						headBeforeCleanup: scope.tip,
+						items,
+						task: [
+							"Independently assess every suggestion against the code, callers and tests. Apply each verified, in-scope simplification that preserves behavior and meaningful coverage now; do not leave an agreed safe change for later.",
+							"Decline any suggestion you disagree with, cannot verify, or cannot safely apply and test. Give a concrete reason for each decline; declining does not fail correctness review. Do not expand scope or ask for permission to expand it in this step.",
+							"Work only in the specified checkout. Leave unrelated staged and unstaged edits alone and decline changes that cannot be isolated or if a Git operation is in progress. Do not continue or abort the operator's Git operation. Run relevant checks, and commit only the verified cleanup as a new commit without amending or rewriting history. If a change cannot be completed safely, leave no edits from the attempt and report it declined.",
+							"Do not push. If anything was applied, inspect the committed diff from headBeforeCleanup to HEAD before reporting what changed and what passed. The cleanup does not trigger another correctness round. If everything was declined, leave HEAD unchanged.",
+							`Submit peer_review_exchange with reply={version:1,type:"SIMPLIFICATION_RESULT",round:${this.round},payload:{items:[{id,status:"applied"|"declined",evidence:"specific change and checks, or reason for declining"}],head:"<full commit at HEAD>"}}.`,
+						].join(" "),
+					}),
+				),
+			);
 		}
 		return this.complete();
 	}
@@ -328,13 +321,8 @@ export class Workflow {
 			this.host.signal.throwIfAborted();
 		}
 		this.noteSimplificationReport(report);
-		if (!applied) return this.complete();
 		this.scope = scope;
-		this.nextRound();
-		this.verificationRound = this.round;
-		const text = `Review the committed simplifications in fresh correctness round ${this.round}. Call peer_review_exchange with reply={}.`;
-		this.host.note({ type: "status", text });
-		return this.output(text);
+		return this.complete(applied);
 	}
 	private noteSimplificationReport(
 		report: ReturnType<typeof simplificationResult>,
@@ -342,7 +330,7 @@ export class Workflow {
 		this.simplificationReport = report;
 		this.host.note({ type: "simplification-result", report });
 	}
-	private complete() {
+	private complete(cleanupsApplied = false) {
 		this.phase = "complete";
 		this.stopReason =
 			(repeat(this.current, this.cfg.review.continueThreshold)
@@ -350,6 +338,9 @@ export class Workflow {
 				: "Continuation threshold not met") +
 			(this.current.some((f) => f.fix === "fixed")
 				? "; final fixes have not had another independent full review"
+				: "") +
+			(cleanupsApplied
+				? "; simplifications were not independently re-reviewed"
 				: "");
 		this.host.note({
 			type: "outcome",
@@ -363,16 +354,11 @@ export class Workflow {
 					fixedChanges: this.fixedChanges,
 					task: [
 						"In your final reply to the user, briefly report the review outcome and what changed to fix confirmed findings across all rounds, even if the last round found nothing. Use fixedChanges to describe the actual committed changes, not just the issue titles or counts. Group related fixes. If none were made, say so.",
-						"Report simplification outcomes separately from correctness findings. If simplificationReport is present, briefly summarize what was applied and why any suggestions were declined. Do not reapply them or start another simplification pass.",
+						"Report simplification outcomes separately from correctness findings. If simplificationReport is present, briefly summarize what was applied and why any suggestions were declined. Do not reapply them or start another review for those cleanups.",
 					].join(" "),
 				}),
 			),
 		);
-	}
-	private nextRound() {
-		this.round++;
-		this.turn = 0;
-		this.phase = "investigate";
 	}
 	async step(value: unknown) {
 		check(

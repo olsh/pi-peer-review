@@ -40,7 +40,7 @@ const error = (e: unknown) =>
 const statusKey = "peer-review";
 const scopeStatsBudgetMs = 2_000;
 const pushHandoff = (s: Scope) =>
-	`Review complete for checkout ${JSON.stringify(s.root)} at ${s.tip}. You may now run the original git push in the main session if still requested. Peer review has not pushed anything.`;
+	`Review complete for checkout ${JSON.stringify(s.root)}. You may now run the original git push in the main session if still requested, with HEAD at ${s.tip}. Peer review has not pushed anything.`;
 const modelLabel = (model: ExtensionContext["model"]) =>
 	model ? `${model.provider}/${model.id}` : undefined;
 const count = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
@@ -88,7 +88,7 @@ export default function extension(pi: ExtensionAPI) {
 			.join(", ");
 		ctx.ui.setStatus(
 			statusKey,
-			`PR (${w.cfg.reviewer.model}${cost ? ` ${cost}` : ""}) ${w.round}/${w.roundLimit}${counts ? `: ${counts}` : ""}`,
+			`PR (${w.cfg.reviewer.model}${cost ? ` ${cost}` : ""}) ${w.round}/${w.cfg.review.maxRounds}${counts ? `: ${counts}` : ""}`,
 		);
 	};
 	async function close(ctx: ExtensionContext, r: Run, reason?: string) {
@@ -122,18 +122,18 @@ export default function extension(pi: ExtensionAPI) {
 			if (!r.wf) record(r, "Result", `Failed · ${failure}`);
 		}
 		let handoff: string | undefined;
-		const reviewed = r.wf?.scope;
+		const finalScope = r.wf?.scope;
 		if (
 			!failure &&
 			r.target !== undefined &&
 			r.wf?.phase === "complete" &&
-			reviewed
+			finalScope
 		) {
-			approvedTargets.set(pushTargetKey(reviewed), {
-				checkout: checkoutKey(reviewed),
-				tip: reviewed.tip,
+			approvedTargets.set(pushTargetKey(finalScope), {
+				checkout: checkoutKey(finalScope),
+				tip: finalScope.tip,
 			});
-			handoff = pushHandoff(reviewed);
+			handoff = pushHandoff(finalScope);
 			record(r, "Handoff", handoff);
 		}
 		if (r.transcriptRun === transcript.runId) status(ctx, r);
