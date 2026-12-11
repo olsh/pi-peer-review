@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Workflow } from "../src/workflow.ts";
+import { ReviewerOutputLimit, Workflow } from "../src/workflow.ts";
 import {
 	author,
 	findings,
@@ -58,7 +58,12 @@ const second = "R1F2";
 const third = "R1F3";
 
 function rig(responses: unknown[], maxDebateTurns = 2) {
-	const scope = { root: "/repo", base: "base", tip: "tip" } as Scope;
+	const scope = {
+		root: "/repo",
+		source: "refs/heads/reviewed",
+		base: "base",
+		tip: "tip",
+	} as Scope;
 	const transcript = new Transcript();
 	const signal = new AbortController();
 	const requests: string[] = [];
@@ -81,6 +86,7 @@ function rig(responses: unknown[], maxDebateTurns = 2) {
 						requests.push(request);
 						assert.ok(responses.length, "unexpected extra reviewer call");
 						const response = responses.shift();
+						if (response instanceof Error) throw response;
 						return typeof response === "string"
 							? response
 							: JSON.stringify(response);
@@ -107,6 +113,7 @@ await test("a clean review completes without another reviewer pass", async () =>
 	const result = JSON.parse(await r.workflow.step({}));
 	assert.equal(result.type, "REVIEW_COMPLETED");
 	assert.equal(result.payload.findings, 0);
+	assert.equal(result.payload.source, "refs/heads/reviewed");
 	assert.match(result.payload.task, /If there are no findings, say so/);
 	assert.equal(r.requests.length, 1);
 	assert.deepEqual(r.counts(), { creations: 1, disposals: 1 });
@@ -134,6 +141,36 @@ await test("simplifications alone are handed off without debate or another revie
 	assert.equal(r.requests.length, 1);
 	assert.deepEqual(r.counts(), { creations: 1, disposals: 1 });
 	await assert.rejects(r.workflow.step({}), /Workflow ended/);
+});
+
+await test("an initial output limit gets one verdict-only retry on the same reviewer", async () => {
+	const r = rig([
+		new ReviewerOutputLimit(),
+		{ verdict: verdict(), simplifications: [suggestion] },
+	]);
+	const result = JSON.parse(await r.workflow.step({}));
+	assert.equal(result.type, "REVIEW_COMPLETED");
+	assert.deepEqual(result.payload.simplifications, []);
+	assert.equal(r.requests.length, 2);
+	assert.deepEqual(r.counts(), { creations: 1, disposals: 1 });
+	assert.match(r.requests[0], /Optional simplifications/);
+	assert.match(r.requests[1], /bare Codex verdict JSON/);
+	assert.equal(JSON.parse(r.requests[1]).payload.tip, "tip");
+	for (const failure of [new ReviewerOutputLimit(), "not JSON"]) {
+		const broken = rig([new ReviewerOutputLimit(), failure]);
+		await assert.rejects(
+			broken.workflow.step({}),
+			/output limit|after correction/,
+		);
+		assert.equal(broken.requests.length, 2);
+	}
+	const debate = rig([verdict(1), new ReviewerOutputLimit()]);
+	await debate.workflow.step({});
+	await assert.rejects(
+		debate.workflow.step(assess(assessment(first))),
+		/output limit/,
+	);
+	assert.equal(debate.requests.length, 2);
 });
 
 await test("confirmed, withdrawn, and disputed findings can coexist at completion", async () => {
@@ -188,6 +225,14 @@ await test("confirmed, withdrawn, and disputed findings can coexist at completio
 	assert.match(
 		result.payload.task,
 		/Do not call the reviewer to check the fixes/,
+	);
+	assert.match(
+		result.payload.task,
+		/confirm the recorded checkout and source branch/,
+	);
+	assert.match(
+		result.payload.task,
+		/Preserve pre-existing staged, unstaged, and untracked changes/,
 	);
 	assert.deepEqual(result.payload.simplifications, [
 		{ id: "R1S1", ...suggestion },

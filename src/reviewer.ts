@@ -35,6 +35,7 @@ import {
 import { check, integer, string } from "./protocol.ts";
 import { ReviewEvidence } from "./reviewer-evidence.ts";
 import { contextOverflowDetails } from "./reviewer-overflow.ts";
+import { ReviewerOutputLimit } from "./workflow.ts";
 const rubric = readFileSync(
 	new URL("../docs/vendor/rubric.md", import.meta.url),
 	"utf8",
@@ -428,7 +429,7 @@ export function reviewer(
 	let lastRequest: TranscriptContext | undefined;
 	const contextHint =
 		"Select a reviewer with a larger context window or split the outgoing changes.";
-	const instructions = `${rubric}\n\nFor the initial assessment follow the Codex schema with explicit numeric priority exactly inside the review request's transport envelope. Optional simplifications in the envelope are outside the Codex verdict and are never debated. During debate answer the separate v1 protocol instead. Investigate independently.`;
+	const instructions = `${rubric}\n\nFor the initial assessment follow the Codex schema with explicit numeric priority exactly inside the review request's transport envelope, unless the request asks for a bare verdict. Optional simplifications in the envelope are outside the Codex verdict and are never debated. During debate answer the separate v1 protocol instead. Investigate independently.`;
 	const agent = new Agent({
 		sessionId: randomUUID(),
 		initialState: {
@@ -492,6 +493,8 @@ export function reviewer(
 				if (contextFailure) throw new Error(contextFailure);
 				evidence.assertAvailable();
 				const msg = agent.state.messages.at(-1);
+				if (msg?.role === "assistant" && msg.stopReason === "length")
+					throw new ReviewerOutputLimit();
 				check(
 					msg?.role === "assistant" && msg.stopReason === "stop",
 					"Reviewer failed or response was incomplete",

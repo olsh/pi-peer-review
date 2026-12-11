@@ -578,6 +578,7 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 			"isolated-fix",
 		);
 		await writeFile(join(work, "isolated-fix"), "incomplete local fix\n");
+		const originalBranch = await g("branch", "--show-current");
 		const dirtyPush = call("bash", {
 			command: "git push origin HEAD:refs/heads/dirty-fix",
 		});
@@ -589,29 +590,50 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 					items: [{ id, decision: "accept", evidence: authorEvidence }],
 				}),
 			),
-			(ctx) => {
-				assert.match(JSON.stringify(ctx.messages.at(-1)), /REVIEW_COMPLETED/);
+			async (ctx) => {
+				const completion = JSON.stringify(ctx.messages.at(-1));
+				assert.match(completion, /REVIEW_COMPLETED/);
+				assert.ok(completion.includes(`refs/heads/${originalBranch}`));
+				assert.doesNotMatch(completion, /refs\/heads\/during-discussion/);
+				assert.equal(await g("branch", "--show-current"), "during-discussion");
+				assert.match(completion, /Confirm that branch before editing/);
+				assert.match(
+					completion,
+					/Preserve pre-existing staged, unstaged, and untracked changes/,
+				);
+				// The fixture operator restores the original branch; Pi never switches it.
+				await g("switch", originalBranch);
 				return dirtyPush;
 			},
 			reply("Pushed without editing the committed or local files."),
 		]);
 		peer.setResponses([
-			verdict({
-				...body,
-				priority: 3,
-				title: "[P3] Fix the isolated fixture",
-				code_location: {
-					...body.code_location,
-					absolute_file_path: join(work, "isolated-fix"),
-				},
-			}),
-			reply(
-				JSON.stringify(
-					message("REVIEWER_RESPONSE", 1, {
-						items: [{ id, decision: "confirm", evidence }],
-					}),
-				),
-			),
+			reply('{"verdict":', { stopReason: "length" }),
+			(ctx) => {
+				assert.match(
+					JSON.stringify(ctx.messages.at(-1)),
+					/bare Codex verdict JSON/,
+				);
+				return verdict({
+					...body,
+					priority: 3,
+					title: "[P3] Fix the isolated fixture",
+					code_location: {
+						...body.code_location,
+						absolute_file_path: join(work, "isolated-fix"),
+					},
+				});
+			},
+			async () => {
+				await g("switch", "-c", "during-discussion");
+				return reply(
+					JSON.stringify(
+						message("REVIEWER_RESPONSE", 1, {
+							items: [{ id, decision: "confirm", evidence }],
+						}),
+					),
+				);
+			},
 		]);
 		await session.prompt(
 			"Review and push with a confirmed finding and dirty files",

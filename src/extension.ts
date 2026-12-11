@@ -34,8 +34,8 @@ const error = (e: unknown) =>
 	e instanceof Error ? e.message : "Peer review failed";
 const statusKey = "peer-review";
 const scopeStatsBudgetMs = 2_000;
-const pushHandoff = (root: string) =>
-	`Review discussion complete for checkout ${JSON.stringify(root)}. In the main session, fix or explicitly discard each finding and simplification before retrying; commit authorized fixes without rewriting history. After that, you may run the original git push if still requested. The reviewer will not verify fixes, and peer review has not pushed anything.`;
+const pushHandoff = ({ root, source }: Checkout) =>
+	`Review discussion complete for checkout ${JSON.stringify(root)}, source branch ${JSON.stringify(source)}. Confirm that branch before editing. In the main session, fix or explicitly discard each finding and simplification, preserving existing local changes. Commit only isolated, authorized changes without rewriting history. After that, you may run the original git push if still requested. The reviewer will not verify fixes, and peer review has not pushed anything.`;
 const modelLabel = (model: ExtensionContext["model"]) =>
 	model ? `${model.provider}/${model.id}` : undefined;
 const count = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
@@ -121,7 +121,7 @@ export default function extension(pi: ExtensionAPI) {
 			r.checkout
 		) {
 			discussedTargets.set(r.target, checkoutKey(r.checkout));
-			handoff = pushHandoff(r.checkout.root);
+			handoff = pushHandoff(r.checkout);
 			record(r, "Handoff", handoff);
 		}
 		if (r.transcriptRun === transcript.runId) status(ctx, r);

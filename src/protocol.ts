@@ -75,12 +75,18 @@ export function findings(value: unknown, round: number) {
 const simplificationLimit = 3;
 export const simplificationFormat = `Optional simplifications are not findings. Keep the Codex verdict intact inside "verdict". Return {"verdict":<Codex verdict>,"simplifications":[{"title":"...","body":"...","file":"...","line":1}]}. Give up to ${simplificationLimit} concrete, behavior-preserving simplifications tied to the reviewed changes; include the trade-off briefly. This is not a second review pass. Use an empty array if none. Do not put defects here or include raw tool output or secrets.`;
 
-export function initialReview(value: unknown, round: number) {
+export function initialReview(
+	value: unknown,
+	round: number,
+	includeSimplifications = true,
+) {
 	const root = obj(value);
 	// Also accept the original, unwrapped Codex verdict with no suggestions.
 	const verdict = "verdict" in root ? obj(root.verdict) : root;
 	const suggestions =
-		"verdict" in root && Array.isArray(root.simplifications)
+		includeSimplifications &&
+		"verdict" in root &&
+		Array.isArray(root.simplifications)
 			? (root.simplifications as unknown[]).slice(0, simplificationLimit)
 			: [];
 	const short = (value: unknown, max: number) => {
