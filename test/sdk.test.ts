@@ -1568,6 +1568,53 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		await g("restore", "--staged", "--worktree", "--", "cleanup-example.txt");
 		assert.equal(await g("status", "--porcelain"), status);
 
+		// A clean linked worktree can still have an operator merge in progress.
+		const mergeWork = join(dir, "cleanup merge worktree");
+		await g("worktree", "add", "-b", "cleanup-merge", mergeWork, advisoryTip);
+		const mergeSide = await g(
+			"commit-tree",
+			`${advisoryTip}^{tree}`,
+			"-p",
+			advisoryTip,
+			"-m",
+			"Empty side for pending merge",
+		);
+		const mergeGit = (...args: string[]) => git(mergeWork, args);
+		await mergeGit("merge", "--no-ff", "--no-commit", mergeSide);
+		assert.equal(await mergeGit("status", "--porcelain"), "");
+		const mergePush = call("bash", {
+			command: `git -C "${mergeWork.replaceAll("\\", "/")}" push origin HEAD:refs/heads/cleanup-merge`,
+		});
+		peer.setResponses([verdict(), cleanupReview]);
+		primary.setResponses([
+			mergePush,
+			exchange({}),
+			(ctx) => {
+				const text = JSON.stringify(ctx.messages.at(-1));
+				assert.match(text, /REVIEW_COMPLETED/);
+				assert.match(
+					text,
+					/simplificationReport.*declined.*A Git operation is in progress/,
+				);
+				assert.doesNotMatch(text, /SIMPLIFICATION_REQUEST/);
+				assert.match(text, /may now run the original git push/);
+				return mergePush;
+			},
+			reply(
+				"Pushed the already-reviewed tip without touching the pending merge.",
+			),
+		]);
+		await session.prompt("Review and push the linked worktree");
+		assert.equal(
+			await git(remote, ["rev-parse", "refs/heads/cleanup-merge"]),
+			advisoryTip,
+		);
+		assert.equal(await mergeGit("rev-parse", "HEAD"), advisoryTip);
+		assert.equal(await mergeGit("rev-parse", "MERGE_HEAD"), mergeSide);
+		assert.equal(await mergeGit("status", "--porcelain"), "");
+		await mergeGit("merge", "--abort");
+		await g("worktree", "remove", mergeWork);
+
 		const cleanupPush = call("bash", {
 			command: "git push origin HEAD:refs/heads/cleanup-applied",
 		});

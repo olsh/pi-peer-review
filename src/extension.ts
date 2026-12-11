@@ -268,6 +268,7 @@ export default function extension(pi: ExtensionAPI) {
 				signal,
 				snapshot,
 				hasChanges: (s) => hasTreeChanges(s, signal),
+				gitOperationInProgress: (s) => gitOperationInProgress(s.root, signal),
 				async create(s: Scope, purpose, round) {
 					if (purpose === "correctness") {
 						// Display-only statistics must not hold the reviewer for Git’s full timeout.

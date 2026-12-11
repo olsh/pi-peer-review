@@ -102,6 +102,7 @@ function rig(responses: unknown[], maxRounds = 3, maxDebateTurns = 2) {
 				};
 			},
 			hasChanges: async () => true,
+			gitOperationInProgress: async () => false,
 			note: (event) => transcript.workflow(event),
 		},
 	);
@@ -691,6 +692,25 @@ await test("simplification reports cannot claim an uncommitted cleanup or give a
 		assert.notEqual(r.w.phase, "complete");
 	}
 });
+await test("a new commit with no net tree change cannot be reported as a simplification", async () => {
+	const r = rig([verdict([]), suggest]);
+	await r.w.step({});
+	r.commit();
+	r.w.host.hasChanges = async (scope) => {
+		assert.equal(scope.base, "a");
+		assert.equal(scope.tip, "b");
+		return false;
+	};
+	await assert.rejects(
+		r.w.step(
+			message("SIMPLIFICATION_RESULT", 1, { head: "b", items: [apply] }),
+		),
+		/requires a committed tree change/,
+	);
+	assert.equal(r.w.summary().simplificationReport, undefined);
+	assert.equal(r.w.phase, "simplify");
+});
+
 await test("an empty final net diff skips the simplification model call", async () => {
 	const r = rig([verdict([])]);
 	r.w.host.hasChanges = async () => false;
