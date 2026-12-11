@@ -216,6 +216,26 @@ await test("confirmed, withdrawn, and disputed findings can coexist at completio
 	);
 	assert.match(
 		result.payload.task,
+		/For every finding in items, include one concise bullet: \[priority\] title \(`file:line` in the reviewed code\)/,
+	);
+	assert.match(
+		result.payload.task,
+		/review outcome; what was wrong and why it mattered; your action/,
+	);
+	assert.match(
+		result.payload.task,
+		/Use the finding body to explain the pre-fix behavior and its impact/,
+	);
+	assert.match(
+		result.payload.task,
+		/Describe disputed and withdrawn claims as such, not as established defects/,
+	);
+	assert.match(
+		result.payload.task,
+		/Briefly report applied and discarded simplifications separately/,
+	);
+	assert.match(
+		result.payload.task,
 		/fix supported issues or explicitly discard them with a reason/,
 	);
 	assert.match(
