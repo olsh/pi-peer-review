@@ -101,6 +101,7 @@ await test("a clean review completes without another reviewer pass", async () =>
 	const result = JSON.parse(await r.workflow.step({}));
 	assert.equal(result.type, "REVIEW_COMPLETED");
 	assert.equal(result.payload.findings, 0);
+	assert.match(result.payload.task, /If there are no findings, say so/);
 	assert.equal(r.requests.length, 1);
 	assert.deepEqual(r.counts(), { creations: 1, disposals: 1 });
 });
@@ -141,6 +142,22 @@ await test("confirmed, withdrawn, and disputed findings can coexist at completio
 		answer(second, "withdraw"),
 		answer(third),
 	]);
+	assert.match(
+		result.payload.task,
+		/counts and priorities for confirmed, disputed, and withdrawn findings/,
+	);
+	assert.match(
+		result.payload.task,
+		/Only if you already fixed issues in this session.*\*\*Fixed in this session \(N\):\*\* with one bullet per fix: its known priority and a short title/,
+	);
+	assert.match(
+		result.payload.task,
+		/\*\*Simplified:\*\* line only for simplifications you already made/,
+	);
+	assert.match(
+		result.payload.task,
+		/do not edit, commit, verify fixes, or run a cleanup pass/,
+	);
 	assert.match(
 		r.transcript.snapshot(),
 		/Unresolved disputes[\s\S]+Completed · Discussion ended with disputed findings/,

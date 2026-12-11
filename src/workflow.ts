@@ -142,7 +142,11 @@ export class Workflow {
 					...this.summary(),
 					items: this.findings,
 					reviewerReplies,
-					task: "Briefly summarize confirmed and disputed findings for the user, using the discussion and closing reviewer replies. Note any disputed findings without implying consensus. This is advisory; the extension does not ask you to edit or commit anything.",
+					task: [
+						"Start with a short **Peer review:** line with counts and priorities for confirmed, disputed, and withdrawn findings, using the final items. If there are no findings, say so. Name any disputed findings without implying consensus.",
+						"Only if you already fixed issues in this session as part of separately requested work, add **Fixed in this session (N):** with one bullet per fix: its known priority and a short title. If a fix has no known priority, say so rather than guessing. Review outcomes do not establish that anything was fixed.",
+						"Add a brief **Simplified:** line only for simplifications you already made as part of separately requested work. This review is advisory: do not edit, commit, verify fixes, or run a cleanup pass for it.",
+					].join(" "),
 				}),
 			),
 		);
