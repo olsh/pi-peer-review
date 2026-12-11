@@ -62,7 +62,9 @@ The primary can call `peer_review` with an optional `base`. `peer_review_exchang
 
 Manual and pre-push reviews automatically run a separate simplification pass once the correctness review and any fixes are complete. A fresh reviewer using the same configured model inspects the final committed net diff and reports up to three evidence-backed suggestions: duplicate tests, redundant checks, unneeded code, or a simpler way to preserve behavior. Empty diffs skip the pass, and no suggestions is a normal result.
 
-Suggestions appear in their own advisory section in `/peer-review transcript`. They carry no severity and do not affect the correctness verdict. The extension reports them without asking the primary to apply or dismiss them before pushing. If the pass fails, the result says it was unavailable.
+Suggestions appear in their own advisory section in `/peer-review transcript`. They carry no severity and do not affect the correctness verdict or push handoff. In its final reply, the primary reports them separately as **recommended, not required**, says whether it agrees, and briefly explains any disagreement. It leaves edits for a separate follow-up. If the pass fails, the result says it was unavailable.
+
+The primary also gives a short recap of the fixes committed during review, including earlier rounds when the last round finds nothing. The completion notification still shows counts rather than the fix list.
 
 ### Automatic pre-push review
 

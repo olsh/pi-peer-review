@@ -141,20 +141,36 @@ for (const ps of [[0], [1], [2], [3], [3, 0, 2]])
 		assert.match(request, /"headBeforeFix":"a"/);
 		assert.equal(r.w.phase, "remediate");
 		r.commit();
-		await r.w.step(
-			message("FIX_RESULT", 1, {
-				head: "b",
-				items: rows(ps, "status", "fixed"),
-			}),
+		const fixRows = ps.map((_, i) => ({
+			id: `R1F${i + 1}`,
+			status: "fixed",
+			evidence: `Restored the required value for caller ${i + 1}.`,
+		}));
+		let out = await r.w.step(
+			message("FIX_RESULT", 1, { head: "b", items: fixRows }),
 		);
 		if (ps.some((n) => n <= 1)) {
 			assert.equal(r.w.phase, "investigate");
-			await r.w.step({});
+			out = await r.w.step({});
 			assert.match(r.snapshots[1][0], /"base":"base","tip":"b"/);
 			assert.doesNotMatch(r.snapshots[1][0], /caller/);
 		}
 		assert.equal(r.w.phase, "complete");
 		assert.equal(r.w.summary().fixed, ps.length);
+		const completion = JSON.parse(out);
+		assert.equal(completion.type, "REVIEW_COMPLETED");
+		assert.deepEqual(
+			completion.payload.fixedChanges,
+			fixRows.map(({ id, evidence }, i) => ({
+				id,
+				title: codex(ps[i]).title,
+				head: "b",
+				evidence,
+			})),
+		);
+		assert.match(completion.payload.task, /final reply to the user/);
+		assert.match(completion.payload.task, /across all rounds/);
+		assert.match(completion.payload.task, /actual committed changes/);
 		assert.deepEqual(
 			r.purposes,
 			ps.some((n) => n <= 1)
@@ -370,6 +386,7 @@ await test("an all-failed report accepts unchanged HEAD and stays visible", asyn
 	);
 	assert.equal(out.type, "REVIEW_FAILED");
 	assert.equal(out.payload.summary.fixed, 0);
+	assert.deepEqual(out.payload.fixedChanges, []);
 	assert.match(
 		r.transcript.snapshot(),
 		/Author · Round 1 fix report · a\nFix the return value · Fix failed\nRound 1 · Finding 1 · P1\nNo in-scope fix/,
@@ -396,6 +413,15 @@ await test("a mixed report counts validated fixes without continuing the review"
 	);
 	assert.equal(out.type, "REVIEW_FAILED");
 	assert.equal(out.payload.summary.fixed, 1);
+	assert.deepEqual(out.payload.fixedChanges, [
+		{
+			id: "R1F1",
+			title: codex(1).title,
+			head: "b",
+			evidence: "Restored the required value",
+		},
+	]);
+	assert.match(out.payload.task, /without implying that the review passed/);
 	assert.deepEqual(
 		r.w.current.map((f) => f.fix),
 		["fixed", "failed"],
@@ -429,6 +455,10 @@ await test("HEAD validation applies even if some or all findings are unresolved"
 			error,
 		);
 		assert.equal(r.w.summary().fixed, 0);
+		assert.deepEqual(
+			JSON.parse(r.w.fail("Invalid HEAD")).payload.fixedChanges,
+			[],
+		);
 		assert.doesNotMatch(r.transcript.snapshot(), /fix report/);
 	}
 });
@@ -561,7 +591,7 @@ await test("invalid advisory output is reported separately and does not fail the
 		/Simplification review unavailable[\s\S]+Completed/,
 	);
 });
-await test("advisory suggestions are reported at completion without another reply", async () => {
+await test("the author assesses non-blocking recommendations only in the final reply", async () => {
 	const r = rig([verdict([]), { suggestions: [sampleSuggestion] }], 1);
 	const result = JSON.parse(await r.w.step({}));
 	assert.equal(result.type, "REVIEW_COMPLETED");
@@ -571,9 +601,19 @@ await test("advisory suggestions are reported at completion without another repl
 	});
 	assert.equal(r.w.phase, "complete");
 	assert.equal(r.w.scope?.tip, "a");
+	assert.deepEqual(result.payload.fixedChanges, []);
+	assert.match(result.payload.task, /If none were made, say so/);
+	assert.match(result.payload.task, /Independently assess/);
+	assert.match(result.payload.task, /separately as recommended, not required/);
+	assert.match(result.payload.task, /briefly explain any disagreement/);
+	assert.match(result.payload.task, /Do not apply them or ask for approval/);
+	assert.match(
+		result.payload.task,
+		/does not delay an otherwise authorized push/,
+	);
 	assert.match(
 		r.transcript.snapshot(),
-		/Simplification \(advisory\)[\s\S]+Completed/,
+		/Simplification \(advisory\)[\s\S]+Recommended \(not required\):[\s\S]+Completed/,
 	);
 	assert.deepEqual(r.purposes, ["correctness", "simplification"]);
 	assert.equal(r.disposals(), 2);

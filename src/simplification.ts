@@ -26,8 +26,8 @@ export const simplificationPrompt = `You are doing a separate, advisory simplifi
 - duplicate-test: name the retained test and show that it covers the same behavior and failure mode. Similar setup alone is not evidence.
 - redundant-check: identify the invariant that makes the check unnecessary on all relevant paths. Do not remove checks at trust boundaries just because today's callers are careful.
 - unneeded-code: show the lack of reachable consumers or the existing code that already does the same job. Account for public contracts and dynamic use.
-- simpler-approach: point to the concrete branch, layer, or duplicate source of truth that would disappear, and explain why the smaller approach preserves behavior.
-Skip style preferences, speculative rewrites, and suggestions you cannot substantiate. Return at most ${maxSuggestions} distinct suggestions, strongest first. Return an empty list if there is nothing worth changing.
+- simpler-approach: point to the concrete branch, layer, or duplicate source of truth that would disappear, and explain why the smaller approach preserves behavior. For repeated runbook steps, recommend linking to the canonical guide only if it covers the same procedure and the runbook retains any local prerequisites and exceptions.
+Treat these as recommendations, not requirements. Skip style preferences, speculative rewrites, and suggestions you cannot substantiate. Return at most ${maxSuggestions} distinct suggestions, strongest first. Return an empty list if there is nothing worth changing.
 Return only JSON: {"suggestions":[{"category":"duplicate-test","title":"...","file":"...","line":1,"evidence":"specific tests, callers or invariants checked","change":"concrete, behavior-preserving simplification"}]}. Valid categories: ${categories.join(", ")}.`;
 
 function patchPath(header: string) {

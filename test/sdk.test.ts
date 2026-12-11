@@ -244,7 +244,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 			exchange(
 				message("FIX_RESULT", 1, {
 					head: await g("rev-parse", "HEAD"),
-					items: [{ id, status: "fixed", evidence }],
+					items: [{ id, status: "fixed", evidence: "Changed value to right." }],
 				}),
 			),
 		exchange({}),
@@ -265,7 +265,10 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		async (ctx) => {
 			const messages = JSON.stringify(ctx);
 			assert.match(messages, /PRIMARY_ONLY/);
-			assert.match(messages, /may now run the original git push/);
+			const completion = JSON.stringify(ctx.messages.at(-1));
+			assert.match(completion, /fixedChanges.*Changed value to right/);
+			assert.match(completion, /final reply to the user/);
+			assert.match(completion, /may now run the original git push/);
 			assert.equal(footerStatus, "PR (test ~$0.048) 2/3: P0 1, P1 1");
 			assert.equal(await git(remote, ["branch", "--list"]), "");
 			checks.push("primary retained");
@@ -1511,6 +1514,10 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 				const text = JSON.stringify(ctx.messages.at(-1));
 				assert.match(text, /REVIEW_COMPLETED/);
 				assert.match(text, /Drop the duplicate fixture row/);
+				assert.match(
+					text,
+					/recommended, not required.*explain any disagreement/,
+				);
 				assert.match(text, /may now run the original git push/);
 				return advisoryPush;
 			},

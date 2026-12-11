@@ -315,7 +315,7 @@ export class Transcript {
 					for (const s of result.suggestions)
 						this.add(
 							label,
-							`${s.title} (${s.category})\n${s.file}:${s.line}\nEvidence: ${s.evidence}\nSuggestion: ${s.change}`,
+							`${s.title} (${s.category})\n${s.file}:${s.line}\nEvidence: ${s.evidence}\nRecommended (not required): ${s.change}`,
 							{ role },
 						);
 				}

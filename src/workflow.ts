@@ -84,6 +84,12 @@ export class Workflow {
 	completed = 0;
 	turn = 0;
 	history: Finding[] = [];
+	private readonly fixedChanges: {
+		id: string;
+		title: string;
+		head: string;
+		evidence: string;
+	}[] = [];
 	simplification: SimplificationResult = { status: "not-run" };
 	current: Finding[] = [];
 	agent?: Reviewer;
@@ -114,6 +120,8 @@ export class Workflow {
 				message("REVIEW_FAILED", this.round, {
 					reason,
 					summary: this.summary(),
+					fixedChanges: this.fixedChanges,
+					task: "Tell the user why the review did not complete. Briefly summarize any committed fixes in fixedChanges without implying that the review passed or that a push is ready.",
 				}),
 			),
 		);
@@ -234,7 +242,11 @@ export class Workflow {
 			JSON.stringify(
 				message("REVIEW_COMPLETED", this.round, {
 					...this.summary(),
-					task: "Report the correctness outcome and list any simplification suggestions separately as advisory. Do not apply them as part of this review.",
+					fixedChanges: this.fixedChanges,
+					task: [
+						"In your final reply to the user, briefly report the review outcome and what changed to fix confirmed findings across all rounds, even if the last round found nothing. Use fixedChanges to describe the actual committed changes, not just the issue titles or counts. Group related fixes. If none were made, say so.",
+						"Independently assess any simplification suggestions and list them separately as recommended, not required. Say whether you agree, and briefly explain any disagreement or uncertainty. Do not apply them or ask for approval as part of this review. Assessment is for the final reply only: it requires no further exchange and does not delay an otherwise authorized push.",
+					].join(" "),
 				}),
 			),
 		);
@@ -303,9 +315,17 @@ export class Workflow {
 					scope.tip !== this.scope?.tip,
 				"Fix report must identify a new commit when reporting a finding fixed",
 			);
-			for (const row of report.items) {
-				const f = confirmed.find((f) => f.id === row.id);
-				if (f) f.fix = row.status;
+			for (const f of confirmed) {
+				const row = report.items.find((row) => row.id === f.id);
+				check(row, "Missing fix result");
+				f.fix = row.status;
+				if (row.status === "fixed")
+					this.fixedChanges.push({
+						id: f.id,
+						title: f.title,
+						head: report.head,
+						evidence: row.evidence,
+					});
 			}
 			this.host.note({ type: "fixes", round: this.round, report });
 			this.scope = scope;
