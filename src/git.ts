@@ -809,6 +809,31 @@ export const hasTreeChanges = async (s: Scope, signal?: AbortSignal) => {
 	return base !== tip;
 };
 
+// Check every cleanup commit, not only the net diff: reverted paths still get pushed.
+export async function changedCommitPaths(s: Scope, signal?: AbortSignal) {
+	const output = await localGit(
+		s.root,
+		[
+			"-c",
+			"core.quotePath=true",
+			"log",
+			"--format=",
+			"--no-decorate",
+			"--no-notes",
+			"--no-show-signature",
+			"--name-only",
+			"--no-renames",
+			"--ignore-submodules=none",
+			"--no-ext-diff",
+			"--no-textconv",
+			`${s.base}..${s.tip}`,
+			"--",
+		],
+		signal,
+	);
+	return output.split("\n").filter(Boolean).map(gitPathSelector);
+}
+
 export interface ChangedFile {
 	status: string;
 	path: string;

@@ -15,6 +15,7 @@ import {
 	scopeStats,
 	lock,
 	diff,
+	changedCommitPaths,
 	changedFiles,
 	committedBlobId,
 	fileDiff,
@@ -35,6 +36,34 @@ const intent: Intent = {
 	dst: "refs/heads/reviewed",
 	upstream: true,
 };
+await test("cleanup paths include reverted changes and both ends of renames", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "pi review cleanup paths "));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const g = (...args: string[]) =>
+		git(dir, args, undefined, false, {
+			GIT_CONFIG_GLOBAL: join(dir, "empty"),
+			GIT_CONFIG_NOSYSTEM: "1",
+		});
+	await g("init", "-b", "main");
+	await g("config", "user.name", "Test");
+	await g("config", "user.email", "test@example.invalid");
+	await writeFile(join(dir, "before.txt"), "fixture\n");
+	await g("add", "before.txt");
+	await g("commit", "-m", "base");
+	const base = await g("rev-parse", "HEAD");
+	await g("mv", "before.txt", "after.txt");
+	await writeFile(join(dir, "temporary.txt"), "not part of cleanup\n");
+	await g("add", "temporary.txt");
+	await g("commit", "-m", "mixed cleanup");
+	await g("rm", "temporary.txt");
+	await g("commit", "-m", "remove unrelated change");
+	const s = await scope(dir, undefined, undefined, base);
+	assert.deepEqual(
+		new Set(await changedCommitPaths(s)),
+		new Set(["before.txt", "after.txt", "temporary.txt"]),
+	);
+});
+
 await test("a clean linked worktree can have a Git operation in progress", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "pi review operation "));
 	t.after(() => rm(dir, { recursive: true, force: true }));

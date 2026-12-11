@@ -102,6 +102,7 @@ function rig(responses: unknown[], maxRounds = 3, maxDebateTurns = 2) {
 				};
 			},
 			hasChanges: async () => true,
+			changedCommitPaths: async () => [sampleSuggestion.file],
 			gitOperationInProgress: async () => false,
 			note: (event) => transcript.workflow(event),
 		},
@@ -705,6 +706,47 @@ await test("a new commit with no net tree change cannot be reported as a simplif
 		/requires a committed tree change/,
 	);
 	assert.equal(r.w.summary().simplificationReport, undefined);
+	assert.equal(r.w.phase, "simplify");
+});
+
+await test("cleanup commits cannot include paths outside applied suggestions", async () => {
+	const r = rig([verdict([]), suggest]);
+	await r.w.step({});
+	r.commit();
+	r.w.host.changedCommitPaths = async ({ base, tip }) => {
+		assert.equal(base, "a");
+		assert.equal(tip, "b");
+		return [sampleSuggestion.file, "unrelated.txt"];
+	};
+	await assert.rejects(
+		r.w.step(
+			message("SIMPLIFICATION_RESULT", 1, { head: "b", items: [apply] }),
+		),
+		/outside the applied simplification suggestions/,
+	);
+	assert.equal(r.w.phase, "simplify");
+});
+
+await test("a cleanup tip that changes during validation cannot complete review", async () => {
+	const r = rig([verdict([]), suggest]);
+	await r.w.step({});
+	r.commit();
+	let liveTip = "b";
+	const snapshot = r.w.host.snapshot;
+	r.w.host.snapshot = async (mode) => {
+		if (!mode) assert.equal(r.w.scope?.tip, liveTip, "Git state changed");
+		return { ...(await snapshot(mode)), tip: liveTip };
+	};
+	r.w.host.changedCommitPaths = async () => {
+		liveTip = "c";
+		return [sampleSuggestion.file];
+	};
+	await assert.rejects(
+		r.w.step(
+			message("SIMPLIFICATION_RESULT", 1, { head: "b", items: [apply] }),
+		),
+		/Git state changed/,
+	);
 	assert.equal(r.w.phase, "simplify");
 });
 

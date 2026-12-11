@@ -64,7 +64,7 @@ Manual and pre-push reviews automatically run a separate simplification pass onc
 
 The primary must assess each suggestion. It applies, tests, and commits verified cleanups that preserve behavior and meaningful coverage. It can decline any suggestion with a concrete reason, including disagreement, lack of evidence, or an inability to apply it safely. If a Git operation is already in progress, suggestions are declined without asking the primary to make edits. Declines and an unavailable simplification pass do not fail correctness review. The transcript and final reply report applied and declined suggestions separately from correctness fixes.
 
-Committed cleanups do not trigger another correctness round. After the primary reports its decisions, a successful pre-push review hands off the final commit, including any cleanups, for the original push.
+Committed cleanups do not trigger another correctness round. Cleanup commits may change only files cited by applied suggestions. After checking the cleanup scope and tip, a successful pre-push review hands off the final commit for the original push.
 
 The primary also gives a short recap of the fixes committed during review, including earlier rounds when the last round finds nothing. The completion notification still shows counts rather than the fix list.
 

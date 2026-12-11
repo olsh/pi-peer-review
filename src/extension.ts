@@ -9,6 +9,7 @@ import { defaults, load, modelFor, type TranscriptLogLevel } from "./config.ts";
 import {
 	blockedPushKind,
 	branchCheckout,
+	changedCommitPaths,
 	checkoutKey,
 	checkoutRoot,
 	localGit as git,
@@ -268,6 +269,7 @@ export default function extension(pi: ExtensionAPI) {
 				signal,
 				snapshot,
 				hasChanges: (s) => hasTreeChanges(s, signal),
+				changedCommitPaths: (s) => changedCommitPaths(s, signal),
 				gitOperationInProgress: (s) => gitOperationInProgress(s.root, signal),
 				async create(s: Scope, purpose, round) {
 					if (purpose === "correctness") {

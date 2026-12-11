@@ -52,6 +52,7 @@ export interface Host {
 		round: number,
 	): Reviewer | Promise<Reviewer>;
 	hasChanges(scope: Scope): Promise<boolean>;
+	changedCommitPaths(scope: Scope): Promise<string[]>;
 	gitOperationInProgress(scope: Scope): Promise<boolean>;
 	note(event: WorkflowEvent): void;
 	signal: AbortSignal;
@@ -268,7 +269,7 @@ export class Workflow {
 						task: [
 							"Independently assess every suggestion against the code, callers and tests. Apply each verified, in-scope simplification that preserves behavior and meaningful coverage now; do not leave an agreed safe change for later.",
 							"Decline any suggestion you disagree with, cannot verify, or cannot safely apply and test. Give a concrete reason for each decline; declining does not fail correctness review. Do not expand scope or ask for permission to expand it in this step.",
-							"Work only in the specified checkout. Leave unrelated staged and unstaged edits alone and decline changes that cannot be isolated or if a Git operation is in progress. Do not continue or abort the operator's Git operation. Run relevant checks, and commit only the verified cleanup as a new commit without amending or rewriting history. If a change cannot be completed safely, leave no edits from the attempt and report it declined.",
+							"Work only in the specified checkout. Leave unrelated staged and unstaged edits alone and decline changes that cannot be isolated or if a Git operation is in progress. Do not continue or abort the operator's Git operation. Run relevant checks, and commit only the verified cleanup as a new commit without amending or rewriting history. Only files cited by applied suggestions may be changed. If a change cannot be completed safely within those files, leave no edits from the attempt and report it declined.",
 							"Do not push. If anything was applied, inspect the committed diff from headBeforeCleanup to HEAD before reporting what changed and what passed. The cleanup does not trigger another correctness round. If everything was declined, leave HEAD unchanged.",
 							`Submit peer_review_exchange with reply={version:1,type:"SIMPLIFICATION_RESULT",round:${this.round},payload:{items:[{id,status:"applied"|"declined",evidence:"specific change and checks, or reason for declining"}],head:"<full commit at HEAD>"}}.`,
 						].join(" "),
@@ -287,12 +288,13 @@ export class Workflow {
 			: [];
 	}
 	private async recordSimplifications(value: unknown) {
+		const items = this.simplificationItems();
 		let report: ReturnType<typeof simplificationResult>;
 		try {
 			report = simplificationResult(
 				value,
 				this.round,
-				this.simplificationItems().map(({ id }) => id),
+				items.map(({ id }) => id),
 			);
 		} catch (e) {
 			return this.repair(e);
@@ -314,14 +316,30 @@ export class Workflow {
 				: "HEAD changed without any applied simplifications",
 		);
 		if (applied) {
+			const delta = { ...scope, base: before.tip };
 			check(
-				await this.host.hasChanges({ ...scope, base: before.tip }),
+				await this.host.hasChanges(delta),
 				"Applying a simplification requires a committed tree change",
 			);
+			const allowed = new Set(
+				items
+					.filter(({ id }) =>
+						report.items.some(
+							(item) => item.id === id && item.status === "applied",
+						),
+					)
+					.map(({ file }) => file),
+			);
+			const paths = await this.host.changedCommitPaths(delta);
+			check(
+				paths.length > 0 && paths.every((path) => allowed.has(path)),
+				"Cleanup commits changed files outside the applied simplification suggestions",
+			);
+			this.scope = scope;
+			await this.host.snapshot();
 			this.host.signal.throwIfAborted();
 		}
 		this.noteSimplificationReport(report);
-		this.scope = scope;
 		return this.complete(applied);
 	}
 	private noteSimplificationReport(
