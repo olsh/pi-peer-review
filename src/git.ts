@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { lstat, mkdir, rmdir, realpath, readFile } from "node:fs/promises";
+import { mkdir, rmdir, realpath, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -54,39 +54,6 @@ export async function lock(cwd: string) {
 		);
 	}
 	return () => rmdir(path);
-}
-// Per-worktree operation state can be present even when porcelain status is empty.
-const operationMarkers = [
-	"MERGE_HEAD",
-	"CHERRY_PICK_HEAD",
-	"REVERT_HEAD",
-	"rebase-merge",
-	"rebase-apply",
-	"sequencer",
-	"BISECT_START",
-];
-export async function gitOperationInProgress(
-	cwd: string,
-	signal?: AbortSignal,
-) {
-	const gitDir = await localGit(
-		cwd,
-		["rev-parse", "--absolute-git-dir"],
-		signal,
-	);
-	const present = await Promise.all(
-		operationMarkers.map(async (name) => {
-			try {
-				await lstat(resolve(gitDir, name));
-				return true;
-			} catch (e) {
-				if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
-				throw e;
-			}
-		}),
-	);
-	signal?.throwIfAborted();
-	return present.some(Boolean);
 }
 export interface Intent {
 	remote?: string;
@@ -149,7 +116,7 @@ export function intercept(
 	};
 }
 
-// Known global options are skipped for detection only, not approval.
+// Known global options are skipped for detection only, not review.
 const gitGlobalFlags = new Set([
 	"-p",
 	"-P",
@@ -590,7 +557,7 @@ export async function resolvePushTarget(
 	);
 	check(
 		!i.src || i.src === source || i.src === name || i.src === "HEAD",
-		"Only the checked-out branch can be remediated",
+		"Only the checked-out branch can be reviewed",
 	);
 	if (i.src === name || i.src === "HEAD")
 		check(
@@ -638,16 +605,13 @@ export async function resolvePushTarget(
 	await g(["check-ref-format", dest]);
 	return { root, source, remote, dest, endpoint, upstream: i.upstream };
 }
-export function pushTip({ root, source }: Checkout, signal?: AbortSignal) {
-	return localGit(root, ["rev-parse", "--verify", source], signal);
-}
 export async function pushScope(
 	target: PushTarget,
 	signal?: AbortSignal,
 ): Promise<Scope> {
 	const { root, remote, dest } = target;
 	const g = (a: string[]) => localGit(root, a, signal);
-	const tip = await pushTip(target, signal);
+	const tip = await g(["rev-parse", "--verify", target.source]);
 	const exactCommit = async (ref: string) => {
 		// Revision lookup can DWIM even a fully qualified but missing ref name.
 		const rows = await g([
@@ -698,11 +662,6 @@ export async function pushScope(
 		historyBase: old || fork,
 	};
 }
-export const same = (a: Scope, b: Scope, allowTip = false) =>
-	Object.keys(a).every(
-		(k) =>
-			(allowTip && k === "tip") || a[k as keyof Scope] === b[k as keyof Scope],
-	);
 const range = (base: string, tip: string) => (base ? `${base}..${tip}` : tip);
 
 export async function changesets(
@@ -796,43 +755,6 @@ const committedDiff = (
 const patchOptions = ["--patch", "--unified=3", "--inter-hunk-context=0"];
 export const diff = (s: Scope, signal?: AbortSignal) =>
 	committedDiff(s, patchOptions, signal);
-
-export const hasTreeChanges = async (s: Scope, signal?: AbortSignal) => {
-	const [base, tip] = (
-		await localGit(
-			s.root,
-			["rev-parse", `${s.base}^{tree}`, `${s.tip}^{tree}`],
-			signal,
-		)
-	).split(/\r?\n/);
-	check(base && tip, "Git did not resolve the review trees");
-	return base !== tip;
-};
-
-// Check every cleanup commit, not only the net diff: reverted paths still get pushed.
-export async function changedCommitPaths(s: Scope, signal?: AbortSignal) {
-	const output = await localGit(
-		s.root,
-		[
-			"-c",
-			"core.quotePath=true",
-			"log",
-			"--format=",
-			"--no-decorate",
-			"--no-notes",
-			"--no-show-signature",
-			"--name-only",
-			"--no-renames",
-			"--ignore-submodules=none",
-			"--no-ext-diff",
-			"--no-textconv",
-			`${s.base}..${s.tip}`,
-			"--",
-		],
-		signal,
-	);
-	return output.split("\n").filter(Boolean).map(gitPathSelector);
-}
 
 export interface ChangedFile {
 	status: string;

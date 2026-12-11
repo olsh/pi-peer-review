@@ -9,21 +9,15 @@ import { defaults, load, modelFor, type TranscriptLogLevel } from "./config.ts";
 import {
 	blockedPushKind,
 	branchCheckout,
-	changedCommitPaths,
 	checkoutKey,
 	checkoutRoot,
-	localGit as git,
-	gitOperationInProgress,
 	hasGhRepoCreatePush,
-	hasTreeChanges,
 	intercept,
 	lock,
 	PushOutsideReview,
 	pushScope,
 	pushTargetKey,
-	pushTip,
 	resolvePushTarget,
-	same,
 	scope,
 	scopeStats,
 	type Checkout,
@@ -40,14 +34,13 @@ const error = (e: unknown) =>
 	e instanceof Error ? e.message : "Peer review failed";
 const statusKey = "peer-review";
 const scopeStatsBudgetMs = 2_000;
-const pushHandoff = (s: Scope) =>
-	`Review complete for checkout ${JSON.stringify(s.root)}. You may now run the original git push in the main session if still requested, with HEAD at ${s.tip}. Peer review has not pushed anything.`;
+const pushHandoff = (root: string) =>
+	`Review discussion complete for checkout ${JSON.stringify(root)}. You may now run the original git push in the main session if still requested. Findings are advisory. Peer review has not pushed anything.`;
 const modelLabel = (model: ExtensionContext["model"]) =>
 	model ? `${model.provider}/${model.id}` : undefined;
 const count = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;
 const costLabel = (cost: number) =>
 	cost > 0 ? `~$${cost.toFixed(3)}` : undefined;
-type Approval = { checkout: string; tip: string };
 type Run = {
 	controller: AbortController;
 	checkout?: Checkout;
@@ -67,7 +60,7 @@ export default function extension(pi: ExtensionAPI) {
 		resources: Resources | undefined,
 		pushAttempt: { id: string; target: string } | undefined;
 	const failedCheckouts = new Set<string>();
-	const approvedTargets = new Map<string, Approval>();
+	const discussedTargets = new Map<string, string>();
 	const transcript = new Transcript();
 	const view = transcriptView(transcript);
 	const record = (
@@ -89,7 +82,7 @@ export default function extension(pi: ExtensionAPI) {
 			.join(", ");
 		ctx.ui.setStatus(
 			statusKey,
-			`PR (${w.cfg.reviewer.model}${cost ? ` ${cost}` : ""}) ${w.round}/${w.cfg.review.maxRounds}${counts ? `: ${counts}` : ""}`,
+			`PR (${w.cfg.reviewer.model}${cost ? ` ${cost}` : ""})${counts ? `: ${counts}` : ""}`,
 		);
 	};
 	async function close(ctx: ExtensionContext, r: Run, reason?: string) {
@@ -111,50 +104,34 @@ export default function extension(pi: ExtensionAPI) {
 			if (r.checkout) {
 				const checkout = checkoutKey(r.checkout);
 				failedCheckouts.add(checkout);
-				if (r.target !== undefined) approvedTargets.delete(r.target);
+				if (r.target !== undefined) discussedTargets.delete(r.target);
 				else {
-					// A failed manual reassessment has no destination; invalidate only
-					// approvals for the branch it was reviewing.
-					for (const [key, approval] of approvedTargets)
-						if (approval.checkout === checkout) approvedTargets.delete(key);
+					for (const [key, branch] of discussedTargets)
+						if (branch === checkout) discussedTargets.delete(key);
 				}
 			}
 			if (r.wf && r.wf.phase !== "failed") r.wf.fail(failure);
 			if (!r.wf) record(r, "Result", `Failed · ${failure}`);
 		}
 		let handoff: string | undefined;
-		const finalScope = r.wf?.scope;
 		if (
 			!failure &&
 			r.target !== undefined &&
 			r.wf?.phase === "complete" &&
-			finalScope
+			r.checkout
 		) {
-			approvedTargets.set(pushTargetKey(finalScope), {
-				checkout: checkoutKey(finalScope),
-				tip: finalScope.tip,
-			});
-			handoff = pushHandoff(finalScope);
+			discussedTargets.set(r.target, checkoutKey(r.checkout));
+			handoff = pushHandoff(r.checkout.root);
 			record(r, "Handoff", handoff);
 		}
 		if (r.transcriptRun === transcript.runId) status(ctx, r);
 		const cost = costLabel(r.reviewerCost);
 		const costText = cost ? ` · Reviewer ${cost}` : "";
 		const result = r.wf?.summary();
-		const advisory = result?.simplification;
-		const applied = result?.simplificationReport?.items.filter(
-			({ status }) => status === "applied",
-		).length;
-		const advisoryText =
-			advisory?.status === "complete"
-				? ` · ${count(advisory.suggestions.length, "simplification suggestion")}${applied === undefined ? "" : ` · ${applied} applied`}`
-				: advisory?.status === "unavailable"
-					? " · Simplification review unavailable"
-					: "";
 		const summary = failure
 			? `Peer review failed · ${failure}${costText}`
 			: result
-				? `Peer review completed · ${count(result.findings, "finding")} · ${result.fixed} fixed${advisoryText}${costText}\n${result.stopReason}${handoff ? `\n${handoff}` : ""}`
+				? `Peer review completed · ${count(result.findings, "finding")}${costText}\n${result.stopReason}${handoff ? `\n${handoff}` : ""}`
 				: "Review ended";
 		ctx.ui.notify(summary, failure ? "warning" : "info");
 		return handoff;
@@ -226,7 +203,6 @@ export default function extension(pi: ExtensionAPI) {
 			const initial =
 				push?.scope ?? (await scope(checkout, undefined, signal, base));
 			r.checkout = initial;
-			const snapshotIntent = intent && { ...intent, directory: undefined };
 			const primaryRoot =
 				intent?.directory === undefined
 					? initial.root
@@ -235,67 +211,29 @@ export default function extension(pi: ExtensionAPI) {
 			if (cfg.ui?.autoShowTranscript) view.show(ctx);
 			const model = await modelFor(ctx, cfg);
 			signal.throwIfAborted();
-			const snapshot: Workflow["host"]["snapshot"] = async (mode) => {
-				const previous = r.wf?.scope ?? initial;
-				const now = await scope(initial.root, snapshotIntent, signal, base);
-				const allowFix = mode === "fix";
-				if (mode === "before-fix")
-					check(
-						!(await gitOperationInProgress(now.root, signal)),
-						"Finish the in-progress Git operation before starting review fixes.",
-					);
-				check(
-					same(now, previous, allowFix),
-					"Review scope or Git state changed",
-				);
-				if (allowFix && now.tip !== previous.tip) {
-					await git(
-						now.root,
-						["merge-base", "--is-ancestor", previous.tip, now.tip],
-						signal,
-					);
-					check(
-						!(await git(
-							now.root,
-							["rev-list", "--merges", `${previous.tip}..${now.tip}`],
-							signal,
-						)),
-						"Merge commits during remediation unsupported",
-					);
-				}
-				return now;
-			};
 			r.wf = new Workflow(cfg, {
 				signal,
-				snapshot,
-				hasChanges: (s) => hasTreeChanges(s, signal),
-				changedCommitPaths: (s) => changedCommitPaths(s, signal),
-				gitOperationInProgress: (s) => gitOperationInProgress(s.root, signal),
-				async create(s: Scope, purpose, round) {
-					if (purpose === "correctness") {
-						// Display-only statistics must not hold the reviewer for Git’s full timeout.
-						const stats = await scopeStats(
-							s,
-							AbortSignal.any([
-								signal,
-								AbortSignal.timeout(scopeStatsBudgetMs),
-							]),
-						).catch(() => undefined);
-						signal.throwIfAborted();
-						record(
-							r,
-							`Scope · Round ${round}`,
-							stats
-								? `${count(stats.commits, "commit")}, ${count(stats.files, "file")}, +${stats.added}/-${stats.deleted}`
-								: `Change counts unavailable (${s.base.slice(0, 12)}..${s.tip.slice(0, 12)})`,
-						);
-						record(
-							r,
-							"Git scope",
-							`${s.root}\n${s.base}..${s.tip}\n${s.source} → ${intent ? `${s.remote}/${s.dest}` : "manual review only"}`,
-							"debug",
-						);
-					}
+				scope: initial,
+				async create(s: Scope) {
+					// Display-only statistics must not hold the reviewer for Git’s full timeout.
+					const stats = await scopeStats(
+						s,
+						AbortSignal.any([signal, AbortSignal.timeout(scopeStatsBudgetMs)]),
+					).catch(() => undefined);
+					signal.throwIfAborted();
+					record(
+						r,
+						"Review scope",
+						stats
+							? `${count(stats.commits, "commit")}, ${count(stats.files, "file")}, +${stats.added}/-${stats.deleted}`
+							: `Change counts unavailable (${s.base.slice(0, 12)}..${s.tip.slice(0, 12)})`,
+					);
+					record(
+						r,
+						"Git scope",
+						`${s.root}\n${s.base}..${s.tip}\n${s.source} → ${intent ? `${s.remote}/${s.dest}` : "manual review only"}`,
+						"debug",
+					);
 					const live = r.live;
 					check(live && resources, "Missing live Pi tool or resource context");
 					const inheritedResources = {
@@ -314,7 +252,6 @@ export default function extension(pi: ExtensionAPI) {
 						model,
 						cfg,
 						s,
-						purpose,
 						signal,
 						(text) => {
 							if (r.transcriptRun !== transcript.runId) return;
@@ -407,12 +344,12 @@ export default function extension(pi: ExtensionAPI) {
 		await cancel(ctx, "Session ended");
 		resources = undefined;
 		pushAttempt = undefined;
-		approvedTargets.clear();
+		discussedTargets.clear();
 		failedCheckouts.clear();
 	});
 	pi.on("tool_execution_end", (e) => {
 		if (!pushAttempt || e.toolCallId !== pushAttempt.id) return;
-		if (!e.isError) approvedTargets.delete(pushAttempt.target);
+		if (!e.isError) discussedTargets.delete(pushAttempt.target);
 		pushAttempt = undefined;
 	});
 	pi.on("tool_call", async (e, ctx) => {
@@ -440,7 +377,7 @@ export default function extension(pi: ExtensionAPI) {
 			const cfg = await load(getAgentDir());
 			signal.throwIfAborted();
 			if (cfg?.triggers.beforePush === false) {
-				approvedTargets.clear();
+				discussedTargets.clear();
 				return;
 			}
 			if (intent === "gh-create-push")
@@ -478,20 +415,11 @@ export default function extension(pi: ExtensionAPI) {
 				!failedCheckouts.has(checkoutKey(checkout)),
 				"Review did not complete. Do not retry automatically; the operator can push directly or request a fresh review.",
 			);
-			check(
-				!pushAttempt,
-				"An approved push is already running; wait for its result.",
-			);
+			check(!pushAttempt, "A push is already running; wait for its result.");
 			const key = pushTargetKey(target);
-			const approval = approvedTargets.get(key);
-			if (approval) {
-				const tip = await pushTip(target, signal);
-				signal.throwIfAborted();
-				if (approval.tip === tip) {
-					pushAttempt = { id: e.toolCallId, target: key };
-					return;
-				}
-				approvedTargets.delete(key);
+			if (discussedTargets.has(key)) {
+				pushAttempt = { id: e.toolCallId, target: key };
+				return;
 			}
 			const outgoing = await pushScope(target, signal);
 			signal.throwIfAborted();

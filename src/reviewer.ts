@@ -35,8 +35,6 @@ import {
 import { check, integer, string } from "./protocol.ts";
 import { ReviewEvidence } from "./reviewer-evidence.ts";
 import { contextOverflowDetails } from "./reviewer-overflow.ts";
-import { simplificationPrompt } from "./simplification.ts";
-import type { ReviewPurpose } from "./workflow.ts";
 const rubric = readFileSync(
 	new URL("../docs/vendor/rubric.md", import.meta.url),
 	"utf8",
@@ -206,7 +204,6 @@ export function reviewer(
 	model: Model<Api>,
 	cfg: Config,
 	scope: Scope,
-	purpose: ReviewPurpose,
 	signal: AbortSignal,
 	notice: (text: string) => void,
 	catalog: ToolCatalog,
@@ -324,8 +321,6 @@ export function reviewer(
 			);
 		},
 	};
-	const advisoryBudget =
-		purpose === "simplification" ? AbortSignal.timeout(2 * 60_000) : undefined;
 	let index: ReturnType<typeof changedFiles> | undefined;
 	const reviewFiles = (s?: AbortSignal) =>
 		(index ??= evidence
@@ -335,20 +330,15 @@ export function reviewer(
 				throw error;
 			}));
 	const patchForFile = async (path: string, s = signal) => {
-		const readSignal = advisoryBudget
-			? AbortSignal.any([s, signal, advisoryBudget])
-			: s;
-		readSignal.throwIfAborted();
-		const file = (await reviewFiles(readSignal)).find(
-			(entry) => entry.path === path,
-		);
+		s.throwIfAborted();
+		const file = (await reviewFiles(s)).find((entry) => entry.path === path);
 		if (!file) return "";
 		const patch = await evidence.patch(`file:${path}`, async () => {
-			const text = await fileDiff(scope, file, readSignal);
+			const text = await fileDiff(scope, file, s);
 			check(text, "Git did not return a patch for the listed file");
 			return text;
 		});
-		readSignal.throwIfAborted();
+		s.throwIfAborted();
 		return patch;
 	};
 	const diffTool: AgentTool = {
@@ -438,10 +428,7 @@ export function reviewer(
 	let lastRequest: TranscriptContext | undefined;
 	const contextHint =
 		"Select a reviewer with a larger context window or split the outgoing changes.";
-	const instructions =
-		purpose === "simplification"
-			? simplificationPrompt
-			: `${rubric}\n\nFor the initial assessment follow the Codex schema with explicit numeric priority. During debate answer the separate v1 protocol instead. Investigate independently.`;
+	const instructions = `${rubric}\n\nFor the initial assessment follow the Codex schema with explicit numeric priority. During debate answer the separate v1 protocol instead. Investigate independently.`;
 	const agent = new Agent({
 		sessionId: randomUUID(),
 		initialState: {
@@ -485,7 +472,6 @@ export function reviewer(
 			});
 	});
 	return {
-		patchForFile,
 		bind(c: ExtensionToolContext) {
 			live = c;
 		},
@@ -494,7 +480,6 @@ export function reviewer(
 			signal.throwIfAborted();
 			const exchangeSignal = AbortSignal.any([
 				signal,
-				...(advisoryBudget ? [advisoryBudget] : []),
 				...(live.signal ? [live.signal] : []),
 			]);
 			const abort = () => agent.abort();

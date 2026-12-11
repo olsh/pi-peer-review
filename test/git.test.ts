@@ -9,21 +9,17 @@ import { pathToFileURL } from "node:url";
 import {
 	git,
 	localGit,
-	gitOperationInProgress,
 	changesets,
 	scope,
 	scopeStats,
 	lock,
 	diff,
-	changedCommitPaths,
 	changedFiles,
 	committedBlobId,
 	fileDiff,
-	hasTreeChanges,
 	PushOutsideReview,
 	pushTarget,
 	pushTargetKey,
-	same,
 	blockedPushKind,
 	hasGhRepoCreatePush,
 	intercept,
@@ -36,72 +32,6 @@ const intent: Intent = {
 	dst: "refs/heads/reviewed",
 	upstream: true,
 };
-await test("cleanup paths include reverted changes and both ends of renames", async (t) => {
-	const dir = await mkdtemp(join(tmpdir(), "pi review cleanup paths "));
-	t.after(() => rm(dir, { recursive: true, force: true }));
-	const g = (...args: string[]) =>
-		git(dir, args, undefined, false, {
-			GIT_CONFIG_GLOBAL: join(dir, "empty"),
-			GIT_CONFIG_NOSYSTEM: "1",
-		});
-	await g("init", "-b", "main");
-	await g("config", "user.name", "Test");
-	await g("config", "user.email", "test@example.invalid");
-	await writeFile(join(dir, "before.txt"), "fixture\n");
-	await g("add", "before.txt");
-	await g("commit", "-m", "base");
-	const base = await g("rev-parse", "HEAD");
-	await g("mv", "before.txt", "after.txt");
-	await writeFile(join(dir, "temporary.txt"), "not part of cleanup\n");
-	await g("add", "temporary.txt");
-	await g("commit", "-m", "mixed cleanup");
-	await g("rm", "temporary.txt");
-	await g("commit", "-m", "remove unrelated change");
-	const s = await scope(dir, undefined, undefined, base);
-	assert.deepEqual(
-		new Set(await changedCommitPaths(s)),
-		new Set(["before.txt", "after.txt", "temporary.txt"]),
-	);
-});
-
-await test("a clean linked worktree can have a Git operation in progress", async (t) => {
-	const dir = await mkdtemp(join(tmpdir(), "pi review operation "));
-	t.after(() => rm(dir, { recursive: true, force: true }));
-	const work = join(dir, "work");
-	const linked = join(dir, "linked");
-	const run = (cwd: string, args: string[]) =>
-		git(cwd, args, undefined, false, {
-			GIT_CONFIG_GLOBAL: join(dir, "empty"),
-			GIT_CONFIG_NOSYSTEM: "1",
-		});
-	await run(dir, ["init", "-b", "main", work]);
-	const g = (...args: string[]) => run(work, args);
-	const l = (...args: string[]) => run(linked, args);
-	await g("config", "user.name", "Test");
-	await g("config", "user.email", "test@example.invalid");
-	await g("commit", "--allow-empty", "-m", "base");
-	await g("worktree", "add", "-b", "linked", linked);
-	await g("commit", "--allow-empty", "-m", "main");
-	await l("commit", "--allow-empty", "-m", "linked");
-	await l("merge", "--no-ff", "--no-commit", "main");
-	assert.equal(
-		await l(
-			"status",
-			"--porcelain",
-			"--untracked-files=normal",
-			"--ignore-submodules=none",
-		),
-		"",
-	);
-	assert.equal(await gitOperationInProgress(linked), true);
-	assert.equal(
-		await gitOperationInProgress(work),
-		false,
-		"do not share the linked worktree's operation state",
-	);
-	await l("merge", "--abort");
-	assert.equal(await gitOperationInProgress(linked), false);
-});
 await test("local bare remote: exact review scope, multiple commits, upstream and locks", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "pi review git "));
 	t.after(() => rm(dir, { recursive: true, force: true }));
@@ -153,8 +83,7 @@ await test("local bare remote: exact review scope, multiple commits, upstream an
 	});
 	await commit("fix");
 	const b = await scope(work, intent);
-	assert.equal(same(a, b), false);
-	assert.equal(same(a, b, true), true);
+	assert.notEqual(a.tip, b.tip);
 	const targetKey = pushTargetKey(a);
 	assert.equal(
 		pushTargetKey(b),
@@ -162,15 +91,15 @@ await test("local bare remote: exact review scope, multiple commits, upstream an
 		"the destination key is stable; approvals must also compare the tip",
 	);
 	const otherBranch = await scope(work, { ...intent, dst: "refs/heads/other" });
-	assert.equal(same(b, otherBranch), false);
+	assert.notEqual(pushTargetKey(b), pushTargetKey(otherBranch));
 	assert.notEqual(pushTargetKey(otherBranch), targetKey);
 	await g("remote", "set-url", "--push", "origin", join(dir, "different"));
 	assert.notEqual(pushTargetKey(await pushTarget(work, intent)), targetKey);
 	await g("config", "--unset", "remote.origin.pushurl");
 	await g("remote", "add", "other", remote);
-	assert.equal(
-		same(b, await scope(work, { ...intent, remote: "other" })),
-		false,
+	assert.notEqual(
+		pushTargetKey(b),
+		pushTargetKey(await scope(work, { ...intent, remote: "other" })),
 	);
 	assert.equal(await git(remote, ["branch", "--list"]), "");
 	await g("update-ref", "refs/tags/HEAD", a.tip);
@@ -633,7 +562,6 @@ await test("scope statistics count commits and the net diff (including renamed a
 			{ status: "R100", path: "renamed name.txt", from: "original name.txt" },
 		],
 	);
-	assert.equal(await hasTreeChanges(changed), true);
 	const literalPatch = await fileDiff(changed, files[1]);
 	assert.match(literalPatch, /^\+\+\+ notes \[x\]\.txt\t?$/m);
 	assert.match(literalPatch, /^\+after$/m);
@@ -651,11 +579,6 @@ await test("scope statistics count commits and the net diff (including renamed a
 		deleted: 1,
 	});
 	const unchanged = await scope(work, undefined, undefined, beforeEmptyCommit);
-	assert.equal(
-		await hasTreeChanges(unchanged),
-		false,
-		"different commits can have the same tree",
-	);
 	assert.deepEqual(await changedFiles(unchanged), []);
 	assert.deepEqual(
 		await scopeStats(await scope(work, undefined, undefined, "HEAD")),

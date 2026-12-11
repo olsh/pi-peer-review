@@ -4,14 +4,7 @@ import {
 	type ModelThinkingLevel,
 } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import {
-	check,
-	obj,
-	integer,
-	priority,
-	string,
-	type Priority,
-} from "./protocol.ts";
+import { check, obj, integer, string } from "./protocol.ts";
 export type TranscriptLogLevel = "info" | "debug";
 export type Config = {
 	reviewer: {
@@ -20,9 +13,7 @@ export type Config = {
 		thinkingLevel: ModelThinkingLevel;
 	};
 	review: {
-		maxRounds: number;
 		maxDebateTurns: number;
-		continueThreshold: Priority;
 	};
 	triggers: { beforePush: boolean };
 	ui?: { autoShowTranscript?: boolean; logLevel?: TranscriptLogLevel };
@@ -32,7 +23,7 @@ export type Config = {
 );
 export const defaults = {
 	version: 2 as const,
-	review: { maxRounds: 3, maxDebateTurns: 3, continueThreshold: "P1" as const },
+	review: { maxDebateTurns: 3 },
 	triggers: { beforePush: true },
 	ui: { autoShowTranscript: false, logLevel: "info" as const },
 };
@@ -85,9 +76,7 @@ export function validate(value: unknown): Config {
 			thinkingLevel: level as ModelThinkingLevel,
 		},
 		review: {
-			maxRounds: integer(r.maxRounds, 1, 10),
 			maxDebateTurns: integer(r.maxDebateTurns, 1, 10),
-			continueThreshold: priority(r.continueThreshold),
 		},
 		triggers: { beforePush: t.beforePush },
 		ui: { autoShowTranscript, logLevel },

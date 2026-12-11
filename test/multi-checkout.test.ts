@@ -99,7 +99,6 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 	modelRuntime.registerNativeProvider(peer.provider);
 	await save(home, {
 		...defaults,
-		review: { ...defaults.review, maxRounds: 1 },
 		reviewer: { provider: "reviewer", model: "test", thinkingLevel: "off" },
 	});
 	const settingsManager = SettingsManager.inMemory({
@@ -161,7 +160,6 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 				overall_explanation: "Checked the fixture contract.",
 			}),
 		);
-	const advisory = reply(JSON.stringify({ suggestions: [] }));
 	const evidence = "Inspected value:1 against B's committed rule.";
 	const didPush = (ctx: Parameters<FauxResponseFactory>[0]) => {
 		const text = last(ctx);
@@ -243,7 +241,6 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 				checkReview(ctx, "A", "initial A");
 				return verdict();
 			},
-			advisory,
 			(ctx) => {
 				checkReview(ctx, "B", "initial B");
 				assert.doesNotMatch(JSON.stringify(ctx), /\+wrong/);
@@ -260,25 +257,6 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 					}),
 				),
 			),
-			(ctx) => {
-				checkReview(ctx, "B", "advisory B");
-				assert.doesNotMatch(JSON.stringify(ctx), /\+right/);
-				return call("review_diff", { path: "value" });
-			},
-			(ctx) => {
-				assert.match(last(ctx), /\+right/);
-				return advisory;
-			},
-			(ctx) => {
-				checkReview(ctx, "A", "advanced A");
-				assert.doesNotMatch(JSON.stringify(ctx), /\+unreviewed A change/);
-				return call("review_diff", { path: "advanced" });
-			},
-			(ctx) => {
-				assert.match(last(ctx), /\+unreviewed A change/);
-				return verdict();
-			},
-			advisory,
 		]);
 		const offlineB = `${b.remote}.offline`;
 		primary.setResponses([
@@ -288,7 +266,10 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 				return exchange({});
 			},
 			(ctx) => {
-				assert.match(last(ctx), /Review complete for checkout.*repo A/);
+				assert.match(
+					last(ctx),
+					/Review discussion complete for checkout.*repo A/,
+				);
 				return pushB;
 			},
 			async (ctx) => {
@@ -321,34 +302,18 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 					],
 				}),
 			),
-			(ctx) => {
-				assert.match(last(ctx), /FIX_REQUEST.*checkout.*repo B/);
-				return runShell(
-					`cd -- "${relativeB}" && printf 'right\\n' > value && git add -- value && git commit -m 'Fix B'`,
+			async (ctx) => {
+				assert.match(
+					last(ctx),
+					/Review discussion complete for checkout.*repo B/,
 				);
-			},
-			async () => {
-				assert.equal(await readFile(join(b.work, "value"), "utf8"), "right\n");
+				assert.match(last(ctx).replaceAll("\\", ""), /"confirmed":1/);
+				assert.equal(await b.tip(), originalB);
+				assert.equal(await readFile(join(b.work, "value"), "utf8"), "wrong\n");
 				assert.equal(await readFile(join(a.work, "value"), "utf8"), "a-only\n");
-				assert.notEqual(await b.tip(), originalB);
-				return exchange(
-					message("FIX_RESULT", 1, {
-						head: await b.tip(),
-						items: [{ id: "R1F1", status: "fixed", evidence }],
-					}),
-				);
-			},
-			(ctx) => {
-				assert.match(last(ctx), /Review complete for checkout.*repo B/);
+				assert.notEqual(await a.tip(), originalA);
 				return pushA;
 			},
-			async (ctx) => {
-				assert.match(last(ctx), /Push deferred/);
-				assert.notEqual(await a.tip(), originalA);
-				assert.equal(await a.r("branch", "--list"), "");
-				return exchange({});
-			},
-			pushA,
 			async (ctx) => {
 				didPush(ctx);
 				assert.equal(
@@ -375,19 +340,14 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 			},
 		]);
 		await session.prompt(
-			"Review A and B separately, then push their reviewed commits",
+			"Discuss findings from each checkout, then retry both pushes",
 		);
 		assert.match(
 			JSON.stringify(session.messages.at(-1)),
 			/Both repositories pushed\./,
 		);
-		assert.deepEqual(checkedPrompts, [
-			"initial A",
-			"initial B",
-			"advisory B",
-			"advanced A",
-		]);
-		assert.equal(peer.state.callCount, 10);
+		assert.deepEqual(checkedPrompts, ["initial A", "initial B"]);
+		assert.equal(peer.state.callCount, 4);
 		assert.equal(await b.r("rev-parse", "refs/heads/reviewed"), await b.tip());
 		assert.equal(
 			await b.g("status", "--porcelain"),
@@ -400,7 +360,7 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 		const cancelled = runShell(
 			`git -C "${relativeB}" push origin HEAD:refs/heads/cancelled`,
 		);
-		peer.setResponses([verdict(), advisory]);
+		peer.setResponses([verdict()]);
 		primary.setResponses([
 			survivor,
 			exchange({}),
@@ -432,7 +392,7 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 			await a.tip(),
 		);
 		assert.equal(await b.r("branch", "--list", "cancelled"), "");
-		assert.equal(peer.state.callCount, 12);
+		assert.equal(peer.state.callCount, 5);
 	} finally {
 		await session.extensionRunner.emit({
 			type: "session_shutdown",

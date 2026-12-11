@@ -91,7 +91,7 @@ await test("config is atomic and validated; no model or thinking fallback", asyn
 	auth = false;
 	await assert.rejects(modelFor(ctx, cfg));
 	assert.throws(() =>
-		validate({ ...cfg, review: { ...cfg.review, maxRounds: 0 } }),
+		validate({ ...cfg, review: { ...cfg.review, maxDebateTurns: 0 } }),
 	);
 });
 await test("inherits only callable read-only tools and rechecks permissions at execution", async () => {
@@ -203,7 +203,6 @@ await test("inherits only callable read-only tools and rechecks permissions at e
 					endpoint: "",
 					upstream: false,
 				},
-				"correctness",
 				new AbortController().signal,
 				(message) => notices.push(message),
 				() => catalog,

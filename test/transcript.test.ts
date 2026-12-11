@@ -142,10 +142,9 @@ const timeoutFinding: Finding = {
 	body: "The retry can wait indefinitely.",
 	confidence: 1,
 	state: "open",
-	fix: "not required",
 };
 
-await test("finding titles follow revisions into replies and fix reports", () => {
+await test("finding titles follow revisions through the discussion", () => {
 	const transcript = new Transcript();
 	transcript.workflow({
 		type: "findings",
@@ -185,20 +184,6 @@ await test("finding titles follow revisions into replies and fix reports", () =>
 			},
 		],
 	});
-	transcript.workflow({
-		type: "fixes",
-		round: 2,
-		report: {
-			items: [
-				{
-					id: timeoutFinding.id,
-					status: "fixed",
-					evidence: "Applied a deadline.",
-				},
-			],
-			head: "0123456789abcdef0123456789abcdef01234567",
-		},
-	});
 	const snapshot = transcript.snapshot();
 	assert.match(
 		snapshot,
@@ -209,11 +194,6 @@ await test("finding titles follow revisions into replies and fix reports", () =>
 		/Missing timeout on final retry · Revised\nRound 2 · Finding 1 · P3\nOnly the last retry has no deadline\.\nRevised finding:\nsrc\/retry.ts:44/,
 	);
 	assert.match(snapshot, /Missing timeout on final retry · Accepted/);
-	assert.match(snapshot, /Round 2 fix report · 0123456789ab/);
-	assert.match(
-		snapshot,
-		/Missing timeout on final retry · Fixed\nRound 2 · Finding 1 · P3\nApplied a deadline\./,
-	);
 	assert.doesNotMatch(snapshot, /R2F1/);
 	transcript.reset();
 	transcript.workflow({ type: "dispute", ids: [timeoutFinding.id] });

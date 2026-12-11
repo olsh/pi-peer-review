@@ -140,7 +140,7 @@ await test("RPC edits just the selected setting and commits the draft only on Sa
 				async (rows) => {
 					assert.ok(rows.includes(`${log}: debug`));
 					assert.ok(rows.includes("Automatic pre-push review: enabled"));
-					assert.ok(rows.includes("Maximum rounds: 3"));
+					assert.ok(rows.includes("Maximum debate turns: 3"));
 					assert.equal(await f.read(), before);
 					return "Save";
 				},
@@ -159,14 +159,14 @@ await test("a cancelled field keeps its value; cancelling the settings page writ
 	const before = await f.read();
 	assert.deepEqual(
 		await rpc(f.dir, [
-			[page, "Maximum rounds: 3"],
-			["Maximum rounds", "5"],
+			[page, "Maximum debate turns: 3"],
+			["Maximum debate turns", "5"],
 			[page, `${log}: info`],
 			[log, undefined],
 			[
 				page,
 				(rows) => {
-					assert.ok(rows.includes("Maximum rounds: 5"));
+					assert.ok(rows.includes("Maximum debate turns: 5"));
 					assert.ok(rows.includes(`${log}: info`));
 					return undefined;
 				},

@@ -2,11 +2,11 @@
 
 - Use native Pi infrastructure and existing provider authentication; never require external AI CLIs at runtime.
 - Preserve the pinned original Codex criteria. Keep transport and debate policy separate.
-- Start every round with clean reviewer context. Retain the exact reviewer and its context throughout the round, and retain the original primary session.
+- Start each review with clean reviewer context. Retain the exact reviewer and its context throughout the discussion, and retain the original primary session.
 - Inherit skills, MCP and relevant environment resources via supported APIs. Make tool permission exclusions visible; do not recreate external connections merely to get tool access.
-- Review, debate and remediate all confirmed severities. The threshold controls continuation only, using final confirmed severity, including already-fixed findings.
+- Peer review only finds and discusses issues. Never require or track fixes, verify fix commits, run a cleanup pass, or block a push because a finding is confirmed, disputed, or unresolved.
 - Never force consensus or hide disputes. Do not signal readiness to push after an unsuccessful or cancelled review.
-- Defer supported agent pushes for review, then hand off the reviewed scope to the main session. Do not execute or rewrite pushes, or intercept operator commands. Avoid recursive review and push loops. Never automatically amend or rewrite history.
+- Defer supported agent pushes for discussion, then hand off the original push target to the main session without checking the tip again. Do not execute or rewrite pushes, or intercept operator commands. Avoid recursive review and push loops. Never automatically amend or rewrite history.
 - Support native Windows and Linux (and macOS where Pi supports it). Prefer argv-based Git invocation over shell parsing or platform-specific commands.
 - Keep protocol, Git and workflow policy testable without model calls. Test boundary cases using temporary repositories and bare remotes.
 - Never expose or commit secrets, personal configuration, or sensitive review transcripts.

@@ -241,7 +241,7 @@ export class Transcript {
 				this.clearPreview();
 				this.add(
 					"Review status",
-					`${event.purpose === "simplification" ? "Simplification review" : `Round ${event.round}`} · Reviewer reply was invalid; requesting one correction.`,
+					"Reviewer reply was invalid; requesting one correction.",
 					{ level: "debug" },
 				);
 				break;
@@ -296,53 +296,6 @@ export class Transcript {
 				}
 				break;
 			}
-			case "simplification": {
-				this.clearPreview();
-				const role = "reviewer";
-				const label = `${speaker(role, this.reviewerModel)} · Simplification (advisory)`;
-				const { result } = event;
-				if (result.status === "unavailable")
-					this.add(
-						label,
-						"Simplification review unavailable; the correctness verdict is unchanged.",
-						{ role },
-					);
-				else if (result.status === "no-changes")
-					this.add(label, "Skipped: no net changes to simplify.", { role });
-				else if (result.status === "complete") {
-					if (!result.suggestions.length)
-						this.add(label, "No simplification suggestions.", { role });
-					for (const [i, s] of result.suggestions.entries())
-						this.add(
-							label,
-							`S${i + 1} · ${s.title} (${s.category})\n${s.file}:${s.line}\nEvidence: ${s.evidence}\nSuggested change: ${s.change}`,
-							{ role },
-						);
-				}
-				break;
-			}
-			case "simplification-result":
-				for (const { id, status, evidence } of event.report.items)
-					this.add(
-						`${speaker("author", authorModel)} · Simplification · ${event.report.head.slice(0, 12)}`,
-						`${id} · ${status === "applied" ? "Applied" : "Declined"}\n${evidence}`,
-						{ role: "author" },
-					);
-				break;
-			case "fixes":
-				for (const { id, status, evidence } of event.report.items)
-					this.add(
-						`${speaker("author", authorModel)} · Round ${event.round} fix report · ${event.report.head.slice(0, 12)}`,
-						evidence,
-						{
-							role: "author",
-							heading: this.findingHeading(
-								id,
-								status === "fixed" ? "Fixed" : "Fix failed",
-							),
-						},
-					);
-				break;
 			case "outcome": {
 				this.clearPreview();
 				const s = event.summary;
@@ -354,8 +307,8 @@ export class Transcript {
 					"Result",
 					[
 						`${event.phase === "complete" ? "Completed" : "Failed"} · ${s.stopReason}`,
-						`${s.rounds}/${s.started} rounds completed · ${s.findings} ${s.findings === 1 ? "finding" : "findings"}${priorities ? ` (${priorities})` : ""}`,
-						`${s.confirmed} confirmed · ${s.withdrawn} withdrawn · ${s.disputed} disputed · ${s.fixed} fixed`,
+						`${s.findings} ${s.findings === 1 ? "finding" : "findings"}${priorities ? ` (${priorities})` : ""}`,
+						`${s.confirmed} confirmed · ${s.withdrawn} withdrawn · ${s.disputed} disputed`,
 					].join("\n"),
 				);
 				break;

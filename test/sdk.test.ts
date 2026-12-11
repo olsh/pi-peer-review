@@ -14,7 +14,6 @@ import {
 	SettingsManager,
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
-import type { TranscriptContext } from "@earendil-works/pi-ai";
 import {
 	fauxProvider,
 	fauxAssistantMessage as reply,
@@ -26,7 +25,7 @@ import { git } from "../src/git.ts";
 import { save, defaults } from "../src/config.ts";
 import { message } from "../src/protocol.ts";
 // Real Pi agent loop, extension runner, hooks, MCP connection, and primary shell. Only model responses are scripted.
-await test("native Pi: deferred push → independent MCP review → committed fix → fresh round → main session pushes", async (t) => {
+await test("native Pi: deferred push → independent MCP review and discussion → main session pushes", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "pi peer sdk ")),
 		work = join(dir, "work"),
 		home = join(dir, "agent"),
@@ -136,19 +135,13 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 				overall_explanation: "Verified the contract.",
 			}),
 		);
-	const noSuggestions = reply(JSON.stringify({ suggestions: [] }));
 	const evidence = "Inspected value:1 against the requirement";
 	const authorEvidence = {
 		checked: evidence,
 		establishes: "The implementation disagrees with the fixture's contract.",
 		question: null,
 	};
-	const counterEvidence = {
-		...authorEvidence,
-		establishes: "The new value matches the fixture's contract.",
-	};
 	const id = "R1F1";
-	const followupId = "R2F1";
 	let footerStatus: string | undefined;
 	const checks: string[] = [];
 	peer.setResponses([
@@ -163,7 +156,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		},
 		(ctx) => {
 			assert.ok(JSON.stringify(ctx).includes("SKILL_EVIDENCE"));
-			assert.equal(footerStatus, "PR (test ~$0.006) 1/3");
+			assert.equal(footerStatus, "PR (test ~$0.006)");
 			checks.push("skill");
 			return call("mcp__docs__lookup", {});
 		},
@@ -183,44 +176,6 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 				),
 			);
 		},
-		(ctx) => {
-			const text = JSON.stringify(ctx);
-			assert.ok(
-				!text.includes("REQUIREMENT_42") &&
-					!text.includes("PRIMARY_ONLY") &&
-					!text.includes("+right"),
-			);
-			checks.push("fresh");
-			assert.equal(footerStatus, "PR (test ~$0.024) 2/3: P1 1");
-			return reply("Not a structured verdict");
-		},
-		() => {
-			assert.equal(footerStatus, "PR (test ~$0.030) 2/3: P1 1");
-			return verdict({
-				...body,
-				title: "[P0] Restore the required value",
-				priority: 0,
-			});
-		},
-		reply(
-			JSON.stringify(
-				message("REVIEWER_RESPONSE", 2, {
-					items: [{ id: followupId, decision: "withdraw", evidence }],
-				}),
-			),
-		),
-		async (ctx) => {
-			const text = JSON.stringify(ctx);
-			assert.match(text, /advisory simplification review/);
-			assert.doesNotMatch(text, /\+right/);
-			assert.doesNotMatch(
-				text,
-				/Codex schema|REQUIREMENT_42|PRIMARY_ONLY|R2F1/,
-			);
-			assert.equal(await git(remote, ["branch", "--list"]), "");
-			checks.push("advisory");
-			return noSuggestions;
-		},
 	]);
 	const firstPush = call("bash", {
 		command: "git push -u origin HEAD:refs/heads/reviewed",
@@ -229,7 +184,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		firstPush,
 		async (ctx) => {
 			assert.ok(JSON.stringify(ctx).includes("investigation"));
-			assert.equal(footerStatus, "PR (test) 1/3");
+			assert.equal(footerStatus, "PR (test)");
 			assert.equal(await git(remote, ["branch", "--list"]), "");
 			return exchange({});
 		},
@@ -238,40 +193,14 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 				items: [{ id, decision: "accept", evidence: authorEvidence }],
 			}),
 		),
-		call("bash", {
-			command: "echo right > value && git add value && git commit -m fix",
-		}),
-		async () =>
-			exchange(
-				message("FIX_RESULT", 1, {
-					head: await g("rev-parse", "HEAD"),
-					items: [{ id, status: "fixed", evidence: "Changed value to right." }],
-				}),
-			),
-		exchange({}),
-		() => {
-			assert.equal(footerStatus, "PR (test ~$0.036) 2/3: P0 1, P1 1");
-			return exchange(
-				message("AUTHOR_RESPONSE", 2, {
-					items: [
-						{
-							id: followupId,
-							decision: "challenge",
-							evidence: counterEvidence,
-						},
-					],
-				}),
-			);
-		},
 		async (ctx) => {
-			const messages = JSON.stringify(ctx);
-			assert.match(messages, /PRIMARY_ONLY/);
+			assert.match(JSON.stringify(ctx), /PRIMARY_ONLY/);
 			const completion = JSON.stringify(ctx.messages.at(-1));
-			assert.match(completion, /fixedChanges.*Changed value to right/);
-			assert.match(completion, /final reply to the user/);
+			assert.match(completion, /REVIEW_COMPLETED.*Restore the required value/);
 			assert.match(completion, /may now run the original git push/);
-			assert.equal(footerStatus, "PR (test ~$0.048) 2/3: P0 1, P1 1");
+			assert.equal(footerStatus, "PR (test ~$0.024): P1 1");
 			assert.equal(await git(remote, ["branch", "--list"]), "");
+			assert.equal(await g("rev-parse", "HEAD"), initial);
 			checks.push("primary retained");
 			return firstPush;
 		},
@@ -386,44 +315,24 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 			mode: "tui",
 		});
 		await session.prompt("PRIMARY_ONLY push committed work");
-		assert.equal(footerStatus, "PR (test ~$0.048) 2/3: P0 1, P1 1");
+		assert.equal(footerStatus, "PR (test ~$0.024): P1 1");
 		assert.match(
 			notifications.join("\n"),
-			/Reviewer ~\$0\.048[\s\S]+may now run the original git push/,
+			/Reviewer ~\$0\.024[\s\S]+may now run the original git push/,
 		);
 		assert.equal(sawPartial, true);
-		assert.equal(
-			permissionNotices().length,
-			1,
-			"permission cue is shown once across both rounds",
-		);
-		assert.equal(
-			openings,
-			1,
-			"auto-show does not reopen after dismissal in a later round",
-		);
+		assert.equal(permissionNotices().length, 1);
+		assert.equal(openings, 1);
 		assert.equal(panel, undefined);
 		await session.prompt("/peer-review transcript");
 		assert.equal(openings, 2);
 		assert.match(renderPanel(), /Completed/);
-		assert.match(
-			renderPanel(),
-			/Simplification \(advisory\)[\s\S]+No simplification suggestions/,
-		);
 		for (let i = 0; i < 10; i++) pressPanel("\x1b[A");
 		assert.match(renderPanel(), /Author \(author\/test\)/);
 		assert.match(renderPanel(), /Reviewer \(reviewer\/test\)/);
 		assert.deepEqual(
 			checks,
-			[
-				"clean",
-				"skill",
-				"mcp",
-				"retained",
-				"fresh",
-				"advisory",
-				"primary retained",
-			],
+			["clean", "skill", "mcp", "retained", "primary retained"],
 			JSON.stringify(
 				session.messages
 					.filter((x) => x.role === "toolResult")
@@ -431,7 +340,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 			).slice(-4000),
 		);
 		const final = await g("rev-parse", "HEAD");
-		assert.notEqual(final, initial);
+		assert.equal(final, initial, "review did not require a fix commit");
 		assert.equal(
 			await git(remote, ["rev-parse", "refs/heads/reviewed"]),
 			final,
@@ -440,7 +349,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		assert.equal(await g("config", "branch.main.merge"), "refs/heads/reviewed");
 		await session.prompt("/peer-review transcript");
 		assert.equal(renderPanel(), "");
-		assert.equal(footerStatus, "PR (test ~$0.048) 2/3: P0 1, P1 1");
+		assert.equal(footerStatus, "PR (test ~$0.024): P1 1");
 
 		primary.setResponses([
 			() => {
@@ -458,7 +367,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		await stopRequest;
 		assert.equal(openings, 3, "manual review also auto-opens");
 		assert.match(renderPanel(), /Failed · Cancelled by operator/);
-		assert.equal(footerStatus, "PR (test ~$0.002) 1/3");
+		assert.equal(footerStatus, "PR (test ~$0.002)");
 		assert.match(
 			notifications.join("\n"),
 			/Peer review failed · Cancelled by operator · Reviewer ~\$0\.002/,
@@ -482,6 +391,8 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 				triggers: defaults.triggers,
 			}),
 		);
+		await writeFile(join(work, "value"), "better\n");
+		await g("commit", "-am", "Change value independently of review");
 		notifications.length = 0;
 		reviewerReplyCost = 0;
 		let followUpAnswered = false;
@@ -494,40 +405,11 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 					items: [{ id, decision: "accept", evidence: authorEvidence }],
 				}),
 			),
-			call("bash", {
-				command:
-					"echo better > value && git add value && git commit -m 'manual fix'",
-			}),
-			async () =>
-				exchange(
-					message("FIX_RESULT", 1, {
-						head: await g("rev-parse", "HEAD"),
-						items: [{ id, status: "fixed", evidence }],
-					}),
-				),
-			async (ctx) => {
-				assert.match(
-					JSON.stringify(ctx.messages.at(-1)),
-					/SIMPLIFICATION_REQUEST.*Drop the test-only wrapper/,
-				);
-				return exchange(
-					message("SIMPLIFICATION_RESULT", 1, {
-						head: await g("rev-parse", "HEAD"),
-						items: [
-							{
-								id: "S1",
-								status: "declined",
-								evidence: "The wrapper has other fixture callers.",
-							},
-						],
-					}),
-				);
-			},
 			async (ctx) => {
 				assert.match(JSON.stringify(ctx.messages.at(-1)), /REVIEW_COMPLETED/);
-				assert.equal(footerStatus, "PR (test) 1/3: P2 1");
+				assert.equal(footerStatus, "PR (test): P2 1");
 				await session.prompt(followUp, { streamingBehavior: "followUp" });
-				assert.equal(footerStatus, "PR (test) 1/3: P2 1");
+				assert.equal(footerStatus, "PR (test): P2 1");
 				return reply("Finished manual review.");
 			},
 			(ctx) => {
@@ -547,28 +429,6 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 					}),
 				),
 			),
-			call("review_diff", { path: "value" }),
-			(ctx) => {
-				assert.match(JSON.stringify(ctx.messages.at(-1)), /\+better/);
-				assert.doesNotMatch(
-					JSON.stringify(ctx),
-					/grep returned zero|REVIEWER_RESPONSE/,
-				);
-				return reply(
-					JSON.stringify({
-						suggestions: [
-							{
-								category: "unneeded-code",
-								title: "Drop the test-only wrapper",
-								file: "value",
-								line: 1,
-								evidence: "The fixture calls the helper directly.",
-								change: "Remove the unused wrapper.",
-							},
-						],
-					}),
-				);
-			},
 		]);
 		await session.prompt("Review using settings without a UI section");
 		assert.equal(followUpAnswered, true, "queued user turn clears the footer");
@@ -580,7 +440,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		);
 		assert.match(
 			notifications.join("\n"),
-			/completed[\s\S]+final fixes have not had another independent full review/,
+			/completed[\s\S]+Discussion complete/,
 		);
 		assert.equal(
 			await git(remote, ["rev-parse", "refs/heads/reviewed"]),
@@ -594,16 +454,12 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		await session.prompt("/peer-review transcript");
 		pressPanel("\x1b[H");
 		const info = renderPanel();
-		assert.match(info, /Scope · Round 1[\s\S]+1 commit, 1 file, \+1\/-1/);
+		assert.match(info, /Review scope[\s\S]+1 commit, 1 file, \+1\/-1/);
 		assert.match(
 			info,
 			/Reviewer \(reviewer\/test\)[\s\S]+Verified the contract/,
 		);
 		pressPanel("\x1b[F");
-		assert.match(
-			renderPanel(),
-			/Simplification \(advisory\)[\s\S]+Drop the test-only wrapper[\s\S]+value:1[\s\S]+Evidence: The fixture calls the helper directly/,
-		);
 		assert.match(renderPanel(), /Completed/);
 		assert.doesNotMatch(renderPanel(), /Handoff/);
 		assert.doesNotMatch(
@@ -671,14 +527,13 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 				reviewedWithoutPushPlan = true;
 				return verdict();
 			},
-			noSuggestions,
 		]);
 		const beforeReleaseReview = peer.state.callCount;
 		await session.prompt(
 			"Review, then run the push with normal Git diagnostics",
 		);
 		assert.equal(reviewedWithoutPushPlan, true);
-		assert.equal(peer.state.callCount, beforeReleaseReview + 3);
+		assert.equal(peer.state.callCount, beforeReleaseReview + 2);
 		assert.match(notifications.at(-1) ?? "", /Peer review completed/);
 		assert.equal(
 			await git(remote, ["rev-parse", "refs/heads/release"]),
@@ -709,25 +564,10 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 				}),
 			),
 			(ctx) => {
-				assert.match(JSON.stringify(ctx.messages.at(-1)), /FIX_REQUEST/);
-				return call("bash", {
-					command:
-						"echo right > isolated-fix && git commit --only -m fix -- isolated-fix",
-				});
+				assert.match(JSON.stringify(ctx.messages.at(-1)), /REVIEW_COMPLETED/);
+				return dirtyPush;
 			},
-			async () => {
-				assert.equal(await g("status", "--porcelain"), status);
-				// Simulate a local edit left on the same path after the fix commit.
-				await writeFile(join(work, "isolated-fix"), "right\nlocal edit\n");
-				return exchange(
-					message("FIX_RESULT", 1, {
-						items: [{ id, status: "fixed", evidence }],
-						head: await g("rev-parse", "HEAD"),
-					}),
-				);
-			},
-			dirtyPush,
-			reply("Pushed the isolated fix, with unrelated edits intact."),
+			reply("Pushed without editing the committed or local files."),
 		]);
 		peer.setResponses([
 			verdict({
@@ -746,19 +586,18 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 					}),
 				),
 			),
-			noSuggestions,
 		]);
 		await session.prompt(
-			"Review and push just the committed work, preserving staged edits",
+			"Review and push with a confirmed finding and dirty files",
 		);
 		assert.match(notifications.at(-1) ?? "", /Peer review completed/);
 		assert.equal(
 			await git(remote, ["show", "refs/heads/dirty-fix:isolated-fix"]),
-			"right",
+			"wrong",
 		);
 		assert.equal(
 			await readFile(join(work, "isolated-fix"), "utf8"),
-			"right\nlocal edit\n",
+			"incomplete local fix\n",
 		);
 		await g("restore", "--", "isolated-fix");
 		assert.equal(await g("status", "--porcelain"), status);
@@ -769,7 +608,6 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 
 		primary.setResponses([push, exchange({}), push, reply("Finished.")]);
 		let reviewedCommittedOnly = false;
-		let advisoryInput: string | undefined;
 		peer.setResponses([
 			(ctx) => {
 				const text = JSON.stringify(ctx);
@@ -797,25 +635,8 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 				reviewedCommittedOnly = true;
 				return verdict();
 			},
-			(ctx) => {
-				advisoryInput = JSON.stringify(ctx);
-				return reply("", {
-					stopReason: "error",
-					errorMessage: "Provider unavailable",
-				});
-			},
 		]);
-		await session.prompt("Try the push again");
-		assert.ok(advisoryInput, "the advisory provider received the request");
-		assert.match(advisoryInput, /advisory simplification review/);
-		assert.doesNotMatch(
-			advisoryInput,
-			/\+better|STAGED_ONLY|WORKTREE_ONLY|UNTRACKED_ONLY/,
-		);
-		assert.match(
-			notifications.at(-1) ?? "",
-			/Simplification review unavailable[\s\S]+may now run the original git push/,
-		);
+		await session.prompt("Review only committed changes, then push");
 		assert.equal(reviewedCommittedOnly, true);
 		assert.equal(
 			await git(remote, ["show", "refs/heads/reviewed:value"]),
@@ -1009,7 +830,6 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 				assert.equal(body, `LAST_LARGE_PATCH_LINE\n${longLine}`);
 				return verdict();
 			},
-			noSuggestions,
 		]);
 		await promptPush();
 		assert.match(notifications.at(-1) ?? "", /Peer review completed/);
@@ -1073,15 +893,6 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 				);
 				return changedPush;
 			},
-			async (ctx) => {
-				assert.match(
-					JSON.stringify(ctx.messages.at(-1)),
-					/Push deferred for peer review/,
-				);
-				assert.equal(await git(remote, ["branch", "--list", "changed"]), "");
-				return exchange({});
-			},
-			changedPush,
 			async () => {
 				assert.equal(
 					await git(remote, ["rev-parse", "refs/heads/changed"]),
@@ -1097,14 +908,14 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 				return exchange({});
 			},
 			changedPush,
-			reply("Pushed after new review."),
+			reply("Pushed after a new review on the next push."),
 		]);
-		peer.setResponses([verdict(), verdict(), noSuggestions, verdict()]);
+		peer.setResponses([verdict(), verdict()]);
 		const beforeChanged = peer.state.callCount;
 		await session.prompt(
-			"Require review for a changed tip, then consume approval after a successful push",
+			"Retry the same push even after HEAD changes; review the following push",
 		);
-		assert.equal(peer.state.callCount, beforeChanged + 4);
+		assert.equal(peer.state.callCount, beforeChanged + 2);
 		assert.equal(
 			await git(remote, ["rev-parse", "refs/heads/changed"]),
 			await g("rev-parse", "HEAD"),
@@ -1332,7 +1143,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		const cancelledPush = call("bash", {
 			command: "git push origin HEAD:refs/heads/cancelled",
 		});
-		peer.setResponses([verdict(), noSuggestions]);
+		peer.setResponses([verdict()]);
 		primary.setResponses([
 			cancelledPush,
 			exchange({}),
@@ -1379,82 +1190,55 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		);
 
 		await t.test(
-			"chat fallback settles without continuing or handing off the push",
+			"disagreement remains visible and does not block the original push",
 			async () => {
 				const head = await g("rev-parse", "HEAD");
-				const beforeStatus = await g("status", "--porcelain");
-				const beforeNotices = notifications.length;
-				const blocked =
-					"No in-scope fix; a new configuration override needs approval and ask_user is unavailable.";
-				const question =
-					"Review stopped with one unresolved finding. Should I add a configuration override?";
-				peer.setResponses([
-					verdict({
-						...body,
-						body: "The fixed value cannot serve callers that need another default.",
+				const disputedPush = call("bash", {
+					command: "git push origin HEAD:refs/heads/disputed",
+				});
+				const author = exchange(
+					message("AUTHOR_RESPONSE", 1, {
+						items: [{ id, decision: "challenge", evidence: authorEvidence }],
 					}),
-					reply(
-						JSON.stringify(
-							message("REVIEWER_RESPONSE", 1, {
-								items: [
-									{
-										id,
-										decision: "confirm",
-										evidence: "All callers share a single fixed value.",
-									},
-								],
-							}),
-						),
-					),
-				]);
-				const responses: Parameters<typeof primary.setResponses>[0] = [
-					call("bash", {
-						command: "git push origin HEAD:refs/heads/scope-approval",
-					}),
-					exchange({}),
-					exchange(
-						message("AUTHOR_RESPONSE", 1, {
-							items: [
-								{
-									id,
-									decision: "accept",
-									evidence: {
-										checked: "Compared value:1 with the caller requirements.",
-										establishes:
-											"Supporting the other default requires new configuration behavior.",
-										question: null,
-									},
-								},
-							],
+				);
+				const confirm = reply(
+					JSON.stringify(
+						message("REVIEWER_RESPONSE", 1, {
+							items: [{ id, decision: "confirm", evidence }],
 						}),
 					),
-					(ctx) => {
-						assert.doesNotMatch(JSON.stringify(ctx), /"name":"ask_user"/);
-						assert.match(
-							JSON.stringify(ctx.messages.at(-1)),
-							/submit FIX_RESULT and wait for the review to end before asking in chat/,
-						);
-						return exchange(
-							message("FIX_RESULT", 1, {
-								head,
-								items: [{ id, status: "failed", evidence: blocked }],
-							}),
-						);
-					},
+				);
+				peer.setResponses([
+					verdict(body),
+					...Array.from(
+						{ length: defaults.review.maxDebateTurns },
+						() => confirm,
+					),
+				]);
+				primary.setResponses([
+					disputedPush,
+					exchange({}),
+					...Array.from(
+						{ length: defaults.review.maxDebateTurns },
+						() => author,
+					),
 					(ctx) => {
 						const result = JSON.stringify(ctx.messages.at(-1));
-						assert.match(result, /REVIEW_FAILED.*Failed remediation/);
-						assert.doesNotMatch(result, /may now run the original git push/);
-						return reply(question);
+						assert.match(
+							result.replaceAll("\\", ""),
+							/REVIEW_COMPLETED.*"disputed":1/,
+						);
+						assert.match(result, /may now run the original git push/);
+						return disputedPush;
 					},
-				];
-				primary.setResponses(responses);
-				const beforePrimary = primary.state.callCount;
-				const beforePeer = peer.state.callCount;
+					reply("Pushed with one disputed finding."),
+				]);
 				const trace: string[] = [];
 				settleTrace = trace;
 				try {
-					await session.prompt("Review and push without expanding scope");
+					await session.prompt(
+						"Discuss the finding and push, even if disagreement remains",
+					);
 				} finally {
 					settleTrace = undefined;
 				}
@@ -1462,226 +1246,21 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 					"before: completed, false, 0",
 					"settled: aborted=false",
 				]);
-				assert.equal(primary.state.callCount, beforePrimary + responses.length);
-				assert.equal(peer.state.callCount, beforePeer + 2);
-				assert.ok(JSON.stringify(session.messages.at(-1)).includes(question));
 				assert.match(
 					notifications.at(-1) ?? "",
-					/Peer review failed · Failed remediation/,
-				);
-				assert.doesNotMatch(
-					notifications.slice(beforeNotices).join("\n"),
-					/may now run the original git push/,
+					/Discussion ended with disputed findings/,
 				);
 				assert.equal(
-					await git(remote, ["branch", "--list", "scope-approval"]),
-					"",
+					await git(remote, ["rev-parse", "refs/heads/disputed"]),
+					head,
 				);
-				assert.equal(await g("rev-parse", "HEAD"), head);
-				assert.equal(await g("status", "--porcelain"), beforeStatus);
+				assert.equal(await g("status", "--porcelain"), status);
 			},
 		);
 
-		// Declining a suggestion preserves staged edits and the reviewed tip.
-		assert.equal(await g("status", "--porcelain"), status);
-		await writeFile(
-			join(work, "cleanup-example.txt"),
-			"keep fixture row\nkeep fixture row\n",
-		);
-		await g("add", "cleanup-example.txt");
-		await g(
-			"commit",
-			"--only",
-			"-m",
-			"Add duplicate fixture row",
-			"--",
-			"cleanup-example.txt",
-		);
-		const advisoryTip = await g("rev-parse", "HEAD");
-		await writeFile(join(work, "cleanup-example.txt"), "keep fixture row\n");
-		await g("add", "cleanup-example.txt");
-		const advisoryStatus = await g("status", "--porcelain");
-		const advisoryPush = call("bash", {
-			command: "git push origin HEAD:refs/heads/advisory",
-		});
-		const cleanupReview = (ctx: TranscriptContext) => {
-			assert.match(JSON.stringify(ctx), /Advisory simplification review/i);
-			return reply(
-				JSON.stringify({
-					suggestions: [
-						{
-							category: "unneeded-code",
-							title: "Drop the duplicate fixture row",
-							file: "cleanup-example.txt",
-							line: 2,
-							evidence:
-								"The first fixture row already contains the same value.",
-							change: "Keep the first fixture row only.",
-						},
-					],
-				}),
-			);
-		};
-		peer.setResponses([verdict(), cleanupReview]);
-		primary.setResponses([
-			advisoryPush,
-			exchange({}),
-			async (ctx) => {
-				assert.equal(await git(remote, ["branch", "--list", "advisory"]), "");
-				const text = JSON.stringify(ctx.messages.at(-1));
-				assert.match(text, /SIMPLIFICATION_REQUEST/);
-				assert.match(text, /Drop the duplicate fixture row/);
-				assert.doesNotMatch(text, /may now run the original git push/);
-				return exchange(
-					message("SIMPLIFICATION_RESULT", 1, {
-						head: advisoryTip,
-						items: [
-							{
-								id: "S1",
-								status: "declined",
-								evidence:
-									"The same file has a staged change that must be left alone.",
-							},
-						],
-					}),
-				);
-			},
-			(ctx) => {
-				const text = JSON.stringify(ctx.messages.at(-1));
-				assert.match(text, /REVIEW_COMPLETED/);
-				assert.match(text, /may now run the original git push/);
-				return advisoryPush;
-			},
-			reply("Pushed the reviewed commit after declining the suggestion."),
-		]);
-		const beforeAdvisory = peer.state.callCount;
-		await session.prompt("Push the reviewed changes");
-		assert.equal(await g("rev-parse", "HEAD"), advisoryTip);
-		assert.equal(
-			await git(remote, ["rev-parse", "refs/heads/advisory"]),
-			advisoryTip,
-		);
-		assert.equal(peer.state.callCount, beforeAdvisory + 2);
-		assert.match(notifications.at(-1) ?? "", /1 simplification suggestion/);
-		assert.equal(await g("status", "--porcelain"), advisoryStatus);
-		assert.equal(await g("show", ":cleanup-example.txt"), "keep fixture row");
-		await g("restore", "--staged", "--worktree", "--", "cleanup-example.txt");
-		assert.equal(await g("status", "--porcelain"), status);
-
-		// A clean linked worktree can still have an operator merge in progress.
-		const mergeWork = join(dir, "cleanup merge worktree");
-		await g("worktree", "add", "-b", "cleanup-merge", mergeWork, advisoryTip);
-		const mergeSide = await g(
-			"commit-tree",
-			`${advisoryTip}^{tree}`,
-			"-p",
-			advisoryTip,
-			"-m",
-			"Empty side for pending merge",
-		);
-		const mergeGit = (...args: string[]) => git(mergeWork, args);
-		await mergeGit("merge", "--no-ff", "--no-commit", mergeSide);
-		assert.equal(await mergeGit("status", "--porcelain"), "");
-		const mergePush = call("bash", {
-			command: `git -C "${mergeWork.replaceAll("\\", "/")}" push origin HEAD:refs/heads/cleanup-merge`,
-		});
-		peer.setResponses([verdict(), cleanupReview]);
-		primary.setResponses([
-			mergePush,
-			exchange({}),
-			(ctx) => {
-				const text = JSON.stringify(ctx.messages.at(-1));
-				assert.match(text, /REVIEW_COMPLETED/);
-				assert.match(
-					text,
-					/simplificationReport.*declined.*A Git operation is in progress/,
-				);
-				assert.doesNotMatch(text, /SIMPLIFICATION_REQUEST/);
-				assert.match(text, /may now run the original git push/);
-				return mergePush;
-			},
-			reply(
-				"Pushed the already-reviewed tip without touching the pending merge.",
-			),
-		]);
-		await session.prompt("Review and push the linked worktree");
-		assert.equal(
-			await git(remote, ["rev-parse", "refs/heads/cleanup-merge"]),
-			advisoryTip,
-		);
-		assert.equal(await mergeGit("rev-parse", "HEAD"), advisoryTip);
-		assert.equal(await mergeGit("rev-parse", "MERGE_HEAD"), mergeSide);
-		assert.equal(await mergeGit("status", "--porcelain"), "");
-		await mergeGit("merge", "--abort");
-		await g("worktree", "remove", mergeWork);
-
-		const cleanupPush = call("bash", {
-			command: "git push origin HEAD:refs/heads/cleanup-applied",
-		});
-		let cleanupTip = "";
-		peer.setResponses([verdict(), cleanupReview]);
-		primary.setResponses([
-			cleanupPush,
-			exchange({}),
-			async (ctx) => {
-				const text = JSON.stringify(ctx.messages.at(-1));
-				assert.match(text, /SIMPLIFICATION_REQUEST/);
-				assert.doesNotMatch(text, /may now run the original git push/);
-				await writeFile(
-					join(work, "cleanup-example.txt"),
-					"keep fixture row\n",
-				);
-				await g(
-					"commit",
-					"--only",
-					"-m",
-					"Simplify fixture",
-					"--",
-					"cleanup-example.txt",
-				);
-				cleanupTip = await g("rev-parse", "HEAD");
-				return exchange(
-					message("SIMPLIFICATION_RESULT", 1, {
-						head: cleanupTip,
-						items: [
-							{
-								id: "S1",
-								status: "applied",
-								evidence:
-									"The committed fixture now has one row instead of two.",
-							},
-						],
-					}),
-				);
-			},
-			async (ctx) => {
-				const text = JSON.stringify(ctx.messages.at(-1));
-				assert.match(text, /REVIEW_COMPLETED/);
-				assert.match(
-					text,
-					/simplifications were not independently re-reviewed/,
-				);
-				assert.match(text, /may now run the original git push/);
-				assert.ok(text.includes(`with HEAD at ${cleanupTip}`));
-				assert.equal(
-					await git(remote, ["branch", "--list", "cleanup-applied"]),
-					"",
-				);
-				return cleanupPush;
-			},
-			reply("Pushed the cleanup without another review round."),
-		]);
-		const beforeCleanup = peer.state.callCount;
-		await session.prompt("Apply useful simplifications before pushing");
-		assert.equal(peer.state.callCount, beforeCleanup + 2);
-		assert.equal(
-			await git(remote, ["rev-parse", "refs/heads/cleanup-applied"]),
-			cleanupTip,
-		);
-		assert.equal(await g("status", "--porcelain"), status);
-
+		const reviewedTip = await g("rev-parse", "HEAD");
 		const approveWithoutPushing = async (pushCall: ReturnType<typeof call>) => {
-			peer.setResponses([verdict(), noSuggestions]);
+			peer.setResponses([verdict()]);
 			primary.setResponses([
 				pushCall,
 				exchange({}),
@@ -1722,11 +1301,11 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 			revokedPush,
 			reply("Pushed after fresh approval."),
 		]);
-		peer.setResponses([verdict(), noSuggestions]);
+		peer.setResponses([verdict()]);
 		await session.prompt("Push after fresh review");
 		assert.equal(
 			await git(remote, ["rev-parse", "refs/heads/revoked"]),
-			cleanupTip,
+			reviewedTip,
 		);
 
 		await approveWithoutPushing(revokedPush);
@@ -1776,7 +1355,7 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		await session.prompt("Push with the trigger disabled");
 		assert.equal(
 			await git(remote, ["rev-parse", "refs/heads/disabled"]),
-			cleanupTip,
+			reviewedTip,
 		);
 		await configure("test");
 		primary.setResponses([
@@ -1797,83 +1376,42 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		assert.equal(peer.state.callCount, beforeReenabled + 1);
 
 		await t.test(
-			"a thrown exchange reports earlier fixes as an error without a handoff",
+			"a failed discussion reports findings without a handoff",
 			async () => {
-				const file = "exchange-error.txt";
-				await writeFile(join(work, file), "wrong\n");
-				await g("add", "--", file);
-				await g("commit", "--only", "-m", "Add review fixture", "--", file);
-				const fixEvidence = "Changed exchange-error.txt to the required value.";
-				const noticesBefore = notifications.length;
+				const push = call("bash", {
+					command: "git push origin HEAD:refs/heads/exchange-error",
+				});
 				peer.setResponses([
-					verdict({
-						...body,
-						code_location: {
-							...body.code_location,
-							absolute_file_path: join(work, file),
-						},
-					}),
-					reply(
-						JSON.stringify(
-							message("REVIEWER_RESPONSE", 1, {
-								items: [{ id, decision: "confirm", evidence }],
-							}),
-						),
-					),
-					reply("Invalid verdict"),
+					verdict(body),
+					reply("Invalid response"),
 					reply("Still invalid"),
 				]);
 				primary.setResponses([
-					call("bash", {
-						command: "git push origin HEAD:refs/heads/exchange-error",
-					}),
+					push,
 					exchange({}),
 					exchange(
 						message("AUTHOR_RESPONSE", 1, {
 							items: [{ id, decision: "accept", evidence: authorEvidence }],
 						}),
 					),
-					async () => {
-						await writeFile(join(work, file), "right\n");
-						await g("commit", "--only", "-m", "Fix review fixture", "--", file);
-						return exchange(
-							message("FIX_RESULT", 1, {
-								head: await g("rev-parse", "HEAD"),
-								items: [{ id, status: "fixed", evidence: fixEvidence }],
-							}),
-						);
-					},
-					exchange({}),
 					(ctx) => {
 						const failure = ctx.messages.at(-1);
-						assert.ok(failure?.role === "toolResult");
-						assert.equal(failure.isError, true);
-						const text = JSON.stringify(failure.content);
+						assert.ok(failure?.role === "toolResult" && failure.isError);
 						assert.match(
-							text,
+							JSON.stringify(failure.content),
 							/REVIEW_FAILED.*Invalid structured reviewer response after correction/,
 						);
-						assert.match(
-							text,
-							/fixedChanges.*Changed exchange-error\.txt to the required value/,
+						assert.doesNotMatch(
+							JSON.stringify(failure.content),
+							/may now run the original git push/,
 						);
-						assert.match(text, /Briefly summarize any committed fixes/);
-						assert.doesNotMatch(text, /may now run the original git push/);
-						return reply(
-							"Fixed the fixture, but verification failed and I did not push.",
-						);
+						return reply("Discussion failed.");
 					},
 				]);
-				await session.prompt(
-					"Push the fixture, reporting any fixes if the review fails",
-				);
+				await session.prompt("Try a discussion with invalid reviewer replies");
 				assert.match(
 					JSON.stringify(session.messages.at(-1)),
-					/verification failed/,
-				);
-				assert.doesNotMatch(
-					notifications.slice(noticesBefore).join("\n"),
-					/may now run the original git push/,
+					/Discussion failed/,
 				);
 				assert.equal(
 					await git(remote, ["branch", "--list", "exchange-error"]),

@@ -21,13 +21,6 @@ export function integer(v: unknown, min: number, max: number): number {
 	);
 	return v;
 }
-export function priority(v: unknown): Priority {
-	check(
-		priorities.some((p) => p === v),
-		"Invalid priority",
-	);
-	return v as Priority;
-}
 function score(v: unknown) {
 	check(typeof v === "number" && v >= 0 && v <= 1, "Invalid confidence");
 	return v;
@@ -42,7 +35,6 @@ export interface Finding {
 	start: number;
 	end: number;
 	state: "open" | "confirmed" | "withdrawn" | "disputed";
-	fix: "pending" | "fixed" | "failed" | "not required";
 }
 function codexFinding(value: unknown, id: string): Finding {
 	const f = obj(value),
@@ -62,7 +54,6 @@ function codexFinding(value: unknown, id: string): Finding {
 		start,
 		end: integer(range.end, start, 1e9),
 		state: "open",
-		fix: "not required",
 	};
 }
 export function findings(value: unknown, round: number) {
@@ -92,21 +83,11 @@ export type Reviewer = {
 	evidence: string;
 	revision?: Finding;
 };
-export type Fix = { id: string; status: "fixed" | "failed"; evidence: string };
-export type SimplificationDecision = {
-	id: string;
-	status: "applied" | "declined";
-	evidence: string;
-};
 export type MessageType =
 	| "REVIEW_REQUEST"
 	| "REVIEW_FINDINGS"
 	| "AUTHOR_RESPONSE"
 	| "REVIEWER_RESPONSE"
-	| "FIX_REQUEST"
-	| "FIX_RESULT"
-	| "SIMPLIFICATION_REQUEST"
-	| "SIMPLIFICATION_RESULT"
 	| "REVIEW_COMPLETED"
 	| "REVIEW_FAILED";
 export const message = (
@@ -138,7 +119,7 @@ function rows(
 		return { row: r, id };
 	});
 	check(ids.size === 0, "Missing IDs");
-	return { items, p };
+	return items;
 }
 export function author(value: unknown, r: number, open: Finding[]): Author[] {
 	return rows(
@@ -146,7 +127,7 @@ export function author(value: unknown, r: number, open: Finding[]): Author[] {
 		"AUTHOR_RESPONSE",
 		r,
 		open.map(({ id }) => id),
-	).items.map(({ row, id }) => {
+	).map(({ row, id }) => {
 		const decision = row.decision;
 		check(
 			decision === "accept" ||
@@ -186,7 +167,7 @@ export function replies(
 		"REVIEWER_RESPONSE",
 		r,
 		open.map(({ id }) => id),
-	).items.map(({ row, id }) => {
+	).map(({ row, id }) => {
 		const decision = row.decision;
 		check(
 			decision === "confirm" ||
@@ -203,40 +184,6 @@ export function replies(
 		};
 	});
 }
-export function fixes(value: unknown, r: number, confirmed: Finding[]) {
-	const { items, p } = rows(
-		value,
-		"FIX_RESULT",
-		r,
-		confirmed.map(({ id }) => id),
-	);
-	return {
-		head: string(p.head),
-		items: items.map(({ row, id }): Fix => {
-			const status = row.status;
-			check(status === "fixed" || status === "failed", "Invalid fix status");
-			return { id, status, evidence: string(row.evidence) };
-		}),
-	};
-}
-export function simplificationResult(
-	value: unknown,
-	round: number,
-	ids: readonly string[],
-) {
-	const { items, p } = rows(value, "SIMPLIFICATION_RESULT", round, ids);
-	return {
-		head: string(p.head),
-		items: items.map(({ row, id }): SimplificationDecision => {
-			const status = row.status;
-			check(
-				status === "applied" || status === "declined",
-				"Invalid simplification status",
-			);
-			return { id, status, evidence: string(row.evidence) };
-		}),
-	};
-}
 export function resolve(
 	open: Finding[],
 	args: Author[],
@@ -250,12 +197,9 @@ export function resolve(
 		if (b.decision === "withdraw") f.state = "withdrawn";
 		else if (b.decision === "confirm" && a.decision === "accept") {
 			f.state = "confirmed";
-			f.fix = "pending";
 		} else {
 			if (b.revision) Object.assign(f, b.revision);
 			if (last) f.state = "disputed";
 		}
 	}
 }
-export const repeat = (all: Finding[], threshold: Priority) =>
-	all.some((f) => f.state === "confirmed" && f.priority <= threshold);

@@ -10,7 +10,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { type Config, defaults, load, modelFor, save } from "./config.ts";
 import { pickModel } from "./model-picker.ts";
-import { check, priorities } from "./protocol.ts";
+import { check } from "./protocol.ts";
 
 const title = "Peer review settings";
 const range = Array.from({ length: 10 }, (_, i) => i + 1);
@@ -206,20 +206,9 @@ export async function settings(ctx: ExtensionContext, dir = getAgentDir()) {
 						reviewer = { provider, model: id, thinkingLevel };
 				},
 			},
-			option("Maximum rounds", review.maxRounds, range, (v) => {
-				review.maxRounds = v;
-			}),
 			option("Maximum debate turns", review.maxDebateTurns, range, (v) => {
 				review.maxDebateTurns = v;
 			}),
-			option(
-				"Continuation threshold",
-				review.continueThreshold,
-				priorities,
-				(v) => {
-					review.continueThreshold = v;
-				},
-			),
 			option(
 				"Automatic pre-push review",
 				triggers.beforePush,
