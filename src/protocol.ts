@@ -72,6 +72,49 @@ export function findings(value: unknown, round: number) {
 	);
 	return v.findings.map((f, i) => codexFinding(f, `R${round}F${i + 1}`));
 }
+const simplificationLimit = 3;
+export const simplificationFormat = `Optional simplifications are not findings. Keep the Codex verdict intact inside "verdict". Return {"verdict":<Codex verdict>,"simplifications":[{"title":"...","body":"...","file":"...","line":1}]}. Give up to ${simplificationLimit} concrete, behavior-preserving simplifications tied to the reviewed changes; include the trade-off briefly. This is not a second review pass. Use an empty array if none. Do not put defects here or include raw tool output or secrets.`;
+
+export function initialReview(value: unknown, round: number) {
+	const root = obj(value);
+	// Also accept the original, unwrapped Codex verdict with no suggestions.
+	const verdict = "verdict" in root ? obj(root.verdict) : root;
+	const suggestions =
+		"verdict" in root && Array.isArray(root.simplifications)
+			? (root.simplifications as unknown[]).slice(0, simplificationLimit)
+			: [];
+	const short = (value: unknown, max: number) => {
+		if (typeof value !== "string" || /[\p{C}\p{Zl}\p{Zp}]/u.test(value)) return;
+		const text = value.trim();
+		return text && text.length <= max ? text : undefined;
+	};
+	const simplifications = suggestions.flatMap((value, index) => {
+		// Optional suggestions must not invalidate the independent verdict.
+		if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+		const row = obj(value);
+		const title = short(row.title, 120);
+		const body = short(row.body, 500);
+		const file = short(row.file, 1024);
+		const line = row.line;
+		if (
+			!title ||
+			!body ||
+			!file ||
+			typeof line !== "number" ||
+			!Number.isInteger(line) ||
+			line < 1 ||
+			line > 1e9
+		)
+			return [];
+		return [{ id: `R${round}S${index + 1}`, title, body, file, line }];
+	});
+	return {
+		items: findings(verdict, round),
+		explanation: string(verdict.overall_explanation),
+		simplifications,
+	};
+}
+
 export type Author = {
 	id: string;
 	decision: "accept" | "challenge" | "needs_evidence";

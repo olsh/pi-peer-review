@@ -135,6 +135,12 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 				overall_explanation: "Verified the contract.",
 			}),
 		);
+	const suggestion = {
+		title: "Reuse the fixture constant",
+		body: "Avoid maintaining an equivalent literal twice.",
+		file: join(work, "value"),
+		line: 1,
+	};
 	const evidence = "Inspected value:1 against the requirement";
 	const authorEvidence = {
 		checked: evidence,
@@ -163,7 +169,17 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 		(ctx) => {
 			assert.ok(JSON.stringify(ctx).includes("REQUIREMENT_42"));
 			checks.push("mcp");
-			return verdict(body);
+			return reply(
+				JSON.stringify({
+					verdict: {
+						findings: [body],
+						overall_correctness: "patch is incorrect",
+						overall_confidence_score: 1,
+						overall_explanation: "Verified the contract.",
+					},
+					simplifications: [suggestion],
+				}),
+			);
 		},
 		(ctx) => {
 			assert.ok(JSON.stringify(ctx).includes("REQUIREMENT_42"));
@@ -188,16 +204,26 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 			assert.equal(await git(remote, ["branch", "--list"]), "");
 			return exchange({});
 		},
-		exchange(
-			message("AUTHOR_RESPONSE", 1, {
-				items: [{ id, decision: "accept", evidence: authorEvidence }],
-			}),
-		),
+		(ctx) => {
+			assert.doesNotMatch(
+				JSON.stringify(ctx.messages.at(-1)),
+				/Reuse the fixture constant/,
+			);
+			return exchange(
+				message("AUTHOR_RESPONSE", 1, {
+					items: [{ id, decision: "accept", evidence: authorEvidence }],
+				}),
+			);
+		},
 		async (ctx) => {
 			assert.match(JSON.stringify(ctx), /PRIMARY_ONLY/);
 			const completion = JSON.stringify(ctx.messages.at(-1));
 			assert.match(completion, /REVIEW_COMPLETED.*Restore the required value/);
-			assert.match(completion, /may now run the original git push/);
+			assert.match(completion, /R1S1.*Reuse the fixture constant/);
+			assert.match(
+				completion,
+				/fix or explicitly discard[\s\S]+may run the original git push/,
+			);
 			assert.equal(footerStatus, "PR (test ~$0.024): P1 1");
 			assert.equal(await git(remote, ["branch", "--list"]), "");
 			assert.equal(await g("rev-parse", "HEAD"), initial);
@@ -318,7 +344,7 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 		assert.equal(footerStatus, "PR (test ~$0.024): P1 1");
 		assert.match(
 			notifications.join("\n"),
-			/Reviewer ~\$0\.024[\s\S]+may now run the original git push/,
+			/Reviewer ~\$0\.024[\s\S]+may run the original git push/,
 		);
 		assert.equal(sawPartial, true);
 		assert.equal(permissionNotices().length, 1);
@@ -498,7 +524,7 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 			releasePush,
 			exchange({}),
 			async (ctx) => {
-				assert.match(JSON.stringify(ctx), /may now run the original git push/);
+				assert.match(JSON.stringify(ctx), /may run the original git push/);
 				assert.equal(
 					await git(remote, ["rev-parse", "refs/heads/release"]),
 					final,
@@ -667,7 +693,7 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 				push,
 				exchange({}),
 				(ctx) =>
-					JSON.stringify(ctx).includes("may now run the original git push")
+					JSON.stringify(ctx).includes("may run the original git push")
 						? push
 						: reply("Stopped."),
 				reply("Finished."),
@@ -880,7 +906,7 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 			changedPush,
 			exchange({}),
 			async (ctx) => {
-				assert.match(JSON.stringify(ctx), /may now run the original git push/);
+				assert.match(JSON.stringify(ctx), /may run the original git push/);
 				await writeFile(join(work, "handoff.txt"), "After first review\n");
 				await g("add", "handoff.txt");
 				await g(
@@ -1106,7 +1132,10 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 			(ctx) => {
 				const messages = JSON.stringify(ctx.messages.at(-1));
 				assert.match(messages, /Cancelled by operator/);
-				assert.doesNotMatch(messages, /investigation|may now run/);
+				assert.doesNotMatch(
+					messages,
+					/investigation|may run the original git push/,
+				);
 				return reply("Cancelled before review started.");
 			},
 		]);
@@ -1150,7 +1179,7 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 			(ctx) => {
 				const messages = JSON.stringify(ctx.messages.slice(-2));
 				assert.match(messages, /REVIEW_FAILED.*Cancelled by operator/);
-				assert.doesNotMatch(messages, /may now run the original git push/);
+				assert.doesNotMatch(messages, /may run the original git push/);
 				return cancelledPush;
 			},
 			(ctx) => {
@@ -1228,7 +1257,7 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 							result.replaceAll("\\", ""),
 							/REVIEW_COMPLETED.*"disputed":1/,
 						);
-						assert.match(result, /may now run the original git push/);
+						assert.match(result, /may run the original git push/);
 						return disputedPush;
 					},
 					reply("Pushed with one disputed finding."),
@@ -1267,7 +1296,7 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 				(ctx) => {
 					assert.match(
 						JSON.stringify(ctx.messages.at(-1)),
-						/may now run the original git push/,
+						/may run the original git push/,
 					);
 					return reply("Ready, but not pushing yet.");
 				},
@@ -1403,7 +1432,7 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 						);
 						assert.doesNotMatch(
 							JSON.stringify(failure.content),
-							/may now run the original git push/,
+							/may run the original git push/,
 						);
 						return reply("Discussion failed.");
 					},

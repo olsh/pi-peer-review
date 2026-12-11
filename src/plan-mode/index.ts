@@ -23,7 +23,8 @@ import { check } from "../protocol.ts";
 import {
 	advisorDecisions,
 	revisionEnvelope,
-	revisingPlan,
+	reviseWithRecap,
+	reviseWithoutRecap,
 	type AdvisorConcern,
 	type AdvisorDecision,
 } from "./advisor-revision.ts";
@@ -143,6 +144,8 @@ interface PlanModeState {
 	executing?: boolean;
 	goal?: string;
 }
+
+const recapEnabled = (flow: Planning) => !flow.print && flow.host.hasUI;
 
 const isAssistantMessage = (m: AgentMessage): m is AssistantMessage =>
 	m.role === "assistant" && Array.isArray(m.content);
@@ -502,7 +505,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 			}
 			if (!raw) return invalid("The reply contained no visible text.");
 			let decisions: unknown;
-			if (revising) {
+			if (revising && recapEnabled(flow)) {
 				try {
 					const revision = revisionEnvelope(raw);
 					raw = normalizePlanningText(revision.plan);
@@ -529,19 +532,9 @@ export function installPlanMode(pi: ExtensionAPI) {
 					plan: parsed.plan,
 					status:
 						"Plan mode — revised after advisor feedback (not re-reviewed)",
-					advisorDecisions: flow.print
-						? undefined
-						: advisorDecisions(
-								concerns,
-								decisions,
-								history.flatMap((message) =>
-									message.role === "toolResult"
-										? message.content.flatMap((part) =>
-												part.type === "text" ? [part.text] : [],
-											)
-										: [],
-								),
-							),
+					advisorDecisions: recapEnabled(flow)
+						? advisorDecisions(concerns, decisions)
+						: undefined,
 				};
 			} else {
 				flow.draft = parsed.plan;
@@ -1020,6 +1013,9 @@ export function installPlanMode(pi: ExtensionAPI) {
 				? inspectionCatalog(true)
 				: undefined;
 		const hasBridge = dispatching && bridgeAvailable();
+		const instructions = flow?.concerns
+			? `${planFormat}\n\n${recapEnabled(flow) ? reviseWithRecap : reviseWithoutRecap}`
+			: drafting;
 		const messages = event.messages.map((message, i) =>
 			message.role === "system"
 				? {
@@ -1027,7 +1023,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 						...(dispatching &&
 							i === 0 &&
 							!flow?.result && {
-								content: `${typeof message.content === "string" ? message.content : message.content.map(({ text }) => text).join("\n")}\n\n${flow?.concerns ? `${planFormat}\n\n${revisingPlan}` : drafting}`,
+								content: `${typeof message.content === "string" ? message.content : message.content.map(({ text }) => text).join("\n")}\n\n${instructions}`,
 							}),
 						toolsAdded: message.toolsAdded?.filter(({ name }) =>
 							dispatching

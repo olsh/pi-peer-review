@@ -1,6 +1,6 @@
 # pi-peer-review
 
-**Same environment. Independent context. Different perspective.** A Pi package that finds issues in committed changes and discusses them with the author. It can start a review before an agent push, but findings are advisory: it never requires fixes, verifies fix commits, or publishes anything itself. It uses Pi's existing provider authentication; no other AI CLI is needed.
+**Same environment. Independent context. Different perspective.** A Pi package that finds issues in committed changes and discusses them with the author. It can start a review before an agent push. The reviewer finds and discusses issues; the main session fixes or discards them. The extension never verifies the fixes or publishes anything itself. It uses Pi's existing provider authentication; no other AI CLI is needed.
 
 ## Install
 
@@ -42,7 +42,7 @@ New settings automatically share callable tools marked read-only by Pi, subject 
 
 Automatic advisor feedback is off by default. Run `/plan-advisor-settings` to select a **Model**, then reopen it and set **Advisor → On**. Legacy settings retain their model and start Off. With the advisor On, the draft and permitted workspace evidence can be sent to that provider, including uncommitted content. Native inspection is automatic; Pi permissions still apply. The primary can use active Bash to draft the plan, but the advisor cannot.
 
-`/plan` shows the final plan without a diff. When the advisor runs successfully, a short recap below the plan shows what the planner accepted or discarded, and why. The raw critique and draft are not displayed. The recap is not saved or included in print output; only **Execute** starts work on the plan. See the [Plan Mode README](src/plan-mode/README.md) for tool scope and data sharing.
+`/plan` shows the final plan without a diff. When the advisor runs successfully, a short recap below the plan shows the category of each suggestion, what the planner accepted or discarded, and a reason from a fixed list. The raw critique and draft are not displayed. The recap is not saved or included in print output; only **Execute** starts work on the plan. See the [Plan Mode README](src/plan-mode/README.md) for tool scope and data sharing.
 
 ## Use it
 
@@ -56,7 +56,7 @@ Automatic advisor feedback is off by default. Run `/plan-advisor-settings` to se
 
 The overlay fills the terminal height and follows the latest exchange. Use **↑/↓** or **Page Up/Page Down** to scroll, **End** to resume following, and **Esc** or **Alt+R** to close without cancelling review. At `info`, the transcript shows the review scope (for example, `3 commits, 5 files, +756/-123`), findings, discussion, and the final result. Finding titles and decisions lead the discussion, with a plain-language reference such as `Round 1 · Finding 1 · P2` underneath. Author and Reviewer have distinct terminal colors and show their `provider/model` next to their names. To see tool activity, workflow diagnostics, and unvalidated reviewer text while it streams, set **Transcript log level** to `debug` in `/peer-review-settings` before starting the next review. Neither level shows raw tool inputs/results, the input diff, or private reasoning. The most recent run stays available in memory until the next review or session shutdown; very large entries and older history may be clipped.
 
-The primary can call `peer_review` with an optional `base`. `peer_review_exchange` is a model-only workflow tool. The status line shows the reviewer model, estimated cost, and findings by priority, e.g. `PR (gpt-6.2-sol ~$0.042): P0 1, P2 3`. The estimate is separate from the primary agent’s total. In its final response, the primary summarizes confirmed, disputed, and withdrawn findings by priority. If it already fixed issues in separately requested work, it reports how many and lists them by title and known priority. It mentions simplifications only if it already made them. Peer review itself does not track or verify fixes.
+The primary can call `peer_review` with an optional `base`. `peer_review_exchange` is a model-only workflow tool. The status line shows the reviewer model, estimated cost, and findings by priority, e.g. `PR (gpt-6.2-sol ~$0.042): P0 1, P2 3`. The estimate is separate from the primary agent’s total. When discussion ends, the primary fixes supported findings or explicitly discards them with a reason, within the operator’s scope. It applies or discards optional reviewer simplifications without debating them. The final response summarizes confirmed, disputed, and withdrawn findings by priority, then reports the main session’s decisions separately. The reviewer does not track or verify fixes.
 
 ### Automatic pre-push review
 
@@ -64,7 +64,7 @@ The primary can call `peer_review` with an optional `base`. `peer_review_exchang
 2. Pi defers the agent’s push and starts review of the target checkout in the original conversation. A session reviews one checkout at a time. No commits are sent to the remote.
 3. A new reviewer starts with the frozen base and tip, not an embedded patch. Like Codex, it decides what evidence to read: `review_diff` lists changed files and returns per-file patches in pages; `inspect` and `history` provide surrounding code and outgoing commits, including changes later reverted. The reviewer submits the original Codex verdict. The orchestrator validates it and assigns IDs like `R1F2`; it does not require a read of every file.
 4. The primary tries to disprove **every** finding before accepting. It records what it checked and what that establishes, challenges with counterevidence, and asks a specific question if a material premise is still unverified. A confirmed defect doesn't endorse a particular fix. The same reviewer addresses the evidence or question and confirms, withdraws or revises. A revision goes back to the author; it isn't silently accepted. Outstanding disagreement at the turn limit is a visible dispute.
-5. Once discussion ends, the main session can retry the original push if still requested. Confirmed or disputed findings do not block it. The extension does not request changes, check whether anything was fixed, or check the commit at retry time. Git owns authentication, hooks, timeouts, and diagnostics.
+5. Once discussion ends, the main session fixes or explicitly discards each finding and applies or discards optional simplifications without debate. It checks its own changes and commits authorized fixes without rewriting history, then retries the original push if still requested. The extension hands off the target without checking the tip again or tracking dispositions. Git owns authentication, hooks, timeouts, and diagnostics.
 
 ### Scope, permission and enforcement boundaries
 

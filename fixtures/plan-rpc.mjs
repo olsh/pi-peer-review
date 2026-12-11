@@ -1,5 +1,6 @@
 // Scripted providers, real Pi JSON-RPC serialization. No credentials required.
 import { fileURLToPath } from "node:url";
+import { getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 import {
 	fauxAssistantMessage,
 	fauxProvider,
@@ -43,19 +44,31 @@ if (mode === "print-draft-fail") {
 } else {
 	primary.setResponses([
 		draft,
-		fauxAssistantMessage(
-			JSON.stringify({
-				plan: "PRIVATE_RPC_REVISION_RATIONALE\n\nPlan:\n1. Keep this line instead.",
-				decisions: [
-					{
-						id: 1,
-						outcome: "accepted",
-						suggestion: "Trial the migration",
-						reason: "Limits disruption",
-					},
-				],
-			}),
-		),
+		(ctx) => {
+			const plan =
+				"PRIVATE_RPC_REVISION_RATIONALE\n\nPlan:\n1. Keep this line instead.";
+			const askedForRecap = getCurrentSystemPrompt(ctx.messages).includes(
+				'"decisions"',
+			);
+			if (mode === "print")
+				// Model a budget with room for the Markdown response, but not the recap.
+				return fauxAssistantMessage(plan, {
+					stopReason: askedForRecap ? "length" : "stop",
+				});
+			return fauxAssistantMessage(
+				JSON.stringify({
+					plan,
+					decisions: [
+						{
+							id: 1,
+							outcome: "accepted",
+							suggestion: "rollout",
+							reason: "risk",
+						},
+					],
+				}),
+			);
+		},
 	]);
 }
 advisor.setResponses([

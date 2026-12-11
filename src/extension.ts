@@ -35,7 +35,7 @@ const error = (e: unknown) =>
 const statusKey = "peer-review";
 const scopeStatsBudgetMs = 2_000;
 const pushHandoff = (root: string) =>
-	`Review discussion complete for checkout ${JSON.stringify(root)}. You may now run the original git push in the main session if still requested. Findings are advisory. Peer review has not pushed anything.`;
+	`Review discussion complete for checkout ${JSON.stringify(root)}. In the main session, fix or explicitly discard each finding and simplification before retrying; commit authorized fixes without rewriting history. After that, you may run the original git push if still requested. The reviewer will not verify fixes, and peer review has not pushed anything.`;
 const modelLabel = (model: ExtensionContext["model"]) =>
 	model ? `${model.provider}/${model.id}` : undefined;
 const count = (n: number, unit: string) => `${n} ${unit}${n === 1 ? "" : "s"}`;

@@ -64,17 +64,17 @@ const revise = (plan: string, decisions?: unknown) =>
 const accepted = {
 	id: 1,
 	outcome: "accepted",
-	suggestion: "Phase the rollout",
-	reason: "Limits cutover risk",
+	suggestion: "rollout",
+	reason: "risk",
 };
 const discarded = {
 	id: 2,
 	outcome: "discarded",
-	suggestion: "Add a second staging environment",
-	reason: "Existing staging covers the checks",
+	suggestion: "validation",
+	reason: "covered",
 };
 const recap =
-	"Plan Advisor:\nSuggestion 1: Accepted — Phase the rollout — Limits cutover risk\nSuggestion 2: Discarded — Add a second staging environment — Existing staging covers the checks";
+	"Plan Advisor:\nSuggestion 1: Accepted — Reduce rollout or migration risk — Reduces implementation risk\nSuggestion 2: Discarded — Strengthen validation — Already covered by the plan";
 const names = (ctx: TranscriptContext) =>
 	getCurrentTools(ctx.messages).map(({ name }) => name);
 
@@ -521,7 +521,7 @@ await test("publishes and executes only the final plan without leaking the draft
 			);
 			assert.doesNotMatch(
 				JSON.stringify(ctx.messages),
-				/Switch all callers|SECRET_CRITIQUE|REVISION_RATIONALE|Phase the rollout|Existing staging covers|⟦|− |\+ 2\./,
+				/Switch all callers|SECRET_CRITIQUE|REVISION_RATIONALE|Reduces implementation risk|Already covered by the plan|⟦|− |\+ 2\./,
 			);
 			return reply("Implemented the first step.\n\n<!-- [DONE:1] -->");
 		},
@@ -545,7 +545,7 @@ await test("publishes and executes only the final plan without leaking the draft
 		/Switch all callers|Roll out gradually|SECRET_CRITIQUE|HIDDEN_THINKING|DRAFT_PREAMBLE|REVISION_RATIONALE/,
 	);
 	const privateText =
-		/Switch all callers|SECRET_CRITIQUE|HIDDEN_THINKING|DRAFT_PREAMBLE|REVISION_RATIONALE|Phase the rollout|Existing staging covers|plan-todo-list/;
+		/Switch all callers|SECRET_CRITIQUE|HIDDEN_THINKING|DRAFT_PREAMBLE|REVISION_RATIONALE|Reduces implementation risk|Already covered by the plan|plan-todo-list/;
 	assert.doesNotMatch(f.publicEvents.join("\n"), privateText);
 	await f.resume();
 	const replay = JSON.stringify(f.session.sessionManager.getBranch());
@@ -596,8 +596,8 @@ await test("duplicate, missing and invalid decisions never fall back to raw conc
 		],
 		[
 			{ ...accepted, suggestion: concern },
-			{ ...discarded, reason: "x".repeat(101) },
-			{ ...accepted, id: 3, reason: "Not one\nline" },
+			{ ...discarded, reason: "risk" },
+			{ ...accepted, id: 3, suggestion: "constructor" },
 		],
 		undefined,
 		{ decisions: [accepted] },
@@ -773,7 +773,7 @@ await test("refining uses only the preceding clean plan and the refinement; no s
 		assert.match(text, /ADDITIONAL_PRIMARY_CONTEXT/);
 		assert.doesNotMatch(
 			text,
-			/Switch all callers|SECRET_CRITIQUE|Phase the rollout|pi-peer-review-refinement-source/,
+			/Switch all callers|SECRET_CRITIQUE|Reduces implementation risk|pi-peer-review-refinement-source/,
 		);
 		return reply(revised);
 	});
@@ -1409,7 +1409,7 @@ await test("only the primary gets native images and private evidence survives in
 	await f.session.prompt("/plan");
 	await writeFile(
 		join(f.cwd, "evidence.txt"),
-		"PRIMARY_EVIDENCE_FIXTURE REDACTION_SENTINEL",
+		"Workspace fixture has dummy value PRIMARY_EVIDENCE_FIXTURE followed by REDACTION_SENTINEL",
 	);
 	await writeFile(
 		join(f.cwd, "image.png"),
@@ -1445,7 +1445,7 @@ await test("only the primary gets native images and private evidence survives in
 			assert.doesNotMatch(JSON.stringify(ctx.messages), /REDACTION_SENTINEL/);
 			assert.deepEqual(names(ctx), []);
 			return revise(revised, [
-				{ ...accepted, reason: "PRIMARY_EVIDENCE_FIXTURE REDACTION_APPLIED" },
+				{ ...accepted, reason: "Reduces risk around PRIMARY_EVIDENCE_FIXTURE" },
 			]);
 		},
 	);
@@ -1664,7 +1664,10 @@ await test(
 			});
 		const { stdout, stderr } = await run("print");
 		assert.equal(stdout.trim().replace(/\r\n/g, "\n"), processFinalPlan);
-		assert.doesNotMatch(stderr, /Plan Advisor:|Trial the migration/);
+		assert.doesNotMatch(
+			stderr,
+			/Plan Advisor:|Reduce rollout or migration risk/,
+		);
 		for (const [mode, warning] of [
 			["print-fail", "Plan Advisor unavailable. No plan was published."],
 			["print-draft-fail", "Plan draft request failed. No plan was published."],
@@ -1733,7 +1736,7 @@ await test(
 				recapIndex = output.length - 1;
 				assert.equal(
 					event.message,
-					"Plan Advisor:\nSuggestion 1: Accepted — Trial the migration — Limits disruption",
+					"Plan Advisor:\nSuggestion 1: Accepted — Reduce rollout or migration risk — Reduces implementation risk",
 				);
 			}
 			if (
@@ -1763,7 +1766,7 @@ await test(
 		);
 		assert.doesNotMatch(
 			entries,
-			/Plan Advisor:|Trial the migration|Limits disruption/,
+			/Plan Advisor:|Reduce rollout or migration risk|Reduces implementation risk/,
 		);
 		assert.doesNotMatch(
 			output.join("\n"),

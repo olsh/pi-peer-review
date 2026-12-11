@@ -428,7 +428,7 @@ export function reviewer(
 	let lastRequest: TranscriptContext | undefined;
 	const contextHint =
 		"Select a reviewer with a larger context window or split the outgoing changes.";
-	const instructions = `${rubric}\n\nFor the initial assessment follow the Codex schema with explicit numeric priority. During debate answer the separate v1 protocol instead. Investigate independently.`;
+	const instructions = `${rubric}\n\nFor the initial assessment follow the Codex schema with explicit numeric priority exactly inside the review request's transport envelope. Optional simplifications in the envelope are outside the Codex verdict and are never debated. During debate answer the separate v1 protocol instead. Investigate independently.`;
 	const agent = new Agent({
 		sessionId: randomUUID(),
 		initialState: {

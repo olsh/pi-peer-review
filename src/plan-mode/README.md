@@ -8,9 +8,9 @@ Adapted from Pi 1.8.0’s [Plan Mode](https://github.com/earendil-works/pi/tree/
 
 ## Revisions and warnings
 
-When the advisor prompts a revision, Plan Mode publishes the revised Markdown without a diff. Below it, before **Execute**, **Stay**, and **Refine**, a short recap shows each suggestion as **Accepted**, **Discarded**, or **Not reported**. The planner supplies a paraphrase and a reason in the same revision pass; the advisor does not review the revision again. Missing, invalid, or duplicate decisions are not inferred. If there were no material gaps, the recap says so in one line. If the advisor is off or the run fails or is cancelled, no recap is shown.
+When the advisor prompts a revision, Plan Mode publishes the revised Markdown without a diff. Below it, before **Execute**, **Stay**, and **Refine**, a short recap shows each suggestion as **Accepted**, **Discarded**, or **Not reported**. The planner selects a suggestion category and reason code in the same revision pass; the recap renders only fixed labels, not free text. The advisor does not review the revision again. Missing, invalid, or duplicate decisions are not inferred. If there were no material gaps, the recap says so in one line. If the advisor is off or the run fails or is cancelled, no recap is shown.
 
-The recap is a terminal/RPC UI notification, not part of the plan, saved history, model context, execution input, or print output. Plan Mode asks the planner not to copy private material and rejects obvious verbatim copies from the critique or available tool output. This is not a general secret-redaction guarantee for model-written text. Older saved plan diffs are still read as clean plans; existing transcripts are not rewritten.
+The recap is a terminal/RPC UI notification, not part of the plan, saved history, model context, execution input, or print output. The recap never interpolates critique, workspace evidence, or free-form model text. Print mode and other non-UI runs request just the revised Markdown, with no decision report. Older saved plan diffs are still read as clean plans; existing transcripts are not rewritten.
 
 Plan Mode adds no per-run request, context, evidence, or time budgets. Pi and the selected providers still enforce their own limits, and you can cancel a run at any time.
 

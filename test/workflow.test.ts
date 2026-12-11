@@ -47,6 +47,12 @@ const answer = (id: string, decision: Reviewer["decision"] = "confirm") => ({
 const assess = (...items: Author[]) => message("AUTHOR_RESPONSE", 1, { items });
 const respondent = (...items: ReturnType<typeof answer>[]) =>
 	message("REVIEWER_RESPONSE", 1, { items });
+const suggestion = {
+	title: "Reuse the existing converter",
+	body: "Avoid duplicating the equivalent conversion.",
+	file: "/repo/sample",
+	line: 1,
+};
 const first = "R1F1";
 const second = "R1F2";
 const third = "R1F3";
@@ -106,10 +112,34 @@ await test("a clean review completes without another reviewer pass", async () =>
 	assert.deepEqual(r.counts(), { creations: 1, disposals: 1 });
 });
 
+await test("simplifications alone are handed off without debate or another reviewer call", async () => {
+	const r = rig([
+		{
+			verdict: verdict(),
+			simplifications: [
+				null,
+				suggestion,
+				{ ...suggestion, line: 0 },
+				suggestion,
+			],
+		},
+	]);
+	const result = JSON.parse(await r.workflow.step({}));
+	assert.equal(result.type, "REVIEW_COMPLETED");
+	assert.equal(result.payload.findings, 0);
+	assert.deepEqual(result.payload.simplifications, [
+		{ id: "R1S2", ...suggestion },
+	]);
+	assert.match(r.requests[0], /Keep the Codex verdict intact inside/);
+	assert.equal(r.requests.length, 1);
+	assert.deepEqual(r.counts(), { creations: 1, disposals: 1 });
+	await assert.rejects(r.workflow.step({}), /Workflow ended/);
+});
+
 await test("confirmed, withdrawn, and disputed findings can coexist at completion", async () => {
 	const r = rig(
 		[
-			verdict(0, 1, 3),
+			{ verdict: verdict(0, 1, 3), simplifications: [suggestion] },
 			respondent(answer(first), answer(second, "withdraw"), answer(third)),
 		],
 		1,
@@ -120,6 +150,7 @@ await test("confirmed, withdrawn, and disputed findings can coexist at completio
 	assert.equal(request.payload.base, "base");
 	assert.equal(request.payload.tip, "tip");
 	assert.match(request.payload.task, /Inspect the frozen base and tip/);
+	assert.equal(request.payload.simplifications, undefined);
 	const result = JSON.parse(
 		await r.workflow.step(
 			assess(
@@ -148,16 +179,20 @@ await test("confirmed, withdrawn, and disputed findings can coexist at completio
 	);
 	assert.match(
 		result.payload.task,
-		/Only if you already fixed issues in this session.*\*\*Fixed in this session \(N\):\*\* with one bullet per fix: its known priority and a short title/,
+		/fix supported issues or explicitly discard them with a reason/,
 	);
 	assert.match(
 		result.payload.task,
-		/\*\*Simplified:\*\* line only for simplifications you already made/,
+		/Decide each simplification directly in the main thread without debate/,
 	);
 	assert.match(
 		result.payload.task,
-		/do not edit, commit, verify fixes, or run a cleanup pass/,
+		/Do not call the reviewer to check the fixes/,
 	);
+	assert.deepEqual(result.payload.simplifications, [
+		{ id: "R1S1", ...suggestion },
+	]);
+	assert.doesNotMatch(r.requests[1], /Reuse the existing converter|R1S1/);
 	assert.match(
 		r.transcript.snapshot(),
 		/Unresolved disputes[\s\S]+Completed · Discussion ended with disputed findings/,
