@@ -1652,6 +1652,92 @@ await test("native Pi: deferred push → independent MCP review → committed fi
 		const beforeReenabled = peer.state.callCount;
 		await session.prompt("Verify re-enabling requires fresh review");
 		assert.equal(peer.state.callCount, beforeReenabled + 1);
+
+		await t.test(
+			"a thrown exchange reports earlier fixes as an error without a handoff",
+			async () => {
+				const file = "exchange-error.txt";
+				await writeFile(join(work, file), "wrong\n");
+				await g("add", "--", file);
+				await g("commit", "--only", "-m", "Add review fixture", "--", file);
+				const fixEvidence = "Changed exchange-error.txt to the required value.";
+				const noticesBefore = notifications.length;
+				peer.setResponses([
+					verdict({
+						...body,
+						code_location: {
+							...body.code_location,
+							absolute_file_path: join(work, file),
+						},
+					}),
+					reply(
+						JSON.stringify(
+							message("REVIEWER_RESPONSE", 1, {
+								items: [{ id, decision: "confirm", evidence }],
+							}),
+						),
+					),
+					reply("Invalid verdict"),
+					reply("Still invalid"),
+				]);
+				primary.setResponses([
+					call("bash", {
+						command: "git push origin HEAD:refs/heads/exchange-error",
+					}),
+					exchange({}),
+					exchange(
+						message("AUTHOR_RESPONSE", 1, {
+							items: [{ id, decision: "accept", evidence: authorEvidence }],
+						}),
+					),
+					async () => {
+						await writeFile(join(work, file), "right\n");
+						await g("commit", "--only", "-m", "Fix review fixture", "--", file);
+						return exchange(
+							message("FIX_RESULT", 1, {
+								head: await g("rev-parse", "HEAD"),
+								items: [{ id, status: "fixed", evidence: fixEvidence }],
+							}),
+						);
+					},
+					exchange({}),
+					(ctx) => {
+						const failure = ctx.messages.at(-1);
+						assert.ok(failure?.role === "toolResult");
+						assert.equal(failure.isError, true);
+						const text = JSON.stringify(failure.content);
+						assert.match(
+							text,
+							/REVIEW_FAILED.*Invalid structured reviewer response after correction/,
+						);
+						assert.match(
+							text,
+							/fixedChanges.*Changed exchange-error\.txt to the required value/,
+						);
+						assert.match(text, /Briefly summarize any committed fixes/);
+						assert.doesNotMatch(text, /may now run the original git push/);
+						return reply(
+							"Fixed the fixture, but verification failed and I did not push.",
+						);
+					},
+				]);
+				await session.prompt(
+					"Push the fixture, reporting any fixes if the review fails",
+				);
+				assert.match(
+					JSON.stringify(session.messages.at(-1)),
+					/verification failed/,
+				);
+				assert.doesNotMatch(
+					notifications.slice(noticesBefore).join("\n"),
+					/may now run the original git push/,
+				);
+				assert.equal(
+					await git(remote, ["branch", "--list", "exchange-error"]),
+					"",
+				);
+			},
+		);
 	} finally {
 		await session.extensionRunner.emit({
 			type: "session_shutdown",

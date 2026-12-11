@@ -542,6 +542,7 @@ export default function extension(pi: ExtensionAPI) {
 			return result(out);
 		} catch (e) {
 			await close(ctx, r, error(e));
+			if (w.phase === "failed") return { ...result(w.last), isError: true };
 			throw e;
 		} finally {
 			s?.removeEventListener("abort", abort);
