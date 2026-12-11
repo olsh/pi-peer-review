@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { promisify, stripVTControlCharacters } from "node:util";
 import {
 	getCurrentSystemPrompt,
 	getCurrentTools,
@@ -25,6 +25,7 @@ import {
 	DefaultResourceLoader,
 	type ExtensionUIContext,
 	getMarkdownTheme,
+	initTheme,
 	ModelRuntime,
 	SessionManager,
 	SettingsManager,
@@ -1888,6 +1889,39 @@ await test(
 	},
 );
 
+await test("structured titles preserve literal globs in the plan, execution input and checklist", async (t) => {
+	const f = await setup(t);
+	await f.session.prompt("/plan");
+	f.choose(execute);
+	const titles = [
+		"Inspect `src/**/*.ts`",
+		"Verify a trailing *",
+		"Compare `__tests__/**/*.ts`",
+	];
+	let executionInput = "";
+	await f.plan(submit({ steps: titles.map((title) => ({ title })) }), (ctx) => {
+		executionInput = JSON.stringify(ctx.messages);
+		return reply("Inspected the matching files.");
+	});
+	const [plan] = f.presentedPlans;
+	assert.ok(plan);
+	for (const title of titles) {
+		assert.ok(plan.includes(title), plan);
+		assert.ok(executionInput.includes(title), executionInput);
+	}
+	assert.deepEqual(
+		f.widget,
+		titles.map((title, i) => `☐ ${i + 1}. <b>${title}</b>`),
+	);
+	initTheme("dark", false);
+	const rendered = stripVTControlCharacters(
+		new Markdown(plan, 0, 0, getMarkdownTheme()).render(80).join("\n"),
+	);
+	assert.match(rendered, /Inspect src\/\*\*\/\*\.ts/);
+	assert.match(rendered, /Verify a trailing \*\s*$/m);
+	assert.match(rendered, /Compare __tests__\/\*\*\/\*\.ts/);
+});
+
 await test("structured steps supply one canonical plan and checklist with application-owned numbering", () => {
 	assert.deepEqual(
 		parsePlanSubmission(
@@ -1910,10 +1944,11 @@ await test("structured steps supply one canonical plan and checklist with applic
 				steps: [
 					{
 						step: 1,
+						title: "Switch traffic.",
 						text: "**Switch traffic.** Only after `replica` is healthy.",
 						completed: false,
 					},
-					{ step: 2, text: "**Verify.**", completed: false },
+					{ step: 2, title: "Verify.", text: "**Verify.**", completed: false },
 				],
 			},
 			decisions: undefined,

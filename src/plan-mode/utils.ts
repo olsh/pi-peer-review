@@ -2,6 +2,8 @@
 
 export interface TodoItem {
 	step: number;
+	// Older saved checklists only have Markdown text.
+	title?: string;
 	text: string;
 	completed: boolean;
 }

@@ -151,10 +151,11 @@ function userText({ content }: UserMessage) {
 }
 
 function todoText(
-	text: string,
+	{ text, title }: TodoItem,
 	bold: (text: string) => string,
 	compact = false,
 ) {
+	if (compact && title !== undefined) return bold(title);
 	const heading = /^(\*\*|__)(\S.*?)\1/.exec(text);
 	return heading
 		? bold(heading[2]) + (compact ? "" : text.slice(heading[0].length))
@@ -777,8 +778,8 @@ export function installPlanMode(pi: ExtensionAPI) {
 		(entry, _options, theme) => {
 			const title = theme.fg("success", theme.bold("Plan Complete! ✓"));
 			const lines = (entry.data ?? []).map(
-				({ step, text }) =>
-					`${theme.fg("success", "☑")} ${step}. ${todoText(text, (label) => theme.bold(label), true)}`,
+				(item) =>
+					`${theme.fg("success", "☑")} ${item.step}. ${todoText(item, (label) => theme.bold(label), true)}`,
 			);
 			return new Text([title, ...lines].join("\n"), 1, 0);
 		},
@@ -806,11 +807,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 			tracking
 				? todoItems.map((item) => {
 						const checked = isChecked(item);
-						const label = todoText(
-							item.text,
-							(title) => theme.bold(title),
-							true,
-						);
+						const label = todoText(item, (title) => theme.bold(title), true);
 						const box = checked
 							? theme.fg("success", "☑")
 							: theme.fg("muted", "☐");
@@ -873,7 +870,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 			const list = todoItems
 				.map(
 					(item) =>
-						`${item.step}. ${isChecked(item) ? "✓" : "○"} ${todoText(item.text, (label) => ctx.ui.theme.bold(label))}`,
+						`${item.step}. ${isChecked(item) ? "✓" : "○"} ${todoText(item, (label) => ctx.ui.theme.bold(label))}`,
 				)
 				.join("\n");
 			ctx.ui.notify(`Plan Progress:\n${list}`, "info");
