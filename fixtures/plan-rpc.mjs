@@ -47,6 +47,10 @@ if (mode === "print-draft-fail") {
 	]);
 } else if (mode === "print-draft-invalid") {
 	primary.setResponses([fauxAssistantMessage("PRIVATE_RPC_INVALID_DRAFT")]);
+} else if (mode === "print-discussion") {
+	primary.setResponses([
+		fauxAssistantMessage("Discussion: Start with a keyword baseline."),
+	]);
 } else {
 	primary.setResponses([
 		draft,
@@ -126,6 +130,7 @@ const host = {
 if (mode?.startsWith("print"))
 	process.exitCode = await runPrintMode(host, {
 		mode: "text",
-		initialMessage: "Plan my migration",
+		initialMessage:
+			mode === "print-discussion" ? "Let's brainstorm" : "Plan my migration",
 	});
 else await runRpcMode(host);

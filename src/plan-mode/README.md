@@ -3,6 +3,7 @@
 Adapted from Pi 1.8.0’s [Plan Mode](https://github.com/earendil-works/pi/tree/800bd82733d8ef7bbface0d9dc687b9bb857af19/packages/coding-agent/examples/extensions/plan-mode) under the [MIT license](LICENSE). Loaded by default with `pi-peer-review`. See the [package README](../../README.md#plan-mode-and-plan-advisor) for configuration.
 
 - Run `/plan` (Ctrl+Alt+P or `--plan`) and describe what to plan. `/plan <goal>` supplies a separate goal. Plan Mode numbers the steps and uses their titles as progress labels.
+- If you ask to brainstorm or compare options first, Plan Mode can reply with a discussion without leaving Plan Mode, consulting the advisor, or offering to execute anything. Ask for a plan when you’re ready.
 - Automatic feedback is off by default. Use `/plan-advisor-settings` to select a model and turn the advisor On. Legacy settings keep their model but start Off.
 - **Execute**, **Stay**, and **Refine** operate on the clean plan. `/todos` shows progress. Standalone `<!-- [DONE:n] -->` comments (or legacy `[DONE:n]`) mark steps complete and update the checklist. Mode and progress follow the active branch.
 
@@ -16,7 +17,9 @@ Plan Mode adds no per-run request, context, evidence, or time budgets. Pi and th
 
 The primary submits drafts and revisions as structured steps through `plan_submit`. This private output channel cannot execute tools or start work. Plan Mode validates the steps and generates the Markdown heading, numbering, and checklist itself. The primary model must support tool calls; a free-form Markdown reply is not treated as a plan.
 
-An invalid-draft warning means Plan Mode did not accept the primary planner’s submission, not that the advisor rejected it. Warnings distinguish missing or invalid submissions from failed, interrupted, or output-limited requests without quoting the private reply or exposing provider diagnostics. An invalid draft or an unsuccessful or cancelled review or revision never offers a plan for execution.
+An invalid-draft warning means Plan Mode did not accept the primary planner’s submission, not that the advisor rejected it. Plan Mode saves the failure reason as a `plan-failure` entry in Pi session history, without quoting the private reply or provider diagnostics. An invalid draft or an unsuccessful or cancelled review or revision never offers a plan for execution.
+
+For a reproducible invalid draft, run `/plan-debug on` in the local Pi terminal before retrying, then `/plan-debug` to inspect the rejected draft’s visible text. The preview may contain sensitive content; it is clipped, kept only in memory, and never sent to a model or saved to the transcript. It does not capture reasoning, tool calls or results, or advisor and revision replies. The preview is cleared on the next planning request, on a branch or session change, or with `/plan-debug off`.
 
 ## Tools and data
 

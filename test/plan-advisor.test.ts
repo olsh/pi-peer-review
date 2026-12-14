@@ -102,6 +102,7 @@ async function setup(
 	t: TestContext,
 	source: "standalone" | "package" | "upgrade" = "standalone",
 	advisorWindow?: number,
+	mode: "rpc" | "tui" = "rpc",
 ) {
 	const dir = await mkdtemp(join(tmpdir(), "pi-private-plan-"));
 	const cwd = join(dir, "workspace");
@@ -237,12 +238,14 @@ async function setup(
 		],
 	});
 	const presentedPlans: string[] = [];
+	const previews: string[] = [];
 	const ui: Pick<
 		ExtensionUIContext,
 		| "select"
 		| "input"
 		| "confirm"
 		| "editor"
+		| "custom"
 		| "notify"
 		| "theme"
 		| "setStatus"
@@ -280,6 +283,22 @@ async function setup(
 		async editor() {
 			return refinementText;
 		},
+		async custom(factory) {
+			return new Promise((resolve, reject) => {
+				const view = factory(
+					{ terminal: { rows: 20 } } as Parameters<typeof factory>[0],
+					ui.theme,
+					{} as Parameters<typeof factory>[2],
+					resolve,
+				);
+				void Promise.resolve(view)
+					.then((component) => {
+						previews.push(component.render(80).join("\n"));
+						component.handleInput?.("\x1b");
+					})
+					.catch(reject);
+			});
+		},
 		notify(text) {
 			if (text.startsWith("Plan Advisor:")) {
 				const last = session.sessionManager.getBranch().at(-1);
@@ -316,7 +335,7 @@ async function setup(
 		if (forcePlan) session.extensionRunner.setFlagValue("plan", true);
 		await session.bindExtensions({
 			uiContext: ui as ExtensionUIContext,
-			mode: "rpc",
+			mode,
 		});
 		session.subscribe((event) => {
 			publicEvents.push(JSON.stringify(event));
@@ -353,6 +372,7 @@ async function setup(
 		calls,
 		publicEvents,
 		presentedPlans,
+		previews,
 		notifications,
 		status,
 		async resume(active?: string[], forcePlan = false) {
@@ -782,6 +802,67 @@ await test("clarifying questions are published without review or an execution pr
 	assert.ok(f.publicEvents.join("\n").includes(question));
 });
 
+await test("brainstorming can inspect and publish a discussion before a later reviewed plan", async (t) => {
+	const f = await setup(t);
+	await f.enable();
+	await f.session.prompt("/plan");
+	const discussion =
+		"A keyword baseline is easy to audit.\n\nA classifier handles paraphrases better.";
+	f.primary.setResponses([
+		(ctx) => {
+			assert.match(
+				getCurrentSystemPrompt(ctx.messages),
+				/brainstorm[\s\S]*Discussion:/,
+			);
+			assert.match(
+				JSON.stringify(ctx.messages.at(-1)),
+				/brainstorm media filters/,
+			);
+			return reply(
+				[
+					fauxText("PRIVATE_INSPECTION_PREAMBLE"),
+					fauxToolCall("read", { path: "AGENTS.md" }),
+				],
+				{ stopReason: "toolUse" },
+			);
+		},
+		(ctx) => {
+			assert.equal(ctx.messages.at(-1)?.role, "toolResult");
+			return reply([
+				fauxThinking("PRIVATE_BRAINSTORM_THINKING"),
+				fauxText(`Discussion:\n\n${discussion}`),
+			]);
+		},
+	]);
+	await f.session.prompt("Let's brainstorm media filters.");
+	await f.session.waitForIdle();
+	assert.equal(f.primary.state.callCount, 2, f.notifications.join("\n"));
+	assert.equal(f.advisor.state.callCount, 0);
+	assert.equal(f.menus, 0);
+	const last = f.session.sessionManager.getBranch().at(-1);
+	assert.ok(
+		last?.type === "custom_message" && last.customType === "plan-discussion",
+	);
+	assert.equal(last.content, discussion);
+	assert.doesNotMatch(
+		JSON.stringify([f.publicEvents, f.session.sessionManager.getBranch()]),
+		/PRIVATE_INSPECTION_PREAMBLE|PRIVATE_BRAINSTORM_THINKING/,
+	);
+	assert.match(f.status.get("plan-mode") ?? "", /plan/);
+	await f.resume();
+	f.advisor.setResponses([approve()]);
+	await f.plan((ctx) => {
+		assert.ok(
+			JSON.stringify(ctx.messages).includes(
+				JSON.stringify(discussion).slice(1, -1),
+			),
+		);
+		return submit();
+	});
+	assert.equal(f.advisor.state.callCount, 1);
+	assert.equal(f.menus, 1);
+});
+
 await test("refining uses only the preceding clean plan and the refinement; no second checklist", async (t) => {
 	const f = await setup(t);
 	await f.enable();
@@ -1173,7 +1254,7 @@ await test("invalid, failed, interrupted and truncated drafts warn without expos
 	const cases = [
 		[
 			reply("PRIVATE_DRAFT_TEXT\n\nPlan:\n1. Not a submission."),
-			`${invalid} Expected a plan_submit call or a clarifying question.`,
+			`${invalid} Expected a plan_submit call, a discussion, or a clarifying question.`,
 		],
 		[
 			submit({ steps: [] }),
@@ -1217,6 +1298,7 @@ await test("invalid, failed, interrupted and truncated drafts warn without expos
 			reply("Question: PRIVATE_DRAFT_TEXT\nWhat now?"),
 			`${invalid} Expected one line in the form Question: …?`,
 		],
+		[reply("Discussion:\n"), `${invalid} The discussion contained no text.`],
 		[
 			reply(fauxThinking("PRIVATE_DRAFT_THINKING")),
 			`${invalid} The reply contained no visible text.`,
@@ -1254,6 +1336,19 @@ await test("invalid, failed, interrupted and truncated drafts warn without expos
 		await f.plan(response);
 		assert.equal(f.notifications.at(-1), `${warning} No plan was published.`);
 	}
+	const failures = f.session.sessionManager
+		.getBranch()
+		.flatMap((entry) =>
+			entry.type === "custom" && entry.customType === "plan-failure"
+				? [entry.data]
+				: [],
+		);
+	assert.deepEqual(
+		failures,
+		cases.map(([, warning]) => ({
+			reason: `${warning} No plan was published.`,
+		})),
+	);
 	assert.deepEqual(f.calls, [], "Invalid submissions must not dispatch tools");
 	assert.equal(f.menus, 0);
 	assert.equal(f.advisor.state.callCount, 0);
@@ -1265,6 +1360,60 @@ await test("invalid, failed, interrupted and truncated drafts warn without expos
 		]),
 		/PRIVATE_DRAFT_TEXT|PRIVATE_DRAFT_THINKING|PRIVATE_PROVIDER_ERROR|plan-final/,
 	);
+});
+
+await test("plan debug only previews opt-in rejected draft text in local memory", async (t) => {
+	const f = await setup(t, "standalone", undefined, "tui");
+	await f.enable();
+	await f.session.prompt("/plan");
+	await f.plan(reply("PRIVATE_BEFORE_OPT_IN"));
+	await f.session.prompt("/plan-debug on");
+	await f.session.prompt("/plan-debug");
+	assert.equal(f.previews.length, 0);
+	await f.plan(
+		reply(
+			[
+				fauxThinking("PRIVATE_DEBUG_REASONING"),
+				fauxText("\u001b[31mPRIVATE_DEBUG_TEXT\u001b[0m"),
+				fauxToolCall(submitPlan, {
+					steps: [],
+					private: "PRIVATE_DEBUG_ARGUMENTS",
+				}),
+			],
+			{ stopReason: "toolUse" },
+		),
+	);
+	await f.session.prompt("/plan-debug");
+	assert.equal(f.previews.length, 1);
+	assert.match(f.previews[0], /^PRIVATE_DEBUG_TEXT *$/m);
+	assert.doesNotMatch(
+		f.previews[0],
+		/PRIVATE_DEBUG_REASONING|PRIVATE_DEBUG_ARGUMENTS/,
+	);
+	assert.ok(!f.previews[0].includes("\x1b"));
+	f.advisor.setResponses([approve(concern)]);
+	await f.plan(submit(), reply("Discussion: PRIVATE_DEBUG_REVISION"));
+	await f.session.prompt("/plan-debug");
+	assert.equal(f.previews.length, 1);
+	await f.plan(reply("PRIVATE_CLEARED_TEXT"));
+	await f.session.prompt("/plan-debug off");
+	await f.session.prompt("/plan-debug");
+	assert.equal(f.previews.length, 1);
+	assert.doesNotMatch(
+		JSON.stringify([
+			f.notifications,
+			f.publicEvents,
+			f.session.sessionManager.getBranch(),
+		]),
+		/PRIVATE_BEFORE_OPT_IN|PRIVATE_DEBUG_|PRIVATE_CLEARED_TEXT/,
+	);
+	assert.equal(f.menus, 0);
+});
+
+await test("plan debug preview cannot be enabled through RPC", async (t) => {
+	const f = await setup(t);
+	await f.session.prompt("/plan-debug on");
+	assert.match(f.notifications.at(-1) ?? "", /local terminal only/);
 });
 
 await test("failed advisor or invalid revision leaves nothing to execute or replay", async (t) => {
@@ -1758,6 +1907,9 @@ await test(
 			});
 		const { stdout, stderr } = await run("print");
 		assert.equal(stdout.trim().replace(/\r\n/g, "\n"), processFinalPlan);
+		const discussion = await run("print-discussion");
+		assert.equal(discussion.stdout.trim(), "Start with a keyword baseline.");
+		assert.equal(discussion.stderr.trim(), "");
 		assert.doesNotMatch(
 			stderr,
 			/Plan Advisor:|Reduce rollout or migration risk/,
@@ -1767,7 +1919,7 @@ await test(
 			["print-draft-fail", "Plan draft request failed. No plan was published."],
 			[
 				"print-draft-invalid",
-				"The planner returned an invalid plan draft. Expected a plan_submit call or a clarifying question. No plan was published.",
+				"The planner returned an invalid plan draft. Expected a plan_submit call, a discussion, or a clarifying question. No plan was published.",
 			],
 		]) {
 			await assert.rejects(run(mode), (error: unknown) => {

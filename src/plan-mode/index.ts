@@ -47,7 +47,13 @@ import {
 	planSubmissionTool,
 	submitPlan,
 } from "./plan-submission.ts";
-import { planningText, visibleText, within } from "./private-planner.ts";
+import {
+	planningText,
+	rejectedDraftPreview,
+	showRejectedDraft,
+	visibleText,
+	within,
+} from "./private-planner.ts";
 import {
 	batchTool,
 	eligibleTool,
@@ -75,10 +81,14 @@ const progressInstructions = `As soon as you finish a step, report what you comp
 
 Use the exact step number and keep the comment delimiters. Do not put the marker in thinking or a code block, and do not save up markers for the final reply. End with a short summary of changes and verification, not a list of markers.`;
 const submissionInstructions = `When the plan is complete, call ${submitPlan} once with all steps in order. Do not combine the submission with inspection calls. Write short action titles and add detail only where useful. Plan Mode renders and numbers the plan. Keep raw diagnostic output and private context out of the submission.`;
-const drafting = `You are in Plan Mode. Plan the latest user request using the conversation and available tools. Use Bash only to inspect the workspace. Do not make changes or execute the plan. If plan_batch is available, use {} to list inspection tools. If you cannot verify something, note your assumption.
-${submissionInstructions}
-If you cannot draft without an answer from the user, instead return just one short paragraph starting with Question: and ending in a question mark.`;
+const discussionPrefix = "Discussion:";
+const drafting = `You are in Plan Mode. Use the conversation and available tools to respond to the latest user request. Use Bash only to inspect the workspace. Do not make changes or execute the plan. If plan_batch is available, use {} to list inspection tools. If you cannot verify something, note your assumption.
+If the user wants to brainstorm, compare approaches, or discuss the problem rather than draft a plan now, return a user-facing Markdown reply starting with ${discussionPrefix} instead of calling ${submitPlan}. Give options and trade-offs without treating anything as decided. Keep private reasoning and raw inspection output out of the reply.
+For a plan: ${submissionInstructions}
+If you cannot proceed without an answer from the user, instead return just one short paragraph starting with Question: and ending in a question mark.`;
 const questionType = "plan-question";
+const discussionType = "plan-discussion";
+const failureType = "plan-failure";
 const bridgeResult = "Planning run ended.";
 const cancelled = "Planning cancelled. No plan was published.";
 // A string key survives filters that make a deep copy of the transcript.
@@ -121,13 +131,19 @@ type Planning = {
 	readiness?: "inspect" | "advisor";
 	bridgeId?: string;
 	callId?: string;
+	rejectedText?: string;
 	result?:
 		| {
 				plan: Plan;
 				status: string;
 				advisorDecisions?: (AdvisorDecision | undefined)[];
 		  }
-		| { question: string }
+		| {
+				reply: {
+					customType: typeof questionType | typeof discussionType;
+					text: string;
+				};
+		  }
 		| { error: string };
 };
 interface PlanModeState {
@@ -181,6 +197,8 @@ export function installPlanMode(pi: ExtensionAPI) {
 	let pendingRefinement: string | undefined;
 	let resources: Resources | undefined;
 	let generation = 0;
+	let debugDrafts = false;
+	let lastRejectedDraft: string | undefined;
 	const provider = `${dispatchPrefix}-${randomUUID()}`;
 	type Selection = {
 		model: NonNullable<ExtensionContext["model"]>;
@@ -344,8 +362,10 @@ export function installPlanMode(pi: ExtensionAPI) {
 				: undefined;
 		if (!flow.print) return;
 		if ("error" in flow.result) return { error: flow.result.error };
-		if ("question" in flow.result) return { text: flow.result.question };
-		return { text: flow.result.plan.text };
+		return {
+			text:
+				"reply" in flow.result ? flow.result.reply.text : flow.result.plan.text,
+		};
 	}
 	function abortedDraft(flow: Planning): DispatchAnswer {
 		// Print mode needs an error stop reason; the UI notification isn't printed.
@@ -385,13 +405,6 @@ export function installPlanMode(pi: ExtensionAPI) {
 		const fail = (reason: string) => {
 			flow.result = { error: `${reason} No plan was published.` };
 			return localResult(flow);
-		};
-		const invalid = (reason: string) => {
-			// Only report local validation diagnostics, never private reply text.
-			const summary = revising
-				? "No valid revision after advisor feedback."
-				: "The planner returned an invalid plan draft.";
-			return fail(`${summary} ${reason}`);
 		};
 		const request = revising ? "Plan revision request" : "Plan draft request";
 		try {
@@ -463,6 +476,15 @@ export function installPlanMode(pi: ExtensionAPI) {
 			);
 			signal.throwIfAborted();
 			record(revising ? "plan-revision" : "plan-draft", response);
+			const invalid = (reason: string) => {
+				// The failure entry and warning contain only local validation diagnostics.
+				if (debugDrafts && !revising)
+					flow.rejectedText = rejectedDraftPreview(response);
+				const summary = revising
+					? "No valid revision after advisor feedback."
+					: "The planner returned an invalid plan draft.";
+				return fail(`${summary} ${reason}`);
+			};
 			if (response.stopReason === "error") return fail(`${request} failed.`);
 			if (response.stopReason === "aborted")
 				return fail(`${request} was interrupted.`);
@@ -530,9 +552,15 @@ export function installPlanMode(pi: ExtensionAPI) {
 				return invalid("The reply contained unsupported control characters.");
 			}
 			if (!raw) return invalid("The reply contained no visible text.");
+			if (raw.startsWith(discussionPrefix)) {
+				const text = raw.slice(discussionPrefix.length).trim();
+				if (!text) return invalid("The discussion contained no text.");
+				flow.result = { reply: { customType: discussionType, text } };
+				return localResult(flow);
+			}
 			if (!raw.startsWith("Question:"))
 				return invalid(
-					`Expected a ${submitPlan} call or a clarifying question.`,
+					`Expected a ${submitPlan} call, a discussion, or a clarifying question.`,
 				);
 			const prefix = /^Question:[ \t]+/u.exec(raw)?.[0];
 			const question = prefix ? raw.slice(prefix.length) : "";
@@ -542,7 +570,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 				/[\r\n]/u.test(question)
 			)
 				return invalid("Expected one line in the form Question: …?");
-			flow.result = { question };
+			flow.result = { reply: { customType: questionType, text: question } };
 		} catch {
 			// The settled handler reports cancellation of the whole run.
 			if (flow.turn.aborted) return abortedDraft(flow);
@@ -859,6 +887,42 @@ export function installPlanMode(pi: ExtensionAPI) {
 			}
 		},
 	});
+	pi.registerCommand("plan-debug", {
+		description: "Inspect the last rejected draft in memory (on | off)",
+		handler: async (args, ctx) => {
+			if (ctx.mode !== "tui") {
+				ctx.ui.notify("Plan debug preview is local terminal only.", "warning");
+				return;
+			}
+			const action = args.trim();
+			switch (action) {
+				case "on":
+				case "off":
+					debugDrafts = action === "on";
+					if (!debugDrafts) lastRejectedDraft = undefined;
+					ctx.ui.notify(
+						debugDrafts
+							? "Plan debug enabled. Rejected draft text may contain sensitive content; it stays in memory."
+							: "Plan debug disabled; the preview was cleared.",
+						"info",
+					);
+					return;
+				case "":
+					if (lastRejectedDraft)
+						await showRejectedDraft(ctx, lastRejectedDraft);
+					else
+						ctx.ui.notify(
+							debugDrafts
+								? "No rejected draft text to preview."
+								: "Run /plan-debug on before reproducing a failure.",
+							"info",
+						);
+					return;
+				default:
+					ctx.ui.notify("Usage: /plan-debug [on|off]", "warning");
+			}
+		},
+	});
 	pi.registerCommand("todos", {
 		description: "Show current plan todo list",
 		handler: async (_args, ctx) => {
@@ -1154,6 +1218,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 		if (executionMode && ctx.hasUI && isAssistantMessage(message))
 			progressStream = new CompletionScanner();
 		if (!planModeEnabled || message.role !== "user") return;
+		lastRejectedDraft = undefined;
 		const text = userText(message).trim();
 		const refinement =
 			pendingRefinement === text
@@ -1208,7 +1273,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 			)
 				pi.appendEntry(printType, {
 					timestamp: message.timestamp,
-					text: "plan" in result ? result.plan.text : result.question,
+					text: "reply" in result ? result.reply.text : result.plan.text,
 				});
 			return;
 		}
@@ -1309,17 +1374,20 @@ export function installPlanMode(pi: ExtensionAPI) {
 			return;
 		}
 		if (!result || "error" in result) {
-			ctx.ui.notify(
+			const reason =
 				result?.error ??
-					"Private planning could not start. No plan was published; check that the planning tool is active.",
-				"warning",
-			);
+				"Private planning could not start. No plan was published; check that the planning tool is active.";
+			pi.appendEntry(failureType, { reason });
+			if (debugDrafts && !event.aborted && !flow.turn.aborted)
+				lastRejectedDraft = flow.rejectedText;
+			ctx.ui.notify(reason, "warning");
 			return;
 		}
-		if ("question" in result) {
+		if ("reply" in result) {
 			if (flow.print) return;
+			const { customType, text } = result.reply;
 			pi.sendMessage(
-				{ customType: questionType, content: result.question, display: true },
+				{ customType, content: text, display: true },
 				{ triggerTurn: false },
 			);
 			return;
@@ -1364,6 +1432,8 @@ export function installPlanMode(pi: ExtensionAPI) {
 
 	function restoreState(ctx: ExtensionContext, forcePlan = false) {
 		clearPlanning();
+		debugDrafts = false;
+		lastRejectedDraft = undefined;
 		previewDone.clear();
 		const entries = ctx.sessionManager.getBranch();
 		const index = entries.findLastIndex(
@@ -1403,6 +1473,8 @@ export function installPlanMode(pi: ExtensionAPI) {
 	});
 	pi.on("session_shutdown", async (_event, ctx) => {
 		clearPlanning();
+		debugDrafts = false;
+		lastRejectedDraft = undefined;
 		await teardownDispatch(ctx);
 	});
 	return async (ctx: ExtensionContext) => {
