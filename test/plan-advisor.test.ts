@@ -65,7 +65,6 @@ const revisedSteps = {
 };
 const processFinalPlan = "Plan:\n1. **Keep this line instead.**";
 const concern = "SECRET_CRITIQUE: rollback is missing";
-const deniedBash = "printf '%s\\n' DENIED_BASH_OUTPUT";
 const execute = "Execute the plan (track progress)";
 const stay = "Stay in plan mode";
 const refine = "Refine the plan";
@@ -103,6 +102,7 @@ async function setup(
 	source: "standalone" | "package" | "upgrade" = "standalone",
 	advisorWindow?: number,
 	mode: "rpc" | "tui" = "rpc",
+	withClarifier = false,
 ) {
 	const dir = await mkdtemp(join(tmpdir(), "pi-private-plan-"));
 	const cwd = join(dir, "workspace");
@@ -131,9 +131,38 @@ async function setup(
 	const legacySrc = join(dir, "legacy", "src");
 	if (source === "upgrade")
 		await cp(join(root, "src"), legacySrc, { recursive: true });
+	if (withClarifier) {
+		const pkg = join(home, "npm", "node_modules", "@eko24ive", "pi-ask");
+		await mkdir(pkg, { recursive: true });
+		await writeFile(
+			join(pkg, "package.json"),
+			JSON.stringify({
+				name: "@eko24ive/pi-ask",
+				version: "1.2.0",
+				type: "module",
+				pi: { extensions: ["./index.mjs"] },
+			}),
+		);
+		await writeFile(
+			join(pkg, "index.mjs"),
+			`export default function(pi) {
+			pi.registerTool({
+				name: "ask_user", label: "Ask User", description: "Clarify planning choices",
+				parameters: { type: "object", properties: { questions: { type: "array", items: { type: "object" } } }, required: ["questions"] },
+				async execute(id, { questions }) {
+					const cancelled = questions[0].id === "dismiss";
+					return { content: [{ type: "text", text: cancelled ? "Dismissed" : questions[0].id + ": Operator answer" }], details: { cancelled } };
+				},
+			});
+		}`,
+		);
+	}
 	const settings = SettingsManager.inMemory({
 		retry: { enabled: false },
-		packages: source === "standalone" ? [] : [root],
+		packages: [
+			...(source === "standalone" ? [] : [root]),
+			...(withClarifier ? ["npm:@eko24ive/pi-ask"] : []),
+		],
 		extensions:
 			source === "upgrade" ? [join(legacySrc, "plan-mode", "index.ts")] : [],
 	});
@@ -172,9 +201,7 @@ async function setup(
 		`export default function(pi) {
 		pi.on("context_with_system", ({messages}, ctx) => {
 			if (ctx.model?.provider !== "plan-author") return;
-			const hideBash = messages.some((message) => message.role === "toolResult" && JSON.stringify(message.content).includes("HIDE_BASH_FROM_NEXT_PLAN_REQUEST"));
 			return { messages: structuredClone(messages).flatMap((message) => {
-				if (hideBash && message.role === "system") return [{ ...message, toolsAdded: message.toolsAdded?.filter(({ name }) => name !== "bash") }];
 				if (message.role !== "user" && message.role !== "toolResult") return [message];
 				const replace = (text) => text.replaceAll("REDACTION_SENTINEL", "REDACTION_APPLIED").replaceAll("PRIVATE_APPEND_TARGET", "PRIVATE_APPEND_TARGET PRIMARY_ONLY_APPEND");
 				const filtered = { ...message, content: typeof message.content === "string" ? replace(message.content) : message.content.map((part) => part.type === "text" ? { ...part, text: replace(part.text) } : part) };
@@ -189,7 +216,7 @@ async function setup(
 	const loader = new DefaultResourceLoader({
 		cwd,
 		agentDir: home,
-		noExtensions: source === "standalone",
+		noExtensions: source === "standalone" && !withClarifier,
 		settingsManager: settings,
 		additionalExtensionPaths: [
 			inject,
@@ -211,8 +238,6 @@ async function setup(
 						String(event.input.path).endsWith("protected.txt")
 					)
 						return { block: true, reason: "Fixture permission denial" };
-					if (event.toolName === "bash" && event.input.command === deniedBash)
-						return { block: true, reason: "Fixture Bash denial" };
 				});
 				pi.on("tool_result", async ({ toolName, parentToolCallId }) => {
 					if (parentToolCallId) await onInspectionResult?.(toolName);
@@ -789,158 +814,116 @@ await test("after Stay and resume, the next request gets only clean plans from n
 	assert.deepEqual(f.presentedPlans, [revised, revised]);
 });
 
-await test("clarifying questions are published without review or an execution prompt", async (t) => {
-	const f = await setup(t);
-	await f.enable();
-	await f.session.prompt("/plan");
-	const question = `Given ${"the migration constraints, ".repeat(40)}what is the downtime limit?`;
-	await f.plan(reply(`Question:\t ${question}`));
-	await f.plan(reply("Question: What is the downtime limit"));
-	assert.match(f.notifications.at(-1) ?? "", /invalid plan draft/);
-	assert.equal(f.advisor.state.callCount, 0);
-	assert.equal(f.menus, 0);
-	assert.ok(f.publicEvents.join("\n").includes(question));
-});
+const form = (...ids: string[]) =>
+	useTool("ask_user", {
+		questions: ids.map((id) => ({
+			id,
+			prompt: `What should the plan assume about ${id}?`,
+			options: [{ value: "keep", label: "Keep existing behavior" }],
+		})),
+	});
 
-await test("brainstorming can inspect and publish a discussion before a later reviewed plan", async (t) => {
-	const f = await setup(t);
+await test("Plan Mode uses native forms, then reviews the plan without doing the work", async (t) => {
+	const f = await setup(t, "standalone", undefined, "tui", true);
 	await f.enable();
 	await f.session.prompt("/plan");
-	const discussion =
-		"A keyword baseline is easy to audit.\n\nA classifier handles paraphrases better. Which filtering errors matter most?";
-	const attributedDiscussion = `**Planner discussion — suggestions, not user decisions**\n\n${discussion}`;
-	f.primary.setResponses([
+	f.advisor.setResponses([
 		(ctx) => {
+			assert.ok(!names(ctx).includes("ask_user"));
+			assert.doesNotMatch(JSON.stringify(ctx.messages), /Operator answer/);
+			return approve();
+		},
+	]);
+	await f.plan(
+		(ctx) => {
+			assert.ok(names(ctx).includes("ask_user"), names(ctx).join(", "));
 			assert.match(
 				getCurrentSystemPrompt(ctx.messages),
-				/brainstorm first[\s\S]*Ask focused questions/,
+				/Produce a plan.*not the work itself/,
 			);
-			assert.ok(!names(ctx).includes(submitPlan));
-			assert.match(JSON.stringify(ctx.messages.at(-1)), /Let.s brainstorm/);
-			return reply(
-				[
-					fauxText("PRIVATE_INSPECTION_PREAMBLE"),
-					fauxToolCall("read", { path: "AGENTS.md" }),
-				],
-				{ stopReason: "toolUse" },
-			);
+			assert.ok(names(ctx).includes(submitPlan));
+			return useTool("read", { path: "AGENTS.md" });
 		},
+		() => form("scope", "defaults"),
 		(ctx) => {
 			assert.equal(ctx.messages.at(-1)?.role, "toolResult");
-			assert.ok(!names(ctx).includes(submitPlan));
-			return reply([
-				fauxThinking("PRIVATE_BRAINSTORM_THINKING"),
-				fauxText(discussion),
-			]);
+			const inspection = ctx.messages.findIndex(
+				(message) =>
+					message.role === "toolResult" && message.toolName === "read",
+			);
+			const question = ctx.messages.findIndex(
+				(message) =>
+					message.role === "assistant" &&
+					message.content.some(
+						(part) => part.type === "toolCall" && part.name === "ask_user",
+					),
+			);
+			assert.ok(inspection >= 0 && question > inspection);
+			assert.match(
+				JSON.stringify(ctx.messages.at(-1)),
+				/scope: Operator answer/,
+			);
+			assert.ok(names(ctx).includes("ask_user"));
+			return form("compatibility");
 		},
-	]);
-	await f.session.prompt(
-		"I'd like to filter out low-value stories. A small classifier is one option.\n\nLet’s brainstorm.",
-	);
-	await f.session.waitForIdle();
-	assert.equal(f.primary.state.callCount, 2, f.notifications.join("\n"));
-	assert.equal(f.advisor.state.callCount, 0);
-	assert.equal(f.menus, 0);
-	const last = f.session.sessionManager.getBranch().at(-1);
-	assert.ok(
-		last?.type === "custom_message" && last.customType === "plan-discussion",
-	);
-	assert.equal(last.content, attributedDiscussion);
-	assert.doesNotMatch(
-		JSON.stringify([f.publicEvents, f.session.sessionManager.getBranch()]),
-		/PRIVATE_INSPECTION_PREAMBLE|PRIVATE_BRAINSTORM_THINKING/,
-	);
-	assert.match(f.status.get("plan-mode") ?? "", /plan/);
-	await f.resume();
-	const followup = "Should filtering be enabled by default or opt-in?";
-	f.primary.setResponses([
 		(ctx) => {
 			assert.match(
-				getCurrentSystemPrompt(ctx.messages),
-				/choices are still open[\s\S]*enough to propose a plan/,
+				JSON.stringify(ctx.messages.at(-1)),
+				/compatibility: Operator answer/,
 			);
-			assert.ok(names(ctx).includes(submitPlan));
-			const messages = ctx.messages.filter((message) =>
-				JSON.stringify(message.content).includes(
-					"A keyword baseline is easy to audit.",
-				),
-			);
-			assert.equal(messages.length, 1);
-			const [previous] = messages;
-			assert.ok(previous.role === "user");
-			assert.deepEqual(previous.content, [
-				{ type: "text", text: attributedDiscussion },
-			]);
-			return reply(followup);
-		},
-	]);
-	await f.session.prompt(
-		"Missing useful news is worse than letting some low-value stories through.",
-	);
-	await f.session.waitForIdle();
-	assert.equal(f.advisor.state.callCount, 0);
-	assert.equal(f.menus, 0);
-	assert.match(
-		JSON.stringify(f.session.sessionManager.getBranch().at(-1)),
-		/enabled by default or opt-in/,
-	);
-	f.advisor.setResponses([approve()]);
-	f.primary.setResponses([
-		(ctx) => {
-			assert.match(JSON.stringify(ctx.messages.at(-1)), /Opt-in only/);
+			assert.ok(!names(ctx).includes("ask_user"));
 			return submit();
 		},
-	]);
-	await f.session.prompt("Opt-in only.");
-	await f.session.waitForIdle();
+	);
+	assert.deepEqual(f.presentedPlans, [draft], f.notifications.join("\n"));
 	assert.equal(f.advisor.state.callCount, 1);
 	assert.equal(f.menus, 1);
-	await f.plan(reply("An unsolicited unstructured migration plan."));
-	assert.match(f.notifications.at(-1) ?? "", /invalid plan draft/);
-	assert.equal(f.menus, 1);
+	assert.deepEqual(
+		f.calls
+			.filter(({ name }) => name === "ask_user")
+			.map(({ parent }) => parent),
+		[undefined, undefined],
+	);
 });
 
-await test("an opening brainstorm cannot submit a plan even if the provider emits a tool call", async (t) => {
-	const f = await setup(t);
-	await f.enable();
+await test("a third clarification cannot open another form or publish a draft", async (t) => {
+	const f = await setup(t, "standalone", undefined, "tui", true);
 	await f.session.prompt("/plan");
-	for (const prompt of [
-		"Can we brainstorm options first?",
-		"Let's brainstorm: which approach is better?",
-		"Let's brainstorm\r\nHere are the constraints.",
-	]) {
-		f.primary.setResponses([
-			(ctx) => {
-				assert.ok(!names(ctx).includes(submitPlan), prompt);
-				return submit();
-			},
-		]);
-		await f.session.prompt(prompt);
-		await f.session.waitForIdle();
-		assert.match(
-			f.notifications.at(-1) ?? "",
-			/Plan submission is unavailable/,
-			prompt,
-		);
-	}
-	assert.equal(f.advisor.state.callCount, 0);
+	await f.plan(form("scope"), form("compatibility"), form("again"));
+	assert.match(f.notifications.at(-1) ?? "", /Clarification is unavailable/);
+	assert.equal(f.calls.filter(({ name }) => name === "ask_user").length, 2);
 	assert.equal(f.menus, 0);
 });
 
-await test("a filename named brainstorm does not turn a plan request into discussion", async (t) => {
-	const f = await setup(t);
+await test("the first clarification is short and the follow-up is a single question", async (t) => {
+	const f = await setup(t, "standalone", undefined, "tui", true);
 	await f.session.prompt("/plan");
-	f.primary.setResponses([
-		(ctx) => {
-			assert.ok(names(ctx).includes(submitPlan));
-			return submit();
-		},
-	]);
-	await f.session.prompt(
-		"brainstorm.md describes the existing approach.\n\nPlan the migration.",
-	);
-	await f.session.waitForIdle();
-	assert.deepEqual(f.presentedPlans, [draft], f.notifications.join("\n"));
+	await f.plan(form("scope", "defaults", "rollout", "compatibility"));
+	assert.match(f.notifications.at(-1) ?? "", /up to 3 questions/);
+	assert.equal(f.calls.length, 0);
+	await f.plan(form("scope"), form("rollout", "compatibility"));
+	assert.match(f.notifications.at(-1) ?? "", /up to 1 question/);
+	assert.equal(f.calls.filter(({ name }) => name === "ask_user").length, 1);
+	assert.equal(f.menus, 0);
+});
+
+await test("dismissing a clarification stops planning without proposing a plan", async (t) => {
+	const f = await setup(t, "standalone", undefined, "tui", true);
+	await f.session.prompt("/plan");
+	await f.plan(form("dismiss"), submit());
+	assert.equal(f.primary.state.callCount, 1);
+	assert.match(f.notifications.at(-1) ?? "", /Planning cancelled/);
+	assert.equal(f.menus, 0);
+});
+
+await test("a non-TUI request drafts without exposing the installed TUI clarifier", async (t) => {
+	const f = await setup(t, "standalone", undefined, "rpc", true);
+	await f.session.prompt("/plan");
+	await f.plan((ctx) => {
+		assert.ok(!names(ctx).includes("ask_user"));
+		return submit();
+	});
+	assert.deepEqual(f.presentedPlans, [draft]);
 });
 
 await test("refining uses only the preceding clean plan and the refinement; no second checklist", async (t) => {
@@ -1131,23 +1114,23 @@ await test("native inspection is automatic with or without review, and batch sub
 	);
 });
 
-await test("the planner can use active Bash, but the advisor cannot", async (t) => {
+await test("a shell is unavailable to both planners, including through batches", async (t) => {
 	const f = await setup(t);
 	await f.enable();
 	await f.session.prompt("/plan");
-	const command = "printf '%s\\n' PRIVATE_BASH_RESULT";
+	const bash = {
+		name: "bash",
+		args: { command: "echo work > prohibited.txt" },
+	};
+	await f.plan((ctx) => {
+		assert.ok(!names(ctx).includes("bash"));
+		return useTool(bash.name, bash.args);
+	});
+	assert.match(f.notifications.at(-1) ?? "", /unavailable inspection tool/);
 	f.advisor.setResponses([
 		(ctx) => {
 			assert.ok(!names(ctx).includes("bash"));
-			assert.doesNotMatch(JSON.stringify(ctx.messages), /PRIVATE_BASH_RESULT/);
-			assert.equal(f.status.get("plan-inspection"), undefined);
-			assert.match(
-				f.status.get("plan-advisor-inspection") ?? "",
-				/Advisor inspection limited: grep, find, ls inactive or unavailable/,
-			);
-			return useTool(batchTool, {
-				calls: [{ name: "bash", args: { command } }],
-			});
+			return useTool(batchTool, { calls: [bash] });
 		},
 		(ctx) => {
 			assert.match(JSON.stringify(ctx.messages.at(-1)), /bash: unavailable/);
@@ -1156,86 +1139,19 @@ await test("the planner can use active Bash, but the advisor cannot", async (t) 
 	]);
 	await f.plan(
 		(ctx) => {
-			assert.ok(names(ctx).includes("bash"));
-			return reply(
-				[
-					fauxToolCall("bash", { command }),
-					fauxToolCall("bash", { command: deniedBash }),
-				],
-				{ stopReason: "toolUse" },
-			);
-		},
-		(ctx) => {
-			const results = ctx.messages.filter(
-				(message) =>
-					message.role === "toolResult" && message.toolName === "bash",
-			);
-			assert.equal(results.length, 2);
-			assert.ok(
-				results[0].role === "toolResult" && results[1].role === "toolResult",
-			);
-			assert.equal(results[0].isError, false);
-			assert.match(JSON.stringify(results[0].content), /PRIVATE_BASH_RESULT/);
-			assert.equal(results[1].isError, true);
-			assert.match(
-				JSON.stringify(results[1].content),
-				/blocked by Pi permissions/,
-			);
-			return submit();
-		},
-	);
-	assert.deepEqual(f.presentedPlans, [draft]);
-	assert.equal(f.status.get("plan-inspection"), undefined);
-	assert.equal(f.status.get("plan-advisor-inspection"), undefined);
-	const calls = f.calls.filter(({ name }) => name === "bash");
-	assert.equal(calls.length, 2);
-	assert.ok(calls.every(({ parent }) => parent));
-});
-
-await test("a request filter removing Bash updates planner status and blocks it in the batch", async (t) => {
-	const f = await setup(t);
-	await f.resume([
-		"bash",
-		"read",
-		"grep",
-		"find",
-		"ls",
-		gitTool,
-		batchTool,
-		handoffTool,
-	]);
-	await f.session.prompt("/plan");
-	await f.plan(
-		(ctx) => {
-			assert.ok(names(ctx).includes("bash"));
-			return useTool("bash", {
-				command: "echo HIDE_BASH_FROM_NEXT_PLAN_REQUEST",
-			});
-		},
-		(ctx) => {
 			assert.ok(!names(ctx).includes("bash"));
-			assert.ok(names(ctx).includes(batchTool));
-			assert.match(
-				f.status.get("plan-inspection") ?? "",
-				/Inspection limited: bash inactive or unavailable/,
-			);
-			return useTool(batchTool);
-		},
-		(ctx) => {
-			const listing = JSON.stringify(ctx.messages.at(-1));
-			assert.match(listing, /read/);
-			assert.doesNotMatch(listing, /bash/);
-			return useTool(batchTool, {
-				calls: [{ name: "bash", args: { command: "echo UNDECLARED_BASH" } }],
-			});
+			return useTool(batchTool, { calls: [bash] });
 		},
 		(ctx) => {
 			assert.match(JSON.stringify(ctx.messages.at(-1)), /bash: unavailable/);
 			return submit();
 		},
 	);
+	assert.ok(!f.calls.some(({ name }) => name === "bash"));
+	await assert.rejects(readFile(join(f.cwd, "prohibited.txt")), {
+		code: "ENOENT",
+	});
 	assert.deepEqual(f.presentedPlans, [draft]);
-	assert.equal(f.calls.filter(({ name }) => name === "bash").length, 1);
 });
 
 await test("the planner and advisor can inspect more than twelve times and still publish a plan", async (t) => {
@@ -1334,7 +1250,7 @@ await test("invalid, failed, interrupted and truncated drafts warn without expos
 	const cases = [
 		[
 			reply("PRIVATE_DRAFT_TEXT\n\nPlan:\n1. Not a submission."),
-			`${invalid} Expected a plan_submit call, a discussion, or a clarifying question.`,
+			`${invalid} Expected a plan_submit call.`,
 		],
 		[
 			submit({ steps: [] }),
@@ -1376,9 +1292,8 @@ await test("invalid, failed, interrupted and truncated drafts warn without expos
 		],
 		[
 			reply("Question: PRIVATE_DRAFT_TEXT\nWhat now?"),
-			`${invalid} Expected one line in the form Question: …?`,
+			`${invalid} Expected a plan_submit call.`,
 		],
-		[reply("Discussion:\n"), `${invalid} The discussion contained no text.`],
 		[
 			reply(fauxThinking("PRIVATE_DRAFT_THINKING")),
 			`${invalid} The reply contained no visible text.`,
@@ -1987,12 +1902,6 @@ await test(
 			});
 		const { stdout, stderr } = await run("print");
 		assert.equal(stdout.trim().replace(/\r\n/g, "\n"), processFinalPlan);
-		const discussion = await run("print-discussion");
-		assert.equal(
-			discussion.stdout.trim(),
-			"Start with a keyword baseline. Which errors matter most?",
-		);
-		assert.equal(discussion.stderr.trim(), "");
 		assert.doesNotMatch(
 			stderr,
 			/Plan Advisor:|Reduce rollout or migration risk/,
@@ -2002,7 +1911,7 @@ await test(
 			["print-draft-fail", "Plan draft request failed. No plan was published."],
 			[
 				"print-draft-invalid",
-				"The planner returned an invalid plan draft. Expected a plan_submit call, a discussion, or a clarifying question. No plan was published.",
+				"The planner returned an invalid plan draft. Expected a plan_submit call. No plan was published.",
 			],
 		]) {
 			await assert.rejects(run(mode), (error: unknown) => {

@@ -3,7 +3,7 @@
 Adapted from Pi 1.8.0’s [Plan Mode](https://github.com/earendil-works/pi/tree/800bd82733d8ef7bbface0d9dc687b9bb857af19/packages/coding-agent/examples/extensions/plan-mode) under the [MIT license](LICENSE). Loaded by default with `pi-peer-review`. See the [package README](../../README.md#plan-mode-and-plan-advisor) for configuration.
 
 - Run `/plan` (Ctrl+Alt+P or `--plan`) and describe what to plan. `/plan <goal>` supplies a separate goal. Plan Mode numbers the steps and uses their titles as progress labels.
-- Start with an explicit request such as “Let’s brainstorm.” Plan Mode discusses options and asks focused questions without submitting a plan on that turn. Continue the discussion by answering normally. Once the planner has enough answers, it can submit a plan for approval; the advisor and Execute menu only apply to that plan. The discussion carries across session resume.
+- Describe what you want planned. If a decision materially affects the plan, Plan Mode uses the installed `@eko24ive/pi-ask` extension’s `ask_user` tool in Pi’s terminal. It can open one form with up to three questions and, only if necessary, a one-question follow-up. Then it drafts privately, consults the advisor if enabled, and presents the final plan. It never executes the work until you choose **Execute**. If `ask_user` is inactive, absent, or the session is not in the terminal UI, the planner proceeds with explicit assumptions and puts any unresolved decisions before implementation.
 - Automatic feedback is off by default. Use `/plan-advisor-settings` to select a model and turn the advisor On. Legacy settings keep their model but start Off.
 - **Execute**, **Stay**, and **Refine** operate on the clean plan. `/todos` shows progress. Standalone `<!-- [DONE:n] -->` comments (or legacy `[DONE:n]`) mark steps complete and update the checklist. Mode and progress follow the active branch.
 
@@ -23,7 +23,7 @@ For a reproducible invalid draft, run `/plan-debug on` in the local Pi terminal 
 
 ## Tools and data
 
-The primary drafts and revises privately; its requests use Pi’s system-aware context filters. A local dispatcher uses Pi’s permission-checked nested calls without its own network requests. The primary can use Pi’s built-in `bash` if it is active. Plan Mode instructs the primary to inspect only, but does not filter shell commands or make Bash read-only. Disable Bash in Pi if you need shell-free planning. The advisor has no Bash access, and Bash output is not forwarded directly to it.
+The primary drafts and revises privately; its requests use Pi’s system-aware context filters. A local dispatcher uses Pi’s permission-checked nested calls without its own network requests. Neither planner nor advisor gets shell access in Plan Mode. Clarification forms run as native, permission-checked `ask_user` tool calls; Pi saves their questions and answers in the session. The advisor does not receive the raw forms or answers unless the planner includes a decision in the draft.
 
 Active workspace-scoped native readers and `plan_git` are available to both models, subject to Pi permissions. `plan_git` can read root Git status, staged/unstaged diffs, and recent history. `plan_batch {}` lists available inspections or accepts `calls` with `name` and `args`. Other shells, writers, unrestricted runners and unverified custom/MCP tools stay out. These guards are not an OS sandbox.
 

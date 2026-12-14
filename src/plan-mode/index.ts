@@ -55,6 +55,7 @@ import {
 	within,
 } from "./private-planner.ts";
 import {
+	askTool,
 	batchTool,
 	eligibleTool,
 	gitParameters,
@@ -63,6 +64,7 @@ import {
 	handoffTool,
 	inspectGit,
 	inspectionTools,
+	isPlanClarifier,
 	projectGuidance,
 	scopePath,
 	supportedInspection,
@@ -81,19 +83,9 @@ const progressInstructions = `As soon as you finish a step, report what you comp
 
 Use the exact step number and keep the comment delimiters. Do not put the marker in thinking or a code block, and do not save up markers for the final reply. End with a short summary of changes and verification, not a list of markers.`;
 const submissionInstructions = `When the plan is complete, call ${submitPlan} once with all steps in order. Do not combine the submission with inspection calls. Write short action titles and add detail only where useful. Plan Mode renders and numbers the plan. Keep raw diagnostic output and private context out of the submission.`;
-const discussionPrefix = "Discussion:";
-const discussionLabel = "Planner discussion — suggestions, not user decisions";
-const drafting = `You are in Plan Mode. Use the conversation and available tools to respond to the latest user request. Use Bash only to inspect the workspace. Do not make changes or execute the plan. If plan_batch is available, use {} to list inspection tools. If you cannot verify something, note your assumption. Keep private reasoning and raw inspection output out of the reply.`;
-const draftOrDiscuss = `If the user wants to compare approaches or discuss the problem before drafting, return a user-facing Markdown reply starting with ${discussionPrefix} instead of calling ${submitPlan}. Lay out options and trade-offs and ask focused questions about decisions that would change the plan.
-For a plan: ${submissionInstructions}
-If you cannot proceed without an answer from the user, instead return just one short paragraph starting with Question: and ending in a question mark.`;
-const startDiscussion = `The user wants to brainstorm first. Discuss the relevant options and trade-offs without treating suggestions as decisions. Ask focused questions about what is still undecided and would change the plan. Reply in normal Markdown without a special prefix. Do not draft or submit a plan on this turn.`;
-const continueDiscussion = `Continue the planning discussion. Treat previous planner suggestions as options, not user decisions. If important choices are still open, discuss the trade-offs and ask focused questions in normal Markdown without a special prefix. When the user's answers give you enough to propose a plan, submit it for approval without waiting for another request. ${submissionInstructions}`;
-// Recognize an explicit request; a period inside a filename isn't a sentence ending.
-const requestsBrainstorm =
-	/(?:^|[\r\n]|[.!?][ \t]+)[ \t]*(?:(?:let['’]s|please|can we|could we)[ \t]+)?brainstorm(?=$|[ \t\r\n,:;!?]|\.+(?=$|[ \t\r\n]))/iu;
-const questionType = "plan-question";
-const discussionType = "plan-discussion";
+const drafting = `You are in Plan Mode. Produce a plan for the latest user request, not the work itself. Inspect only the workspace files or Git state you need to understand the request and locate the relevant code. Do not implement, run experiments or tests, generate artifacts, collect or label data, or access live services. Put any such work in the proposed plan instead. User assent during clarification does not authorize execution; only the Execute action does.
+If an unresolved decision about scope, constraints, or preferences materially changes the plan, use ${askTool} when available, not questions in prose. Use one short form (at most three questions), and only ask one focused follow-up if otherwise blocked. Do not re-ask answered questions or ask for confirmation when you can draft. When no clarification tool is available, state material assumptions and put unresolved decisions before implementation steps. Keep private reasoning, secrets, and raw inspection output out of the forms and plan.
+${submissionInstructions}`;
 const failureType = "plan-failure";
 const bridgeResult = "Planning run ended.";
 const cancelled = "Planning cancelled. No plan was published.";
@@ -127,8 +119,10 @@ type Planning = {
 	root?: string;
 	refinement?: { text: string; timestamp: number; token: string };
 	print: boolean;
-	discussion?: "start" | "continue";
 	routed: boolean;
+	// Each native form is persisted by Pi; its offset keeps private inspections in order.
+	forms: Map<string, number>;
+	pendingAsk?: string;
 	authorScope?: Inspection;
 	inspection?: Inspection;
 	history: AgentMessage[];
@@ -145,19 +139,12 @@ type Planning = {
 				status: string;
 				advisorDecisions?: (AdvisorDecision | undefined)[];
 		  }
-		| {
-				reply: {
-					customType: typeof questionType | typeof discussionType;
-					text: string;
-				};
-		  }
 		| { error: string };
 };
 interface PlanModeState {
 	enabled: boolean;
 	todos?: TodoItem[];
 	executing?: boolean;
-	discussing?: boolean;
 	goal?: string;
 }
 
@@ -172,10 +159,6 @@ function userText({ content }: UserMessage) {
 		: content
 				.flatMap((part) => (part.type === "text" ? [part.text] : []))
 				.join("\n");
-}
-
-function publishedText(result: { reply: { text: string } } | { plan: Plan }) {
-	return "reply" in result ? result.reply.text : result.plan.text;
 }
 
 function todoText(
@@ -201,7 +184,6 @@ export function registerPlanFlag(pi: ExtensionAPI) {
 export function installPlanMode(pi: ExtensionAPI) {
 	let planModeEnabled = false;
 	let executionMode = false;
-	let discussing = false;
 	let todoItems: TodoItem[] = [];
 	let previewDone = new Set<number>();
 	let progressStream: CompletionScanner | undefined;
@@ -291,31 +273,37 @@ export function installPlanMode(pi: ExtensionAPI) {
 		generation++;
 		planning?.cancel.abort();
 		planning = undefined;
-		discussing = false;
 		goal = undefined;
 		pendingRefinement = undefined;
 		resources = undefined;
 	}
 
-	const inspectionCatalog = (allowBash = false) => {
+	const inspectionCatalog = () => {
 		const active = new Set(pi.getActiveTools());
 		return new Map(
 			pi
 				.getAllTools()
-				.filter(
-					(tool) => active.has(tool.name) && eligibleTool(tool, allowBash),
-				)
+				.filter((tool) => active.has(tool.name) && eligibleTool(tool))
 				.map((tool) => [tool.name, JSON.stringify(tool)]),
 		);
 	};
 	const verifyEvidence = (scope: Inspection) => {
-		const current = inspectionCatalog(scope.tools.has("bash"));
+		const current = inspectionCatalog();
 		check(
 			[...scope.seen].every(
 				(name) => current.get(name) === scope.tools.get(name),
 			),
 			"An inspection tool was disabled or changed",
 		);
+	};
+	const clarifier = (flow: Planning) => {
+		if (
+			flow.host.mode !== "tui" ||
+			flow.concerns ||
+			!pi.getActiveTools().includes(askTool)
+		)
+			return;
+		return pi.getAllTools().find(isPlanClarifier);
 	};
 	const bridgeAvailable = () =>
 		handoffAvailability(pi.getAllTools(), pi.getActiveTools()) === "available";
@@ -325,22 +313,17 @@ export function installPlanMode(pi: ExtensionAPI) {
 		!scope.signal.aborted &&
 		scope.tools.has(name) &&
 		(scope.requestTools?.has(name) ?? true) &&
-		inspectionCatalog(name === "bash").get(name) === scope.tools.get(name);
+		inspectionCatalog().get(name) === scope.tools.get(name);
 	const printType = "plan-printed-clean";
 	const advisorInspectionStatus = "plan-advisor-inspection";
 	const inspectionStatus = (
 		ctx: ExtensionContext,
 		names: Iterable<string>,
-		{ advisor = false, expectBash = false } = {},
+		{ advisor = false } = {},
 	) => {
 		const available = new Set(names);
-		const expected = expectBash
-			? [...supportedInspection, "bash"]
-			: supportedInspection;
-		const unavailable = expected.filter(
-			(name) =>
-				!available.has(name) &&
-				!(available.has("bash") && ["grep", "find", "ls"].includes(name)),
+		const unavailable = supportedInspection.filter(
+			(name) => !available.has(name),
 		);
 		ctx.ui.setStatus(
 			advisor ? advisorInspectionStatus : "plan-inspection",
@@ -351,14 +334,14 @@ export function installPlanMode(pi: ExtensionAPI) {
 	};
 	function scope(
 		signal: AbortSignal,
-		options: { allowBash?: boolean; verifyShare?: () => Promise<void> },
+		verifyShare?: () => Promise<void>,
 	): Inspection {
 		return {
-			tools: inspectionCatalog(options.allowBash),
+			tools: inspectionCatalog(),
 			batches: new Set(),
 			seen: new Set(),
 			signal,
-			verifyShare: options.verifyShare,
+			verifyShare,
 		};
 	}
 	function record(kind: string, message: AssistantMessage) {
@@ -376,7 +359,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 				: undefined;
 		if (!flow.print) return;
 		if ("error" in flow.result) return { error: flow.result.error };
-		return { text: publishedText(flow.result) };
+		return { text: flow.result.plan.text };
 	}
 	function abortedDraft(flow: Planning): DispatchAnswer {
 		// Print mode needs an error stop reason; the UI notification isn't printed.
@@ -420,7 +403,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 		const request = revising ? "Plan revision request" : "Plan draft request";
 		try {
 			const { model, thinking } = primary;
-			flow.authorScope ??= scope(signal, { allowBash: true });
+			flow.authorScope ??= scope(signal);
 			const inspection = flow.authorScope;
 			flow.inspection = inspection;
 			inspection.requestTools = new Set(
@@ -437,8 +420,16 @@ export function installPlanMode(pi: ExtensionAPI) {
 				tools
 					.map(({ name }) => name)
 					.concat(revising ? [...inspection.tools.keys()] : []),
-				{ expectBash: inspection.tools.has("bash") },
 			);
+			const ask = flow.forms.size < 2 ? clarifier(flow) : undefined;
+			const askSchema = ask && declared.find(({ name }) => name === askTool);
+			const clarification = revising
+				? ""
+				: !askSchema
+					? "\n\nNo clarification form is available on this request. Submit the plan if feasible, identifying any assumptions or decisions to resolve before implementation."
+					: flow.forms.size === 1
+						? "\n\nOne focused follow-up is available, only if a missing answer prevents a useful plan."
+						: "";
 			const history = context.messages
 				.filter((message) => message.role !== "system")
 				.map((message) => {
@@ -459,15 +450,16 @@ export function installPlanMode(pi: ExtensionAPI) {
 				if (sources.length !== 1 || userText(sources[0]) !== refinement.text)
 					flow.refinement = undefined;
 			}
-			const canSubmit = revising || flow.discussion !== "start";
 			const input = [
 				{
 					role: "system" as const,
-					content: getCurrentSystemPrompt(context.messages),
+					content: getCurrentSystemPrompt(context.messages) + clarification,
 					// This schema is an output channel, not an inspection capability.
-					toolsAdded: canSubmit
-						? [...tools, planSubmissionTool(withDecisions)]
-						: tools,
+					toolsAdded: [
+						...tools,
+						...(askSchema ? [askSchema] : []),
+						planSubmissionTool(withDecisions),
+					],
 					timestamp: Date.now(),
 				},
 				...history,
@@ -513,12 +505,41 @@ export function installPlanMode(pi: ExtensionAPI) {
 			if (calls.length) {
 				if (response.stopReason !== "toolUse" && response.stopReason !== "stop")
 					return invalid("The reply did not complete its tool calls.");
+				const clarification = calls.find(({ name }) => name === askTool);
+				if (clarification) {
+					if (!askSchema)
+						return invalid(
+							"Clarification is unavailable; submit a plan with explicit assumptions if feasible.",
+						);
+					const limit = flow.forms.size === 0 ? 3 : 1;
+					const { title, questions } = clarification.arguments;
+					if (
+						calls.length !== 1 ||
+						clarification.argumentsError !== undefined ||
+						!Array.isArray(questions) ||
+						questions.length < 1 ||
+						questions.length > limit
+					)
+						return invalid(
+							`Expected one clarification call with up to ${limit} ${limit === 1 ? "question" : "questions"} and no other calls.`,
+						);
+					flow.forms.set(bridgeId, flow.history.length);
+					flow.bridgeId = bridgeId;
+					flow.pendingAsk = JSON.stringify(ask);
+					return {
+						call: {
+							type: "toolCall",
+							id: bridgeId,
+							name: askTool,
+							arguments: {
+								...(title === undefined ? {} : { title }),
+								questions,
+							},
+						},
+					};
+				}
 				const submission = calls.find(({ name }) => name === submitPlan);
 				if (submission) {
-					if (!canSubmit)
-						return invalid(
-							"Plan submission is unavailable on the opening brainstorm turn.",
-						);
 					if (calls.length !== 1)
 						return invalid(
 							"Submit the plan in a single call without other tool calls.",
@@ -562,36 +583,15 @@ export function installPlanMode(pi: ExtensionAPI) {
 			}
 			if (response.stopReason !== "stop")
 				return invalid("The provider reported tool use without a tool call.");
-			if (revising) return invalid(`Expected a ${submitPlan} call.`);
-			let raw: string;
 			try {
-				raw = planningText(response);
+				if (!planningText(response))
+					return invalid("The reply contained no visible text.");
 			} catch {
 				return invalid("The reply contained unsupported control characters.");
 			}
-			if (!raw) return invalid("The reply contained no visible text.");
-			const taggedDiscussion = raw.startsWith(discussionPrefix);
-			if (flow.discussion || taggedDiscussion) {
-				const text = taggedDiscussion
-					? raw.slice(discussionPrefix.length).trim()
-					: raw;
-				if (!text) return invalid("The discussion contained no text.");
-				flow.result = { reply: { customType: discussionType, text } };
-				return localResult(flow);
-			}
-			if (!raw.startsWith("Question:"))
-				return invalid(
-					`Expected a ${submitPlan} call, a discussion, or a clarifying question.`,
-				);
-			const prefix = /^Question:[ \t]+/u.exec(raw)?.[0];
-			const question = prefix ? raw.slice(prefix.length) : "";
-			if (
-				question.length < 2 ||
-				!question.endsWith("?") ||
-				/[\r\n]/u.test(question)
-			)
-				return invalid("Expected one line in the form Question: …?");
-			flow.result = { reply: { customType: questionType, text: question } };
+			return invalid(
+				`Expected a ${submitPlan} call${askSchema ? ` or a clarification via ${askTool}` : ""}.`,
+			);
 		} catch {
 			// The settled handler reports cancellation of the whole run.
 			if (flow.turn.aborted) return abortedDraft(flow);
@@ -599,7 +599,6 @@ export function installPlanMode(pi: ExtensionAPI) {
 				`${request} ${signal.aborted ? "was interrupted" : "failed"}.`,
 			);
 		}
-		return localResult(flow);
 	}
 	const textResult = (text: string) => ({
 		content: [{ type: "text" as const, text }],
@@ -768,7 +767,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 						config.model,
 						{ goal, refinement: flow.refinement?.text, draft: draft.text },
 						(signal, verifyShare) => {
-							flow.inspection = scope(signal, { verifyShare });
+							flow.inspection = scope(signal, verifyShare);
 							const tools = toolsFor(flow.inspection);
 							inspectionStatus(
 								ctx,
@@ -869,7 +868,6 @@ export function installPlanMode(pi: ExtensionAPI) {
 		const state: PlanModeState = {
 			enabled: planModeEnabled,
 			executing: executionMode,
-			discussing: discussing || undefined,
 			todos: todoItems.map((item) => ({ ...item })),
 			goal,
 		};
@@ -1021,6 +1019,13 @@ export function installPlanMode(pi: ExtensionAPI) {
 			.flatMap((msg): AgentMessage[] => {
 				if (isAssistantMessage(msg)) {
 					if (isLocal(msg.provider)) {
+						const call = msg.content[0];
+						if (
+							msg.content.length === 1 &&
+							call?.type === "toolCall" &&
+							call.name === askTool
+						)
+							return [msg];
 						const clean = printed.get(msg.timestamp);
 						return clean
 							? [{ ...msg, content: [{ type: "text", text: clean }] }]
@@ -1060,7 +1065,21 @@ export function installPlanMode(pi: ExtensionAPI) {
 					content: `Additional operator goal: ${goal}`,
 					timestamp: Date.now(),
 				});
-			messages.push(...planning.history);
+			const { forms, history } = planning;
+			// Native forms are already in the session; interleave private reads made before each form.
+			let previous = 0;
+			for (let i = 0; forms.size && i < messages.length; i++) {
+				const msg = messages[i];
+				const call = isAssistantMessage(msg) ? msg.content[0] : undefined;
+				const offset =
+					call?.type === "toolCall" ? forms.get(call.id) : undefined;
+				if (offset === undefined) continue;
+				const reads = history.slice(previous, offset);
+				messages.splice(i, 0, ...reads);
+				i += reads.length;
+				previous = offset;
+			}
+			messages.push(...history.slice(previous));
 			if (planning.concerns)
 				messages.push({
 					role: "user",
@@ -1093,18 +1112,19 @@ export function installPlanMode(pi: ExtensionAPI) {
 		}
 		const catalog =
 			dispatching && !flow?.concerns && !flow?.result
-				? inspectionCatalog(true)
+				? inspectionCatalog()
 				: undefined;
 		const hasBridge = dispatching && bridgeAvailable();
-		const draftInstructions =
-			flow?.discussion === "start"
-				? startDiscussion
-				: flow?.discussion === "continue"
-					? continueDiscussion
-					: draftOrDiscuss;
+		const canAsk = !!(
+			dispatching &&
+			flow &&
+			!flow.result &&
+			flow.forms.size < 2 &&
+			clarifier(flow)
+		);
 		const instructions = flow?.concerns
 			? `${recapEnabled(flow) ? reviseWithRecap : reviseWithoutRecap}\n\n${submissionInstructions}`
-			: `${drafting}\n\n${draftInstructions}`;
+			: drafting;
 		const messages = event.messages.map((message, i) =>
 			message.role === "system"
 				? {
@@ -1116,7 +1136,9 @@ export function installPlanMode(pi: ExtensionAPI) {
 							}),
 						toolsAdded: message.toolsAdded?.filter(({ name }) =>
 							dispatching
-								? (name === handoffTool && hasBridge) || catalog?.has(name)
+								? (name === handoffTool && hasBridge) ||
+									(name === askTool && canAsk) ||
+									catalog?.has(name)
 								: !planModeEnabled && !isPlanningTool(name),
 						),
 					}
@@ -1137,6 +1159,18 @@ export function installPlanMode(pi: ExtensionAPI) {
 			return isPlanningTool(name)
 				? block("Tool requires Plan Mode")
 				: undefined;
+		if (
+			name === askTool &&
+			!parent &&
+			flow?.pendingAsk &&
+			!flow.turn.aborted &&
+			flow.bridgeId === toolCallId &&
+			!flow.callId &&
+			JSON.stringify(clarifier(flow)) === flow.pendingAsk
+		) {
+			flow.callId = toolCallId;
+			return;
+		}
 		if (
 			name === handoffTool &&
 			!parent &&
@@ -1263,12 +1297,8 @@ export function installPlanMode(pi: ExtensionAPI) {
 				? AbortSignal.any([cancel.signal, ctx.signal])
 				: cancel.signal,
 			refinement,
-			discussion: requestsBrainstorm.test(text)
-				? "start"
-				: discussing
-					? "continue"
-					: undefined,
 			routed: false,
+			forms: new Map(),
 			history: [],
 			print: ctx.mode === "print",
 		};
@@ -1306,7 +1336,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 			)
 				pi.appendEntry(printType, {
 					timestamp: message.timestamp,
-					text: publishedText(result),
+					text: result.plan.text,
 				});
 			return;
 		}
@@ -1337,18 +1367,33 @@ export function installPlanMode(pi: ExtensionAPI) {
 			isAssistantMessage(event.message) &&
 			event.message.provider === provider
 		) {
-			const bridge = event.toolResults.find(
+			const result = event.toolResults.find(
 				({ toolCallId }) => toolCallId === flow.bridgeId,
 			);
-			const ran = flow.callId === flow.bridgeId && bridge && !bridge.isError;
+			const ran = flow.callId === flow.bridgeId && result && !result.isError;
+			const asking = flow.pendingAsk !== undefined;
+			const details = result?.details;
+			const form =
+				asking &&
+				details &&
+				typeof details === "object" &&
+				"cancelled" in details &&
+				typeof details.cancelled === "boolean"
+					? details
+					: undefined;
+			const invalidForm = asking && (!form || ("error" in form && form.error));
 			flow.routed = false;
-			flow.callId = flow.bridgeId = undefined;
+			flow.callId = flow.bridgeId = flow.pendingAsk = undefined;
 			if (!flow.turn.aborted) {
-				if (!ran || !isPrimary(ctx.model)) {
+				if (ran && form?.cancelled === true && !invalidForm) {
+					ctx.abort();
+				} else if (!ran || !isPrimary(ctx.model) || invalidForm) {
 					flow.result = {
-						error: !ran
-							? "Private planning was blocked by a tool permission. No plan was published."
-							: "Primary model changed. No plan was published.",
+						error: !isPrimary(ctx.model)
+							? "Primary model changed. No plan was published."
+							: asking
+								? "Planning clarification failed or was blocked. No plan was published."
+								: "Private planning was blocked by a tool permission. No plan was published.",
 					};
 					ctx.abort();
 				} else if (!flow.result || flow.print) {
@@ -1416,27 +1461,8 @@ export function installPlanMode(pi: ExtensionAPI) {
 			ctx.ui.notify(reason, "warning");
 			return;
 		}
-		if ("reply" in result) {
-			const { customType, text } = result.reply;
-			if (customType === discussionType && !discussing) {
-				discussing = true;
-				persistState();
-			}
-			if (flow.print) return;
-			// Pi replays custom messages as user-role content, including in summaries.
-			const content =
-				customType === discussionType
-					? `**${discussionLabel}**\n\n${text}`
-					: text;
-			pi.sendMessage(
-				{ customType, content, display: true },
-				{ triggerTurn: false },
-			);
-			return;
-		}
 		const { plan, status, advisorDecisions } = result;
 		const published = generation;
-		discussing = false;
 		todoItems = plan.steps;
 		persistState();
 		if (!flow.print)
@@ -1488,7 +1514,6 @@ export function installPlanMode(pi: ExtensionAPI) {
 				? (entry.data as PlanModeState | undefined)
 				: undefined;
 		planModeEnabled = forcePlan || state?.enabled === true;
-		discussing = state?.enabled === true && state.discussing === true;
 		executionMode = !planModeEnabled && state?.executing === true;
 		todoItems =
 			forcePlan && !state?.enabled

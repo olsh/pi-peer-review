@@ -3,6 +3,7 @@ import {
 	type AssistantMessage,
 	type SimpleStreamOptions,
 	type TranscriptContext,
+	type ToolCall,
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
@@ -21,6 +22,7 @@ const usage = {
 };
 export type DispatchAnswer =
 	| "bridge"
+	| { call: ToolCall }
 	| { text: string }
 	| { error: string }
 	| undefined;
@@ -55,27 +57,30 @@ export function registerDispatch(
 			const stream = createAssistantMessageEventStream();
 			const bridgeId = `plan_${randomUUID()}`;
 			const finish = (answer: DispatchAnswer) => {
+				const call =
+					answer === "bridge"
+						? {
+								type: "toolCall" as const,
+								id: bridgeId,
+								name: handoffTool,
+								arguments: {},
+							}
+						: answer && "call" in answer
+							? answer.call
+							: undefined;
 				const message: AssistantMessage = {
 					role: "assistant",
 					api: model.api,
 					provider: model.provider,
 					model: model.id,
-					content:
-						answer === "bridge"
-							? [
-									{
-										type: "toolCall",
-										id: bridgeId,
-										name: handoffTool,
-										arguments: {},
-									},
-								]
-							: answer && "text" in answer
-								? [{ type: "text", text: answer.text }]
-								: [],
+					content: call
+						? [call]
+						: answer && typeof answer === "object" && "text" in answer
+							? [{ type: "text", text: answer.text }]
+							: [],
 					usage,
 					timestamp: Date.now(),
-					stopReason: answer === "bridge" ? "toolUse" : "stop",
+					stopReason: call ? "toolUse" : "stop",
 				};
 				if (answer && answer !== "bridge" && "error" in answer) {
 					message.stopReason = "error";
@@ -84,7 +89,7 @@ export function registerDispatch(
 				} else
 					stream.push({
 						type: "done",
-						reason: answer === "bridge" ? "toolUse" : "stop",
+						reason: call ? "toolUse" : "stop",
 						message,
 					});
 				stream.end();

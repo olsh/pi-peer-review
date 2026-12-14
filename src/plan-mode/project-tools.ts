@@ -42,7 +42,18 @@ export function handoffAvailability(
 	return active.includes(handoffTool) ? "available" : "inactive";
 }
 
-export function eligibleTool(tool: ToolInfo, allowBash = false) {
+export const askTool = "ask_user";
+export function isPlanClarifier(tool: ToolInfo) {
+	return (
+		tool.name === askTool &&
+		tool.exposure === "direct" &&
+		!tool.reachesTools &&
+		tool.sourceInfo.origin === "package" &&
+		tool.sourceInfo.source === "npm:@eko24ive/pi-ask"
+	);
+}
+
+export function eligibleTool(tool: ToolInfo) {
 	// An MCP annotation describes intent, not workspace confinement. Do not trust
 	// name collisions with native tools, or tools that can reach arbitrary tools.
 	return (
@@ -50,7 +61,7 @@ export function eligibleTool(tool: ToolInfo, allowBash = false) {
 		((tool.name === batchTool && fromPlanMode(tool)) ||
 			(!tool.reachesTools &&
 				((tool.name === gitTool && fromPlanMode(tool)) ||
-					((fileTools.has(tool.name) || (allowBash && tool.name === "bash")) &&
+					(fileTools.has(tool.name) &&
 						tool.sourceInfo.path === `builtin:${tool.name}`))))
 	);
 }
