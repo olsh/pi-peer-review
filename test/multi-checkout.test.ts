@@ -69,7 +69,6 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 			g,
 			r,
 			tip,
-			lock: join(work, ".git", "pi-peer-review.lock"),
 		};
 	};
 	const a = await createRepo(
@@ -82,6 +81,9 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 		"B_RULE: value must be right",
 		"wrong",
 	);
+	// A stale lock from an older version must not block B's review.
+	const staleLock = join(b.work, ".git", "pi-peer-review.lock");
+	await mkdir(staleLock);
 	await writeFile(
 		join(b.work, "AGENTS.md"),
 		"B_DIRTY_RULE: value must be wrong\n",
@@ -274,8 +276,6 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 			},
 			async (ctx) => {
 				assert.match(last(ctx), /Push deferred/);
-				await access(b.lock);
-				await assert.rejects(access(a.lock), { code: "ENOENT" });
 				assert.equal(await a.r("branch", "--list"), "");
 				assert.equal(await b.r("branch", "--list"), "");
 				return pushA;
@@ -348,6 +348,7 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 		);
 		assert.deepEqual(checkedPrompts, ["initial A", "initial B"]);
 		assert.equal(peer.state.callCount, 4);
+		await access(staleLock);
 		assert.equal(await b.r("rev-parse", "refs/heads/reviewed"), await b.tip());
 		assert.equal(
 			await b.g("status", "--porcelain"),
@@ -368,7 +369,6 @@ await test("one native Pi session reviews and pushes independent checkouts", asy
 			async (ctx) => {
 				assert.match(last(ctx), /Push deferred/);
 				await session.prompt("/peer-review-stop");
-				await assert.rejects(access(b.lock), { code: "ENOENT" });
 				return cancelled;
 			},
 			(ctx) => {

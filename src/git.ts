@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdir, rmdir, realpath, readFile } from "node:fs/promises";
+import { realpath, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -41,20 +41,6 @@ export async function git(
 export const localGit: typeof git = (cwd, args, signal, absent, env) =>
 	git(cwd, args, signal, absent, { ...env, GIT_ALLOW_PROTOCOL: "" });
 
-export async function lock(cwd: string) {
-	const common = await realpath(
-		resolve(cwd, await localGit(cwd, ["rev-parse", "--git-common-dir"])),
-	);
-	const path = resolve(common, "pi-peer-review.lock");
-	try {
-		await mkdir(path);
-	} catch {
-		throw new Error(
-			"Repository review lock unavailable; check other sessions before removing a stale pi-peer-review.lock",
-		);
-	}
-	return () => rmdir(path);
-}
 export interface Intent {
 	remote?: string;
 	src?: string;

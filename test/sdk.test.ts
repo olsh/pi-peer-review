@@ -1170,31 +1170,15 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 			/Cancelled before review started/,
 		);
 
-		let releaseStarted!: () => void;
-		let resumeRelease!: () => void;
-		const lockRelease = new Promise<void>((resolve) => {
-			releaseStarted = resolve;
-		});
-		const resume = new Promise<void>((resolve) => {
-			resumeRelease = resolve;
-		});
-		const nativeRmdir = fs.rmdir;
-		const mockedRmdir = t.mock.method(
-			fs,
-			"rmdir",
-			async (...args: Parameters<typeof nativeRmdir>) => {
-				if (String(args[0]).endsWith("pi-peer-review.lock")) {
-					releaseStarted();
-					await resume;
-				}
-				return nativeRmdir(...args);
-			},
-		);
-		syncBuiltinESMExports();
 		const cancelledPush = call("bash", {
 			command: "git push origin HEAD:refs/heads/cancelled",
 		});
-		peer.setResponses([verdict()]);
+		peer.setResponses([
+			async () => {
+				await session.prompt("/peer-review-stop");
+				return verdict();
+			},
+		]);
 		primary.setResponses([
 			cancelledPush,
 			exchange({}),
@@ -1212,24 +1196,7 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 				return reply("Cancelled before handoff.");
 			},
 		]);
-		const cancelling = session.prompt(
-			"Start the review and cancel during lock release",
-		);
-		try {
-			await Promise.race([
-				lockRelease,
-				cancelling.then(() =>
-					assert.fail("Review settled before lock release"),
-				),
-			]);
-			await session.prompt("/peer-review-stop");
-		} finally {
-			resumeRelease();
-			await cancelling.finally(() => {
-				mockedRmdir.mock.restore();
-				syncBuiltinESMExports();
-			});
-		}
+		await session.prompt("Cancel pre-push review before the verdict");
 		assert.match(
 			notifications.at(-1) ?? "",
 			/Peer review failed Â· Cancelled by operator/,

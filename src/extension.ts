@@ -13,7 +13,6 @@ import {
 	checkoutRoot,
 	hasGhRepoCreatePush,
 	intercept,
-	lock,
 	PushOutsideReview,
 	pushScope,
 	pushTargetKey,
@@ -45,7 +44,6 @@ type Run = {
 	controller: AbortController;
 	checkout?: Checkout;
 	busy: boolean;
-	release?: () => Promise<void>;
 	wf?: Workflow;
 	live?: ExtensionToolContext;
 	agent?: ReturnType<typeof reviewer>;
@@ -85,15 +83,10 @@ export default function extension(pi: ExtensionAPI) {
 			`PR (${w.cfg.reviewer.model}${cost ? ` ${cost}` : ""})${counts ? `: ${counts}` : ""}`,
 		);
 	};
-	async function close(ctx: ExtensionContext, r: Run, reason?: string) {
+	function close(ctx: ExtensionContext, r: Run, reason?: string) {
 		if (run !== r) return;
 		r.busy = true;
 		r.wf?.dispose();
-		try {
-			await r.release?.();
-		} catch (e) {
-			reason ??= error(e);
-		}
 		const signal = r.controller.signal;
 		if (signal.aborted) reason ??= error(signal.reason);
 		const failure =
@@ -136,13 +129,13 @@ export default function extension(pi: ExtensionAPI) {
 		ctx.ui.notify(summary, failure ? "warning" : "info");
 		return handoff;
 	}
-	async function cancel(ctx: ExtensionContext, reason: string) {
+	function cancel(ctx: ExtensionContext, reason: string) {
 		const cancellation = new Error(reason);
 		preflight?.abort(cancellation);
 		const r = run;
 		if (!r) return;
 		r.controller.abort(cancellation);
-		if (!r.busy) await close(ctx, r, reason);
+		if (!r.busy) close(ctx, r, reason);
 	}
 	async function start(
 		ctx: ExtensionContext,
@@ -198,10 +191,8 @@ export default function extension(pi: ExtensionAPI) {
 				intent ? "Preparing pre-push review…" : "Preparing manual review…",
 				"debug",
 			);
-			const checkout = push?.scope.root ?? ctx.cwd;
-			r.release = await lock(checkout);
 			const initial =
-				push?.scope ?? (await scope(checkout, undefined, signal, base));
+				push?.scope ?? (await scope(ctx.cwd, undefined, signal, base));
 			r.checkout = initial;
 			const primaryRoot =
 				intent?.directory === undefined
@@ -289,7 +280,7 @@ export default function extension(pi: ExtensionAPI) {
 			r.busy = false;
 			return r.wf.last;
 		} catch (e) {
-			await close(ctx, r, error(e));
+			close(ctx, r, error(e));
 			throw e;
 		}
 	}
@@ -308,7 +299,7 @@ export default function extension(pi: ExtensionAPI) {
 			if (!run) ctx.ui.setStatus(statusKey, undefined);
 		}
 	});
-	pi.on("agent_before_settle", async (e, ctx) => {
+	pi.on("agent_before_settle", (e, ctx) => {
 		const r = run;
 		if (!r?.wf || r.busy) return;
 		if (
@@ -316,7 +307,7 @@ export default function extension(pi: ExtensionAPI) {
 			!e.context.canContinue ||
 			++r.reminders > 2
 		) {
-			await cancel(ctx, "Primary stopped without a valid workflow response");
+			cancel(ctx, "Primary stopped without a valid workflow response");
 			return;
 		}
 		return {
@@ -332,16 +323,16 @@ export default function extension(pi: ExtensionAPI) {
 			continue: true,
 		};
 	});
-	pi.on("agent_settled", async (e, ctx) => {
+	pi.on("agent_settled", (e, ctx) => {
 		pushAttempt = undefined;
 		if (e.aborted || (run && !run.busy))
-			await cancel(ctx, "Primary session stopped before review completed");
+			cancel(ctx, "Primary session stopped before review completed");
 	});
-	pi.on("session_shutdown", async (_e, ctx) => {
+	pi.on("session_shutdown", (_e, ctx) => {
 		view.close();
 		transcript.reset();
 		ctx.ui.setStatus(statusKey, undefined);
-		await cancel(ctx, "Session ended");
+		cancel(ctx, "Session ended");
 		resources = undefined;
 		pushAttempt = undefined;
 		discussedTargets.clear();
@@ -469,13 +460,13 @@ export default function extension(pi: ExtensionAPI) {
 			r.controller.signal.throwIfAborted();
 			r.reminders = 0;
 			if (w.phase === "complete" || w.phase === "failed") {
-				const handoff = await close(ctx, r);
+				const handoff = close(ctx, r);
 				return handoff ? result(w.last, handoff) : result(w.last);
 			}
 			status(ctx, r);
 			return result(out);
 		} catch (e) {
-			await close(ctx, r, error(e));
+			close(ctx, r, error(e));
 			if (w.phase === "failed") return { ...result(w.last), isError: true };
 			throw e;
 		} finally {
@@ -511,7 +502,7 @@ export default function extension(pi: ExtensionAPI) {
 	pi.registerCommand("peer-review-stop", {
 		description: "Cancel the active review",
 		async handler(_a, ctx) {
-			await cancel(ctx, "Cancelled by operator");
+			cancel(ctx, "Cancelled by operator");
 		},
 	});
 	pi.registerShortcut(transcriptShortcut, {

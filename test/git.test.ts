@@ -12,7 +12,6 @@ import {
 	changesets,
 	scope,
 	scopeStats,
-	lock,
 	diff,
 	changedFiles,
 	committedBlobId,
@@ -32,7 +31,7 @@ const intent: Intent = {
 	dst: "refs/heads/reviewed",
 	upstream: true,
 };
-await test("local bare remote: exact review scope, multiple commits, upstream and locks", async (t) => {
+await test("local bare remote: exact review scope, multiple commits and upstream", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "pi review git "));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	process.env.GIT_CONFIG_GLOBAL = join(dir, "empty");
@@ -53,9 +52,6 @@ await test("local bare remote: exact review scope, multiple commits, upstream an
 	};
 	await commit("original");
 	await commit("second");
-	const release = await lock(work);
-	await assert.rejects(lock(work));
-	await release();
 	await assert.rejects(scope(work, { upstream: false }));
 	await assert.rejects(
 		scope(work, { ...intent, src: "other" }),
