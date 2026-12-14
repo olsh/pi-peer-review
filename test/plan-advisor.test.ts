@@ -808,6 +808,7 @@ await test("brainstorming can inspect and publish a discussion before a later re
 	await f.session.prompt("/plan");
 	const discussion =
 		"A keyword baseline is easy to audit.\n\nA classifier handles paraphrases better.";
+	const attributedDiscussion = `**Planner discussion — suggestions, not user decisions**\n\n${discussion}`;
 	f.primary.setResponses([
 		(ctx) => {
 			assert.match(
@@ -843,7 +844,7 @@ await test("brainstorming can inspect and publish a discussion before a later re
 	assert.ok(
 		last?.type === "custom_message" && last.customType === "plan-discussion",
 	);
-	assert.equal(last.content, discussion);
+	assert.equal(last.content, attributedDiscussion);
 	assert.doesNotMatch(
 		JSON.stringify([f.publicEvents, f.session.sessionManager.getBranch()]),
 		/PRIVATE_INSPECTION_PREAMBLE|PRIVATE_BRAINSTORM_THINKING/,
@@ -852,11 +853,17 @@ await test("brainstorming can inspect and publish a discussion before a later re
 	await f.resume();
 	f.advisor.setResponses([approve()]);
 	await f.plan((ctx) => {
-		assert.ok(
-			JSON.stringify(ctx.messages).includes(
-				JSON.stringify(discussion).slice(1, -1),
+		const messages = ctx.messages.filter((message) =>
+			JSON.stringify(message.content).includes(
+				"A keyword baseline is easy to audit.",
 			),
 		);
+		assert.equal(messages.length, 1);
+		const [previous] = messages;
+		assert.ok(previous.role === "user");
+		assert.deepEqual(previous.content, [
+			{ type: "text", text: attributedDiscussion },
+		]);
 		return submit();
 	});
 	assert.equal(f.advisor.state.callCount, 1);

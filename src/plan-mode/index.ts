@@ -82,6 +82,7 @@ const progressInstructions = `As soon as you finish a step, report what you comp
 Use the exact step number and keep the comment delimiters. Do not put the marker in thinking or a code block, and do not save up markers for the final reply. End with a short summary of changes and verification, not a list of markers.`;
 const submissionInstructions = `When the plan is complete, call ${submitPlan} once with all steps in order. Do not combine the submission with inspection calls. Write short action titles and add detail only where useful. Plan Mode renders and numbers the plan. Keep raw diagnostic output and private context out of the submission.`;
 const discussionPrefix = "Discussion:";
+const discussionLabel = "Planner discussion — suggestions, not user decisions";
 const drafting = `You are in Plan Mode. Use the conversation and available tools to respond to the latest user request. Use Bash only to inspect the workspace. Do not make changes or execute the plan. If plan_batch is available, use {} to list inspection tools. If you cannot verify something, note your assumption.
 If the user wants to brainstorm, compare approaches, or discuss the problem rather than draft a plan now, return a user-facing Markdown reply starting with ${discussionPrefix} instead of calling ${submitPlan}. Give options and trade-offs without treating anything as decided. Keep private reasoning and raw inspection output out of the reply.
 For a plan: ${submissionInstructions}
@@ -164,6 +165,10 @@ function userText({ content }: UserMessage) {
 		: content
 				.flatMap((part) => (part.type === "text" ? [part.text] : []))
 				.join("\n");
+}
+
+function publishedText(result: { reply: { text: string } } | { plan: Plan }) {
+	return "reply" in result ? result.reply.text : result.plan.text;
 }
 
 function todoText(
@@ -362,10 +367,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 				: undefined;
 		if (!flow.print) return;
 		if ("error" in flow.result) return { error: flow.result.error };
-		return {
-			text:
-				"reply" in flow.result ? flow.result.reply.text : flow.result.plan.text,
-		};
+		return { text: publishedText(flow.result) };
 	}
 	function abortedDraft(flow: Planning): DispatchAnswer {
 		// Print mode needs an error stop reason; the UI notification isn't printed.
@@ -1273,7 +1275,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 			)
 				pi.appendEntry(printType, {
 					timestamp: message.timestamp,
-					text: "reply" in result ? result.reply.text : result.plan.text,
+					text: publishedText(result),
 				});
 			return;
 		}
@@ -1386,8 +1388,13 @@ export function installPlanMode(pi: ExtensionAPI) {
 		if ("reply" in result) {
 			if (flow.print) return;
 			const { customType, text } = result.reply;
+			// Pi replays custom messages as user-role content, including in summaries.
+			const content =
+				customType === discussionType
+					? `**${discussionLabel}**\n\n${text}`
+					: text;
 			pi.sendMessage(
-				{ customType, content: text, display: true },
+				{ customType, content, display: true },
 				{ triggerTurn: false },
 			);
 			return;
