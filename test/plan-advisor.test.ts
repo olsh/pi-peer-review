@@ -924,6 +924,49 @@ await test("Plan Mode uses native forms, then reviews the plan without doing the
 	);
 });
 
+await test("a prose draft after a native answer is retried privately with no inspection tools", async (t) => {
+	const f = await setup(t, "standalone", undefined, "tui", true);
+	await f.enable();
+	await f.session.prompt("/plan");
+	const prose = "PRIVATE_PROSE_DRAFT\n\n1. Propose a small pilot.";
+	f.advisor.setResponses([
+		(ctx) => {
+			assert.doesNotMatch(JSON.stringify(ctx.messages), /PRIVATE_PROSE_DRAFT/);
+			return approve();
+		},
+	]);
+	await f.plan(
+		form("scope"),
+		() => useTool("read", { path: "AGENTS.md" }),
+		reply(prose),
+		(ctx) => {
+			assert.deepEqual(names(ctx), ["ask_user", submitPlan]);
+			assert.match(
+				getCurrentSystemPrompt(ctx.messages),
+				/last reply was plain text.*Call plan_submit/s,
+			);
+			const messages = JSON.stringify(ctx.messages);
+			assert.match(messages, /scope: Operator answer/);
+			assert.match(
+				JSON.stringify(
+					ctx.messages.filter(({ role }) => role === "toolResult"),
+				),
+				/WORKSPACE_GUIDANCE/,
+			);
+			assert.doesNotMatch(messages, /PRIVATE_PROSE_DRAFT/);
+			return submit();
+		},
+	);
+	assert.equal(f.primary.state.callCount, 4);
+	assert.equal(f.advisor.state.callCount, 1);
+	assert.deepEqual(f.presentedPlans, [draft], f.notifications.join("\n"));
+	assert.equal(f.calls.filter(({ name }) => name === "ask_user").length, 1);
+	assert.doesNotMatch(
+		JSON.stringify([f.publicEvents, f.session.sessionManager.getBranch()]),
+		/PRIVATE_PROSE_DRAFT|plan-failure/,
+	);
+});
+
 await test("a third clarification cannot open another form or publish a draft", async (t) => {
 	const f = await setup(t, "standalone", undefined, "tui", true);
 	await f.session.prompt("/plan");
@@ -1365,6 +1408,7 @@ await test("invalid, failed, interrupted and truncated drafts warn without expos
 		[
 			reply("PRIVATE_DRAFT_TEXT\n\nPlan:\n1. Not a submission."),
 			`${invalid} Expected a plan_submit call.`,
+			true,
 		],
 		[
 			submit({ steps: [] }),
@@ -1407,6 +1451,7 @@ await test("invalid, failed, interrupted and truncated drafts warn without expos
 		[
 			reply("Question: PRIVATE_DRAFT_TEXT\nWhat now?"),
 			`${invalid} Expected a plan_submit call.`,
+			true,
 		],
 		[
 			reply(fauxThinking("PRIVATE_DRAFT_THINKING")),
@@ -1441,8 +1486,10 @@ await test("invalid, failed, interrupted and truncated drafts warn without expos
 			"Plan draft request reached the output limit.",
 		],
 	] as const;
-	for (const [response, warning] of cases) {
-		await f.plan(response);
+	for (const [response, warning, retry] of cases) {
+		const before = f.primary.state.callCount;
+		await f.plan(response, ...(retry ? [response] : []));
+		assert.equal(f.primary.state.callCount - before, retry ? 2 : 1);
 		assert.equal(f.notifications.at(-1), `${warning} No plan was published.`);
 	}
 	const failures = f.session.sessionManager
@@ -1533,7 +1580,11 @@ await test("failed advisor or invalid revision leaves nothing to execute or repl
 	await f.plan(submit());
 	assert.match(f.notifications.at(-1) ?? "", /Advisor unavailable/);
 	f.advisor.setResponses([approve(concern)]);
-	await f.plan(submit(), reply("INVALID_PRIVATE_REVISION"));
+	await f.plan(
+		submit(),
+		reply("INVALID_PRIVATE_REVISION"),
+		reply("INVALID_PRIVATE_REVISION"),
+	);
 	assert.equal(
 		f.notifications.at(-1),
 		"No valid revision after advisor feedback. Expected a plan_submit call. No plan was published.",
@@ -2016,6 +2067,12 @@ await test(
 			});
 		const { stdout, stderr } = await run("print");
 		assert.equal(stdout.trim().replace(/\r\n/g, "\n"), processFinalPlan);
+		const recovered = await run("print-recover");
+		assert.equal(
+			recovered.stdout.trim().replace(/\r\n/g, "\n"),
+			processFinalPlan,
+		);
+		assert.equal(recovered.stderr.trim(), "");
 		assert.doesNotMatch(
 			stderr,
 			/Plan Advisor:|Reduce rollout or migration risk/,

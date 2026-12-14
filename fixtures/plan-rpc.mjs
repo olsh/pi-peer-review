@@ -46,9 +46,13 @@ if (mode === "print-draft-fail") {
 		}),
 	]);
 } else if (mode === "print-draft-invalid") {
-	primary.setResponses([fauxAssistantMessage("PRIVATE_RPC_INVALID_DRAFT")]);
+	const invalid = fauxAssistantMessage("PRIVATE_RPC_INVALID_DRAFT");
+	primary.setResponses([invalid, invalid]);
 } else {
 	primary.setResponses([
+		...(mode === "print-recover"
+			? [fauxAssistantMessage("PRIVATE_RPC_UNSUBMITTED_PLAN")]
+			: []),
 		draft,
 		(ctx) => {
 			const askedForRecap = getCurrentTools(ctx.messages).some(

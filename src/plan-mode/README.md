@@ -15,7 +15,7 @@ The recap is a terminal/RPC UI notification, not part of the plan, saved history
 
 Plan Mode adds no per-run request, context, evidence, or time budgets. Pi and the selected providers still enforce their own limits, and you can cancel a run at any time.
 
-The primary submits drafts and revisions as structured steps through `plan_submit`. This private output channel cannot execute tools or start work. Plan Mode validates the steps and generates the Markdown heading, numbering, and checklist itself. The primary model must support tool calls; a free-form Markdown reply is not treated as a plan.
+The primary submits drafts and revisions as structured steps through `plan_submit`. This private output channel cannot execute tools or start work. Plan Mode validates the steps and generates the Markdown heading, numbering, and checklist itself. The primary model must support tool calls; a free-form Markdown reply is not treated as a plan. If a completed reply contains only prose instead of a tool call, Plan Mode retries once per run with the existing context, no inspection tools, and an explicit submission instruction. It does not replay or publish the rejected prose. The existing limits on clarification still apply.
 
 An invalid-draft warning means Plan Mode did not accept the primary planner’s submission, not that the advisor rejected it. Plan Mode saves the failure reason as a `plan-failure` entry in Pi session history, without quoting the private reply or provider diagnostics. An invalid draft or an unsuccessful or cancelled review or revision never offers a plan for execution.
 

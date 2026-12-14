@@ -124,6 +124,7 @@ type Planning = {
 	// Each native form is persisted by Pi; its offset keeps private inspections in order.
 	forms: Map<string, number>;
 	pendingAsk?: string;
+	retriedProse?: boolean;
 	authorScope?: Inspection;
 	inspection?: Inspection;
 	history: AgentMessage[];
@@ -160,6 +161,19 @@ function userText({ content }: UserMessage) {
 		: content
 				.flatMap((part) => (part.type === "text" ? [part.text] : []))
 				.join("\n");
+}
+
+function isProseOnly(message: AssistantMessage) {
+	if (
+		message.stopReason !== "stop" ||
+		message.content.some((part) => part.type === "toolCall")
+	)
+		return false;
+	try {
+		return !!planningText(message);
+	} catch {
+		return false;
+	}
 }
 
 function todoText(
@@ -412,7 +426,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 				revising ? [] : declared.map(({ name }) => name),
 			);
 			verifyEvidence(inspection);
-			const tools: Tool[] = revising
+			let tools: Tool[] = revising
 				? []
 				: declared.filter(
 						({ name }) => name !== handoffTool && mayInspect(inspection, name),
@@ -424,7 +438,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 					.concat(revising ? [...inspection.tools.keys()] : []),
 			);
 			const ask = offeredClarifier(flow);
-			const askSchema = ask && declared.find(({ name }) => name === askTool);
+			let askSchema = ask && declared.find(({ name }) => name === askTool);
 			if (!revising)
 				flow.host.ui.setStatus(
 					clarificationStatus,
@@ -432,13 +446,6 @@ export function installPlanMode(pi: ExtensionAPI) {
 						? "Planning clarification limited: ask_user inactive or filtered"
 						: undefined,
 				);
-			const clarification = revising
-				? ""
-				: !askSchema
-					? "\n\nNo clarification form is available on this request. Submit the plan if feasible, identifying any assumptions or decisions to resolve before implementation."
-					: flow.forms.size === 1
-						? "\n\nOne focused follow-up is available, only if a missing answer prevents a useful plan."
-						: "";
 			const history = context.messages
 				.filter((message) => message.role !== "system")
 				.map((message) => {
@@ -459,42 +466,80 @@ export function installPlanMode(pi: ExtensionAPI) {
 				if (sources.length !== 1 || userText(sources[0]) !== refinement.text)
 					flow.refinement = undefined;
 			}
-			const input = [
-				{
-					role: "system" as const,
-					content: getCurrentSystemPrompt(context.messages) + clarification,
-					// This schema is an output channel, not an inspection capability.
-					toolsAdded: [
-						...tools,
-						...(askSchema ? [askSchema] : []),
-						planSubmissionTool(withDecisions),
-					],
-					timestamp: Date.now(),
-				},
-				...history,
-			];
-			const response = await within(
-				() =>
-					flow.host.modelRegistry
-						.streamSimple(
-							model,
-							{ messages: input },
-							{
-								reasoning: thinking === "off" ? undefined : thinking,
-								signal,
-								cacheRetention: "none",
-								onPayload: options?.onPayload,
-							},
-						)
-						.result(),
-				signal,
-			);
-			signal.throwIfAborted();
-			record(revising ? "plan-revision" : "plan-draft", response);
+			const submissionTool = planSubmissionTool(withDecisions);
+			const usageKind = revising ? "plan-revision" : "plan-draft";
+			const requestDraft = async (correction = "") => {
+				const clarification = revising
+					? ""
+					: !askSchema
+						? "\n\nNo clarification form is available on this request. Submit the plan if feasible, identifying any assumptions or decisions to resolve before implementation."
+						: flow.forms.size === 1
+							? "\n\nOne focused follow-up is available, only if a missing answer prevents a useful plan."
+							: "";
+				const input = [
+					{
+						role: "system" as const,
+						content:
+							getCurrentSystemPrompt(context.messages) +
+							clarification +
+							correction,
+						toolsAdded: [
+							...tools,
+							...(askSchema ? [askSchema] : []),
+							submissionTool,
+						],
+						timestamp: Date.now(),
+					},
+					...history,
+				];
+				const reply = await within(
+					() =>
+						flow.host.modelRegistry
+							.streamSimple(
+								model,
+								{ messages: input },
+								{
+									reasoning: thinking === "off" ? undefined : thinking,
+									signal,
+									cacheRetention: "none",
+									onPayload: options?.onPayload,
+								},
+							)
+							.result(),
+					signal,
+				);
+				signal.throwIfAborted();
+				record(correction ? `${usageKind}-format-retry` : usageKind, reply);
+				return reply;
+			};
+			let response = await requestDraft();
+			if (!flow.retriedProse && isProseOnly(response)) {
+				// Keep only the already filtered context. Never replay the rejected prose.
+				check(
+					planning === flow && isPrimary(flow.host.model) && bridgeAvailable(),
+					"Planning route changed",
+				);
+				verifyEvidence(inspection);
+				flow.retriedProse = true;
+				if (debugDrafts && !revising)
+					flow.rejectedText = rejectedDraftPreview(response);
+				tools = [];
+				if (
+					askSchema &&
+					JSON.stringify(offeredClarifier(flow)) !== JSON.stringify(ask)
+				)
+					askSchema = undefined;
+				response = await requestDraft(
+					`\n\nYour last reply was plain text and was not shown. Use the conversation, prior inspections, and any operator answers already provided. Do not inspect again or re-ask answered questions. Call ${submitPlan} once with the structured plan; do not write it as prose.${askSchema ? ` Only if a missing decision prevents a useful plan, call ${askTool} instead.` : ""}`,
+				);
+				if (!isPrimary(flow.host.model)) return fail("Primary model changed.");
+				verifyEvidence(inspection);
+			}
 			const invalid = (reason: string) => {
 				// The failure entry and warning contain only local validation diagnostics.
 				if (debugDrafts && !revising)
-					flow.rejectedText = rejectedDraftPreview(response);
+					flow.rejectedText =
+						rejectedDraftPreview(response) || flow.rejectedText;
 				const summary = revising
 					? "No valid revision after advisor feedback."
 					: "The planner returned an invalid plan draft.";
