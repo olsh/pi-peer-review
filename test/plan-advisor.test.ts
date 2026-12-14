@@ -150,6 +150,7 @@ async function setup(
 				name: "ask_user", label: "Ask User", description: "Clarify planning choices",
 				parameters: { type: "object", properties: { questions: { type: "array", items: { type: "object" } } }, required: ["questions"] },
 				async execute(id, { questions }) {
+					if (questions[0].id === "hold") await new Promise((resolve) => pi.events.emit("fixture:hold-clarifier", resolve));
 					const cancelled = questions[0].id === "dismiss";
 					return { content: [{ type: "text", text: cancelled ? "Dismissed" : questions[0].id + ": Operator answer" }], details: { cancelled } };
 				},
@@ -161,7 +162,7 @@ async function setup(
 		retry: { enabled: false },
 		packages: [
 			...(source === "standalone" ? [] : [root]),
-			...(withClarifier ? ["npm:@eko24ive/pi-ask"] : []),
+			...(withClarifier ? ["npm:@eko24ive/pi-ask@1.2.0"] : []),
 		],
 		extensions:
 			source === "upgrade" ? [join(legacySrc, "plan-mode", "index.ts")] : [],
@@ -173,6 +174,7 @@ async function setup(
 	const calls: { name: string; parent?: string; path: unknown }[] = [];
 	let extensionRuns = 0;
 	let onInspectionResult: ((name: string) => void | Promise<void>) | undefined;
+	let onClarifierHold: ((release: () => void) => void) | undefined;
 	let turn = stay;
 	let refinementText: string | undefined;
 	let setting = "Model:";
@@ -201,7 +203,9 @@ async function setup(
 		`export default function(pi) {
 		pi.on("context_with_system", ({messages}, ctx) => {
 			if (ctx.model?.provider !== "plan-author") return;
+			const hideAsk = messages.some((message) => message.role === "user" && JSON.stringify(message.content).includes("FILTER_ASK_TOOL"));
 			return { messages: structuredClone(messages).flatMap((message) => {
+				if (hideAsk && message.role === "system") return [{ ...message, toolsAdded: message.toolsAdded?.filter(({ name }) => name !== "ask_user") }];
 				if (message.role !== "user" && message.role !== "toolResult") return [message];
 				const replace = (text) => text.replaceAll("REDACTION_SENTINEL", "REDACTION_APPLIED").replaceAll("PRIVATE_APPEND_TARGET", "PRIVATE_APPEND_TARGET PRIMARY_ONLY_APPEND");
 				const filtered = { ...message, content: typeof message.content === "string" ? replace(message.content) : message.content.map((part) => part.type === "text" ? { ...part, text: replace(part.text) } : part) };
@@ -225,6 +229,10 @@ async function setup(
 		],
 		extensionFactories: [
 			(pi) => {
+				pi.events.on("fixture:hold-clarifier", (release) => {
+					if (typeof release === "function")
+						onClarifierHold?.(release as () => void);
+				});
 				pi.on("tool_call", (event) => {
 					if (denyBridge && event.toolName === handoffTool)
 						return { block: true, reason: "Bridge denied" };
@@ -409,6 +417,9 @@ async function setup(
 		},
 		onInspectionResult(fn: typeof onInspectionResult) {
 			onInspectionResult = fn;
+		},
+		onClarifierHold(fn: typeof onClarifierHold) {
+			onClarifierHold = fn;
 		},
 		async enable() {
 			await writeFile(
@@ -826,7 +837,7 @@ const form = (...ids: string[]) =>
 await test("Plan Mode uses native forms, then reviews the plan without doing the work", async (t) => {
 	const f = await setup(t, "standalone", undefined, "tui", true);
 	await f.enable();
-	await f.session.prompt("/plan");
+	await f.session.prompt("/plan Keep both migration paths if needed");
 	f.advisor.setResponses([
 		(ctx) => {
 			assert.ok(!names(ctx).includes("ask_user"));
@@ -844,7 +855,24 @@ await test("Plan Mode uses native forms, then reviews the plan without doing the
 			assert.ok(names(ctx).includes(submitPlan));
 			return useTool("read", { path: "AGENTS.md" });
 		},
-		() => form("scope", "defaults"),
+		() =>
+			useTool("ask_user", {
+				title: "Migration choices",
+				questions: [
+					{
+						id: "scope",
+						prompt: "Which paths should we keep?",
+						privateNotes: "FORM_PRIVATE_QUESTION_NOTES",
+						options: [
+							{
+								value: "one",
+								label: "One migration path",
+								privateNotes: "FORM_PRIVATE_OPTION_NOTES",
+							},
+						],
+					},
+				],
+			}),
 		(ctx) => {
 			assert.equal(ctx.messages.at(-1)?.role, "toolResult");
 			const inspection = ctx.messages.findIndex(
@@ -858,7 +886,12 @@ await test("Plan Mode uses native forms, then reviews the plan without doing the
 						(part) => part.type === "toolCall" && part.name === "ask_user",
 					),
 			);
-			assert.ok(inspection >= 0 && question > inspection);
+			const goal = ctx.messages.findIndex(
+				(message) =>
+					message.role === "user" &&
+					JSON.stringify(message.content).includes("Additional operator goal:"),
+			);
+			assert.ok(goal >= 0 && inspection > goal && question > inspection);
 			assert.match(
 				JSON.stringify(ctx.messages.at(-1)),
 				/scope: Operator answer/,
@@ -878,6 +911,11 @@ await test("Plan Mode uses native forms, then reviews the plan without doing the
 	assert.deepEqual(f.presentedPlans, [draft], f.notifications.join("\n"));
 	assert.equal(f.advisor.state.callCount, 1);
 	assert.equal(f.menus, 1);
+	assert.doesNotMatch(
+		JSON.stringify([f.publicEvents, f.session.sessionManager.getBranch()]),
+		/FORM_PRIVATE_|privateNotes/,
+	);
+	assert.equal(f.status.get("plan-clarification"), undefined);
 	assert.deepEqual(
 		f.calls
 			.filter(({ name }) => name === "ask_user")
@@ -914,6 +952,82 @@ await test("dismissing a clarification stops planning without proposing a plan",
 	assert.equal(f.primary.state.callCount, 1);
 	assert.match(f.notifications.at(-1) ?? "", /Planning cancelled/);
 	assert.equal(f.menus, 0);
+});
+
+await test(
+	"toggling Plan Mode off during a native form prevents public continuation",
+	{ timeout: 8_000 },
+	async (t) => {
+		const f = await setup(t, "standalone", undefined, "tui", true);
+		await f.session.prompt("/plan");
+		const hold = new Promise<() => void>((resolve) =>
+			f.onClarifierHold(resolve),
+		);
+		const run = f.plan(form("hold"), reply("UNRESTRICTED_FOLLOWUP"));
+		const release = await hold;
+		try {
+			await f.session.prompt("/plan");
+		} finally {
+			release();
+		}
+		await run;
+		assert.equal(f.primary.state.callCount, 1);
+		assert.equal(f.menus, 0);
+		assert.doesNotMatch(f.publicEvents.join("\n"), /UNRESTRICTED_FOLLOWUP/);
+	},
+);
+
+await test("invalid clarification arguments never enter the public transcript", async (t) => {
+	const f = await setup(t, "standalone", undefined, "tui", true);
+	await f.session.prompt("/plan");
+	await f.plan(
+		useTool("ask_user", {
+			questions: [
+				{
+					id: "scope",
+					prompt: { internal: "FORM_PRIVATE_INVALID_PROMPT" },
+					options: [],
+				},
+			],
+		}),
+	);
+	assert.match(
+		f.notifications.at(-1) ?? "",
+		/Expected a valid clarification form/,
+	);
+	assert.ok(!f.calls.some(({ name }) => name === "ask_user"));
+	assert.doesNotMatch(
+		JSON.stringify([f.publicEvents, f.session.sessionManager.getBranch()]),
+		/FORM_PRIVATE_INVALID_PROMPT/,
+	);
+});
+
+await test("terminal status exposes an inactive or request-filtered clarifier", async (t) => {
+	const f = await setup(t, "standalone", undefined, "tui", true);
+	await f.session.prompt("/plan");
+	const active = f.session.getActiveToolNames();
+	assert.ok(active.includes("ask_user"));
+	f.session.setActiveToolsByName(active.filter((name) => name !== "ask_user"));
+	const withoutAsk = (ctx: TranscriptContext) => {
+		assert.ok(!names(ctx).includes("ask_user"));
+		return submit();
+	};
+	await f.plan(withoutAsk);
+	assert.match(
+		f.status.get("plan-clarification") ?? "",
+		/ask_user inactive or filtered/,
+	);
+	f.session.setActiveToolsByName(active);
+	f.primary.setResponses([withoutAsk]);
+	await f.session.prompt("Plan the migration FILTER_ASK_TOOL");
+	await f.session.waitForIdle();
+	assert.match(
+		f.status.get("plan-clarification") ?? "",
+		/ask_user inactive or filtered/,
+	);
+	assert.equal(f.menus, 2);
+	await f.session.prompt("/plan");
+	assert.equal(f.status.get("plan-clarification"), undefined);
 });
 
 await test("a non-TUI request drafts without exposing the installed TUI clarifier", async (t) => {

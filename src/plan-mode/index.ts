@@ -28,6 +28,7 @@ import {
 	type AdvisorDecision,
 } from "./advisor-revision.ts";
 import { advisorSettings, consultAdvisor, loadAdvisor } from "./advisor.ts";
+import { clarificationResult, publicClarification } from "./clarification.ts";
 import {
 	dispatchModel,
 	dispatchPrefix,
@@ -271,6 +272,8 @@ export function installPlanMode(pi: ExtensionAPI) {
 
 	function clearPlanning() {
 		generation++;
+		// A native form can continue the host run even when the private flow is gone.
+		if (planning?.pendingAsk) planning.host.abort();
 		planning?.cancel.abort();
 		planning = undefined;
 		goal = undefined;
@@ -296,15 +299,14 @@ export function installPlanMode(pi: ExtensionAPI) {
 			"An inspection tool was disabled or changed",
 		);
 	};
-	const clarifier = (flow: Planning) => {
-		if (
-			flow.host.mode !== "tui" ||
-			flow.concerns ||
-			!pi.getActiveTools().includes(askTool)
-		)
-			return;
-		return pi.getAllTools().find(isPlanClarifier);
-	};
+	const clarificationStatus = "plan-clarification";
+	const canOfferClarification = (flow: Planning) =>
+		flow.host.mode === "tui" && !flow.concerns && flow.forms.size < 2;
+	const installedClarifier = () => pi.getAllTools().find(isPlanClarifier);
+	const activeClarifier = () =>
+		pi.getActiveTools().includes(askTool) ? installedClarifier() : undefined;
+	const offeredClarifier = (flow: Planning) =>
+		canOfferClarification(flow) ? activeClarifier() : undefined;
 	const bridgeAvailable = () =>
 		handoffAvailability(pi.getAllTools(), pi.getActiveTools()) === "available";
 	const mayInspect = (scope: Inspection, name: string) =>
@@ -421,8 +423,15 @@ export function installPlanMode(pi: ExtensionAPI) {
 					.map(({ name }) => name)
 					.concat(revising ? [...inspection.tools.keys()] : []),
 			);
-			const ask = flow.forms.size < 2 ? clarifier(flow) : undefined;
+			const ask = offeredClarifier(flow);
 			const askSchema = ask && declared.find(({ name }) => name === askTool);
+			if (!revising)
+				flow.host.ui.setStatus(
+					clarificationStatus,
+					canOfferClarification(flow) && !askSchema && installedClarifier()
+						? "Planning clarification limited: ask_user inactive or filtered"
+						: undefined,
+				);
 			const clarification = revising
 				? ""
 				: !askSchema
@@ -512,16 +521,14 @@ export function installPlanMode(pi: ExtensionAPI) {
 							"Clarification is unavailable; submit a plan with explicit assumptions if feasible.",
 						);
 					const limit = flow.forms.size === 0 ? 3 : 1;
-					const { title, questions } = clarification.arguments;
-					if (
-						calls.length !== 1 ||
-						clarification.argumentsError !== undefined ||
-						!Array.isArray(questions) ||
-						questions.length < 1 ||
-						questions.length > limit
-					)
+					if (calls.length !== 1 || clarification.argumentsError !== undefined)
 						return invalid(
-							`Expected one clarification call with up to ${limit} ${limit === 1 ? "question" : "questions"} and no other calls.`,
+							"Expected one clarification call with valid arguments and no other calls.",
+						);
+					const form = publicClarification(clarification.arguments, limit);
+					if (!form)
+						return invalid(
+							`Expected a valid clarification form with up to ${limit} ${limit === 1 ? "question" : "questions"}.`,
 						);
 					flow.forms.set(bridgeId, flow.history.length);
 					flow.bridgeId = bridgeId;
@@ -531,10 +538,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 							type: "toolCall",
 							id: bridgeId,
 							name: askTool,
-							arguments: {
-								...(title === undefined ? {} : { title }),
-								questions,
-							},
+							arguments: form,
 						},
 					};
 				}
@@ -838,7 +842,10 @@ export function installPlanMode(pi: ExtensionAPI) {
 	function updateStatus(ctx: ExtensionContext) {
 		const { theme } = ctx.ui;
 		const tracking = executionMode && todoItems.length > 0;
-		if (!planModeEnabled) ctx.ui.setStatus("plan-inspection", undefined);
+		if (!planModeEnabled) {
+			ctx.ui.setStatus("plan-inspection", undefined);
+			ctx.ui.setStatus(clarificationStatus, undefined);
+		}
 		ctx.ui.setStatus(
 			"plan-mode",
 			tracking
@@ -1059,12 +1066,14 @@ export function installPlanMode(pi: ExtensionAPI) {
 					messages[index] = marked;
 				}
 			}
-			if (goal && !planning.concerns)
-				messages.push({
-					role: "user",
-					content: `Additional operator goal: ${goal}`,
-					timestamp: Date.now(),
-				});
+			let originalGoal: UserMessage | undefined =
+				goal && !planning.concerns
+					? {
+							role: "user",
+							content: `Additional operator goal: ${goal}`,
+							timestamp: Date.now(),
+						}
+					: undefined;
 			const { forms, history } = planning;
 			// Native forms are already in the session; interleave private reads made before each form.
 			let previous = 0;
@@ -1075,10 +1084,13 @@ export function installPlanMode(pi: ExtensionAPI) {
 					call?.type === "toolCall" ? forms.get(call.id) : undefined;
 				if (offset === undefined) continue;
 				const reads = history.slice(previous, offset);
+				if (originalGoal) reads.unshift(originalGoal);
 				messages.splice(i, 0, ...reads);
 				i += reads.length;
 				previous = offset;
+				originalGoal = undefined;
 			}
+			if (originalGoal) messages.push(originalGoal);
 			messages.push(...history.slice(previous));
 			if (planning.concerns)
 				messages.push({
@@ -1115,13 +1127,8 @@ export function installPlanMode(pi: ExtensionAPI) {
 				? inspectionCatalog()
 				: undefined;
 		const hasBridge = dispatching && bridgeAvailable();
-		const canAsk = !!(
-			dispatching &&
-			flow &&
-			!flow.result &&
-			flow.forms.size < 2 &&
-			clarifier(flow)
-		);
+		const canAsk =
+			dispatching && flow && !flow.result && offeredClarifier(flow);
 		const instructions = flow?.concerns
 			? `${recapEnabled(flow) ? reviseWithRecap : reviseWithoutRecap}\n\n${submissionInstructions}`
 			: drafting;
@@ -1166,7 +1173,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 			!flow.turn.aborted &&
 			flow.bridgeId === toolCallId &&
 			!flow.callId &&
-			JSON.stringify(clarifier(flow)) === flow.pendingAsk
+			JSON.stringify(activeClarifier()) === flow.pendingAsk
 		) {
 			flow.callId = toolCallId;
 			return;
@@ -1372,22 +1379,13 @@ export function installPlanMode(pi: ExtensionAPI) {
 			);
 			const ran = flow.callId === flow.bridgeId && result && !result.isError;
 			const asking = flow.pendingAsk !== undefined;
-			const details = result?.details;
-			const form =
-				asking &&
-				details &&
-				typeof details === "object" &&
-				"cancelled" in details &&
-				typeof details.cancelled === "boolean"
-					? details
-					: undefined;
-			const invalidForm = asking && (!form || ("error" in form && form.error));
+			const form = asking ? clarificationResult(result?.details) : undefined;
 			flow.routed = false;
 			flow.callId = flow.bridgeId = flow.pendingAsk = undefined;
 			if (!flow.turn.aborted) {
-				if (ran && form?.cancelled === true && !invalidForm) {
+				if (ran && form === "cancelled") {
 					ctx.abort();
-				} else if (!ran || !isPrimary(ctx.model) || invalidForm) {
+				} else if (!ran || !isPrimary(ctx.model) || form === "invalid") {
 					flow.result = {
 						error: !isPrimary(ctx.model)
 							? "Primary model changed. No plan was published."
@@ -1501,6 +1499,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 
 	function restoreState(ctx: ExtensionContext, forcePlan = false) {
 		clearPlanning();
+		ctx.ui.setStatus(clarificationStatus, undefined);
 		debugDrafts = false;
 		lastRejectedDraft = undefined;
 		previewDone.clear();

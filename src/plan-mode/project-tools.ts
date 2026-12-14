@@ -49,7 +49,8 @@ export function isPlanClarifier(tool: ToolInfo) {
 		tool.exposure === "direct" &&
 		!tool.reachesTools &&
 		tool.sourceInfo.origin === "package" &&
-		tool.sourceInfo.source === "npm:@eko24ive/pi-ask"
+		// Pi retains the version/range suffix in package source metadata.
+		/^npm:@eko24ive\/pi-ask(?:@[^@\r\n]+)?$/u.test(tool.sourceInfo.source)
 	);
 }
 
