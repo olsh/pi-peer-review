@@ -89,9 +89,9 @@ For a plan: ${submissionInstructions}
 If you cannot proceed without an answer from the user, instead return just one short paragraph starting with Question: and ending in a question mark.`;
 const startDiscussion = `The user wants to brainstorm first. Discuss the relevant options and trade-offs without treating suggestions as decisions. Ask focused questions about what is still undecided and would change the plan. Reply in normal Markdown without a special prefix. Do not draft or submit a plan on this turn.`;
 const continueDiscussion = `Continue the planning discussion. Treat previous planner suggestions as options, not user decisions. If important choices are still open, discuss the trade-offs and ask focused questions in normal Markdown without a special prefix. When the user's answers give you enough to propose a plan, submit it for approval without waiting for another request. ${submissionInstructions}`;
-// Recognize an explicit request, not a mention such as "implement the brainstorm command".
+// Recognize an explicit request; a period inside a filename isn't a sentence ending.
 const requestsBrainstorm =
-	/(?:^|\n|[.!?][ \t]+)[ \t]*(?:(?:let['’]s|please|can we|could we)[ \t]+)?brainstorm(?=[ \t.!?\n]|$)/iu;
+	/(?:^|[\r\n]|[.!?][ \t]+)[ \t]*(?:(?:let['’]s|please|can we|could we)[ \t]+)?brainstorm(?=$|[ \t\r\n,:;!?]|\.+(?=$|[ \t\r\n]))/iu;
 const questionType = "plan-question";
 const discussionType = "plan-discussion";
 const failureType = "plan-failure";
@@ -1488,8 +1488,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 				? (entry.data as PlanModeState | undefined)
 				: undefined;
 		planModeEnabled = forcePlan || state?.enabled === true;
-		discussing =
-			planModeEnabled && state?.enabled === true && state.discussing === true;
+		discussing = state?.enabled === true && state.discussing === true;
 		executionMode = !planModeEnabled && state?.executing === true;
 		todoItems =
 			forcePlan && !state?.enabled

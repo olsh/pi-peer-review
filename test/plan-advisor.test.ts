@@ -904,12 +904,43 @@ await test("an opening brainstorm cannot submit a plan even if the provider emit
 	const f = await setup(t);
 	await f.enable();
 	await f.session.prompt("/plan");
-	f.primary.setResponses([submit()]);
-	await f.session.prompt("Can we brainstorm options first?");
-	await f.session.waitForIdle();
-	assert.match(f.notifications.at(-1) ?? "", /Plan submission is unavailable/);
+	for (const prompt of [
+		"Can we brainstorm options first?",
+		"Let's brainstorm: which approach is better?",
+		"Let's brainstorm\r\nHere are the constraints.",
+	]) {
+		f.primary.setResponses([
+			(ctx) => {
+				assert.ok(!names(ctx).includes(submitPlan), prompt);
+				return submit();
+			},
+		]);
+		await f.session.prompt(prompt);
+		await f.session.waitForIdle();
+		assert.match(
+			f.notifications.at(-1) ?? "",
+			/Plan submission is unavailable/,
+			prompt,
+		);
+	}
 	assert.equal(f.advisor.state.callCount, 0);
 	assert.equal(f.menus, 0);
+});
+
+await test("a filename named brainstorm does not turn a plan request into discussion", async (t) => {
+	const f = await setup(t);
+	await f.session.prompt("/plan");
+	f.primary.setResponses([
+		(ctx) => {
+			assert.ok(names(ctx).includes(submitPlan));
+			return submit();
+		},
+	]);
+	await f.session.prompt(
+		"brainstorm.md describes the existing approach.\n\nPlan the migration.",
+	);
+	await f.session.waitForIdle();
+	assert.deepEqual(f.presentedPlans, [draft], f.notifications.join("\n"));
 });
 
 await test("refining uses only the preceding clean plan and the refinement; no second checklist", async (t) => {
