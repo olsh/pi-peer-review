@@ -967,6 +967,30 @@ await test("a prose draft after a native answer is retried privately with no ins
 	);
 });
 
+await test("format recovery shows when ask_user was disabled during the initial draft", async (t) => {
+	const f = await setup(t, "standalone", undefined, "tui", true);
+	await f.session.prompt("/plan");
+	await f.plan(
+		(ctx) => {
+			assert.ok(names(ctx).includes("ask_user"));
+			f.session.setActiveToolsByName(
+				f.session.getActiveToolNames().filter((name) => name !== "ask_user"),
+			);
+			return reply("Unsubmitted plan draft.");
+		},
+		(ctx) => {
+			assert.deepEqual(names(ctx), [submitPlan]);
+			assert.match(
+				f.status.get("plan-clarification") ?? "",
+				/ask_user inactive or filtered/,
+			);
+			return submit();
+		},
+	);
+	assert.deepEqual(f.presentedPlans, [draft], f.notifications.join("\n"));
+	assert.equal(f.primary.state.callCount, 2);
+});
+
 await test("a third clarification cannot open another form or publish a draft", async (t) => {
 	const f = await setup(t, "standalone", undefined, "tui", true);
 	await f.session.prompt("/plan");
@@ -1565,6 +1589,44 @@ await test("plan debug only previews opt-in rejected draft text in local memory"
 	);
 	assert.equal(f.menus, 0);
 });
+
+await test(
+	"disabling plan debug clears rejected prose even during a pending retry",
+	{ timeout: 8_000 },
+	async (t) => {
+		const f = await setup(t, "standalone", undefined, "tui");
+		await f.session.prompt("/plan");
+		await f.session.prompt("/plan-debug on");
+		let retryStarted = () => {};
+		const started = new Promise<void>((resolve) => {
+			retryStarted = resolve;
+		});
+		let release = () => {};
+		const wait = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const run = f.plan(reply("PRIVATE_CLEARED_IN_FLIGHT"), async () => {
+			retryStarted();
+			await wait;
+			return reply(fauxThinking("No visible retry text"));
+		});
+		try {
+			await started;
+			await f.session.prompt("/plan-debug off");
+			await f.session.prompt("/plan-debug on");
+		} finally {
+			release();
+		}
+		await run;
+		assert.match(f.notifications.at(-1) ?? "", /no visible text/);
+		await f.session.prompt("/plan-debug");
+		assert.equal(f.previews.length, 0);
+		assert.match(
+			f.notifications.at(-1) ?? "",
+			/No rejected draft text to preview/,
+		);
+	},
+);
 
 await test("plan debug preview cannot be enabled through RPC", async (t) => {
 	const f = await setup(t);

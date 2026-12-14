@@ -163,17 +163,20 @@ function userText({ content }: UserMessage) {
 				.join("\n");
 }
 
-function isProseOnly(message: AssistantMessage) {
-	if (
-		message.stopReason !== "stop" ||
-		message.content.some((part) => part.type === "toolCall")
-	)
-		return false;
+function visibleReplyProblem(message: AssistantMessage) {
 	try {
-		return !!planningText(message);
+		if (!planningText(message)) return "The reply contained no visible text.";
 	} catch {
-		return false;
+		return "The reply contained unsupported control characters.";
 	}
+}
+
+function isProseOnly(message: AssistantMessage) {
+	return (
+		message.stopReason === "stop" &&
+		!message.content.some((part) => part.type === "toolCall") &&
+		!visibleReplyProblem(message)
+	);
 }
 
 function todoText(
@@ -314,6 +317,8 @@ export function installPlanMode(pi: ExtensionAPI) {
 		);
 	};
 	const clarificationStatus = "plan-clarification";
+	const clarificationLimited =
+		"Planning clarification limited: ask_user inactive or filtered";
 	const canOfferClarification = (flow: Planning) =>
 		flow.host.mode === "tui" && !flow.concerns && flow.forms.size < 2;
 	const installedClarifier = () => pi.getAllTools().find(isPlanClarifier);
@@ -443,7 +448,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 				flow.host.ui.setStatus(
 					clarificationStatus,
 					canOfferClarification(flow) && !askSchema && installedClarifier()
-						? "Planning clarification limited: ask_user inactive or filtered"
+						? clarificationLimited
 						: undefined,
 				);
 			const history = context.messages
@@ -467,6 +472,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 					flow.refinement = undefined;
 			}
 			const submissionTool = planSubmissionTool(withDecisions);
+			const systemPrompt = getCurrentSystemPrompt(context.messages);
 			const usageKind = revising ? "plan-revision" : "plan-draft";
 			const requestDraft = async (correction = "") => {
 				const clarification = revising
@@ -479,10 +485,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 				const input = [
 					{
 						role: "system" as const,
-						content:
-							getCurrentSystemPrompt(context.messages) +
-							clarification +
-							correction,
+						content: systemPrompt + clarification + correction,
 						toolsAdded: [
 							...tools,
 							...(askSchema ? [askSchema] : []),
@@ -527,8 +530,10 @@ export function installPlanMode(pi: ExtensionAPI) {
 				if (
 					askSchema &&
 					JSON.stringify(offeredClarifier(flow)) !== JSON.stringify(ask)
-				)
+				) {
 					askSchema = undefined;
+					flow.host.ui.setStatus(clarificationStatus, clarificationLimited);
+				}
 				response = await requestDraft(
 					`\n\nYour last reply was plain text and was not shown. Use the conversation, prior inspections, and any operator answers already provided. Do not inspect again or re-ask answered questions. Call ${submitPlan} once with the structured plan; do not write it as prose.${askSchema ? ` Only if a missing decision prevents a useful plan, call ${askTool} instead.` : ""}`,
 				);
@@ -632,12 +637,8 @@ export function installPlanMode(pi: ExtensionAPI) {
 			}
 			if (response.stopReason !== "stop")
 				return invalid("The provider reported tool use without a tool call.");
-			try {
-				if (!planningText(response))
-					return invalid("The reply contained no visible text.");
-			} catch {
-				return invalid("The reply contained unsupported control characters.");
-			}
+			const problem = visibleReplyProblem(response);
+			if (problem) return invalid(problem);
 			return invalid(
 				`Expected a ${submitPlan} call${askSchema ? ` or a clarification via ${askTool}` : ""}.`,
 			);
@@ -971,7 +972,10 @@ export function installPlanMode(pi: ExtensionAPI) {
 				case "on":
 				case "off":
 					debugDrafts = action === "on";
-					if (!debugDrafts) lastRejectedDraft = undefined;
+					if (!debugDrafts) {
+						lastRejectedDraft = undefined;
+						if (planning) planning.rejectedText = undefined;
+					}
 					ctx.ui.notify(
 						debugDrafts
 							? "Plan debug enabled. Rejected draft text may contain sensitive content; it stays in memory."
