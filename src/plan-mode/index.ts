@@ -83,10 +83,15 @@ Use the exact step number and keep the comment delimiters. Do not put the marker
 const submissionInstructions = `When the plan is complete, call ${submitPlan} once with all steps in order. Do not combine the submission with inspection calls. Write short action titles and add detail only where useful. Plan Mode renders and numbers the plan. Keep raw diagnostic output and private context out of the submission.`;
 const discussionPrefix = "Discussion:";
 const discussionLabel = "Planner discussion — suggestions, not user decisions";
-const drafting = `You are in Plan Mode. Use the conversation and available tools to respond to the latest user request. Use Bash only to inspect the workspace. Do not make changes or execute the plan. If plan_batch is available, use {} to list inspection tools. If you cannot verify something, note your assumption.
-If the user wants to brainstorm, compare approaches, or discuss the problem rather than draft a plan now, return a user-facing Markdown reply starting with ${discussionPrefix} instead of calling ${submitPlan}. Give options and trade-offs without treating anything as decided. Keep private reasoning and raw inspection output out of the reply.
+const drafting = `You are in Plan Mode. Use the conversation and available tools to respond to the latest user request. Use Bash only to inspect the workspace. Do not make changes or execute the plan. If plan_batch is available, use {} to list inspection tools. If you cannot verify something, note your assumption. Keep private reasoning and raw inspection output out of the reply.`;
+const draftOrDiscuss = `If the user wants to compare approaches or discuss the problem before drafting, return a user-facing Markdown reply starting with ${discussionPrefix} instead of calling ${submitPlan}. Lay out options and trade-offs and ask focused questions about decisions that would change the plan.
 For a plan: ${submissionInstructions}
 If you cannot proceed without an answer from the user, instead return just one short paragraph starting with Question: and ending in a question mark.`;
+const startDiscussion = `The user wants to brainstorm first. Discuss the relevant options and trade-offs without treating suggestions as decisions. Ask focused questions about what is still undecided and would change the plan. Reply in normal Markdown without a special prefix. Do not draft or submit a plan on this turn.`;
+const continueDiscussion = `Continue the planning discussion. Treat previous planner suggestions as options, not user decisions. If important choices are still open, discuss the trade-offs and ask focused questions in normal Markdown without a special prefix. When the user's answers give you enough to propose a plan, submit it for approval without waiting for another request. ${submissionInstructions}`;
+// Recognize an explicit request, not a mention such as "implement the brainstorm command".
+const requestsBrainstorm =
+	/(?:^|\n|[.!?][ \t]+)[ \t]*(?:(?:let['’]s|please|can we|could we)[ \t]+)?brainstorm(?=[ \t.!?\n]|$)/iu;
 const questionType = "plan-question";
 const discussionType = "plan-discussion";
 const failureType = "plan-failure";
@@ -122,6 +127,7 @@ type Planning = {
 	root?: string;
 	refinement?: { text: string; timestamp: number; token: string };
 	print: boolean;
+	discussion?: "start" | "continue";
 	routed: boolean;
 	authorScope?: Inspection;
 	inspection?: Inspection;
@@ -151,6 +157,7 @@ interface PlanModeState {
 	enabled: boolean;
 	todos?: TodoItem[];
 	executing?: boolean;
+	discussing?: boolean;
 	goal?: string;
 }
 
@@ -194,6 +201,7 @@ export function registerPlanFlag(pi: ExtensionAPI) {
 export function installPlanMode(pi: ExtensionAPI) {
 	let planModeEnabled = false;
 	let executionMode = false;
+	let discussing = false;
 	let todoItems: TodoItem[] = [];
 	let previewDone = new Set<number>();
 	let progressStream: CompletionScanner | undefined;
@@ -283,6 +291,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 		generation++;
 		planning?.cancel.abort();
 		planning = undefined;
+		discussing = false;
 		goal = undefined;
 		pendingRefinement = undefined;
 		resources = undefined;
@@ -450,12 +459,15 @@ export function installPlanMode(pi: ExtensionAPI) {
 				if (sources.length !== 1 || userText(sources[0]) !== refinement.text)
 					flow.refinement = undefined;
 			}
+			const canSubmit = revising || flow.discussion !== "start";
 			const input = [
 				{
 					role: "system" as const,
 					content: getCurrentSystemPrompt(context.messages),
 					// This schema is an output channel, not an inspection capability.
-					toolsAdded: [...tools, planSubmissionTool(withDecisions)],
+					toolsAdded: canSubmit
+						? [...tools, planSubmissionTool(withDecisions)]
+						: tools,
 					timestamp: Date.now(),
 				},
 				...history,
@@ -503,6 +515,10 @@ export function installPlanMode(pi: ExtensionAPI) {
 					return invalid("The reply did not complete its tool calls.");
 				const submission = calls.find(({ name }) => name === submitPlan);
 				if (submission) {
+					if (!canSubmit)
+						return invalid(
+							"Plan submission is unavailable on the opening brainstorm turn.",
+						);
 					if (calls.length !== 1)
 						return invalid(
 							"Submit the plan in a single call without other tool calls.",
@@ -554,8 +570,11 @@ export function installPlanMode(pi: ExtensionAPI) {
 				return invalid("The reply contained unsupported control characters.");
 			}
 			if (!raw) return invalid("The reply contained no visible text.");
-			if (raw.startsWith(discussionPrefix)) {
-				const text = raw.slice(discussionPrefix.length).trim();
+			const taggedDiscussion = raw.startsWith(discussionPrefix);
+			if (flow.discussion || taggedDiscussion) {
+				const text = taggedDiscussion
+					? raw.slice(discussionPrefix.length).trim()
+					: raw;
 				if (!text) return invalid("The discussion contained no text.");
 				flow.result = { reply: { customType: discussionType, text } };
 				return localResult(flow);
@@ -850,6 +869,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 		const state: PlanModeState = {
 			enabled: planModeEnabled,
 			executing: executionMode,
+			discussing: discussing || undefined,
 			todos: todoItems.map((item) => ({ ...item })),
 			goal,
 		};
@@ -1076,9 +1096,15 @@ export function installPlanMode(pi: ExtensionAPI) {
 				? inspectionCatalog(true)
 				: undefined;
 		const hasBridge = dispatching && bridgeAvailable();
+		const draftInstructions =
+			flow?.discussion === "start"
+				? startDiscussion
+				: flow?.discussion === "continue"
+					? continueDiscussion
+					: draftOrDiscuss;
 		const instructions = flow?.concerns
 			? `${recapEnabled(flow) ? reviseWithRecap : reviseWithoutRecap}\n\n${submissionInstructions}`
-			: drafting;
+			: `${drafting}\n\n${draftInstructions}`;
 		const messages = event.messages.map((message, i) =>
 			message.role === "system"
 				? {
@@ -1237,6 +1263,11 @@ export function installPlanMode(pi: ExtensionAPI) {
 				? AbortSignal.any([cancel.signal, ctx.signal])
 				: cancel.signal,
 			refinement,
+			discussion: requestsBrainstorm.test(text)
+				? "start"
+				: discussing
+					? "continue"
+					: undefined,
 			routed: false,
 			history: [],
 			print: ctx.mode === "print",
@@ -1386,8 +1417,12 @@ export function installPlanMode(pi: ExtensionAPI) {
 			return;
 		}
 		if ("reply" in result) {
-			if (flow.print) return;
 			const { customType, text } = result.reply;
+			if (customType === discussionType && !discussing) {
+				discussing = true;
+				persistState();
+			}
+			if (flow.print) return;
 			// Pi replays custom messages as user-role content, including in summaries.
 			const content =
 				customType === discussionType
@@ -1401,6 +1436,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 		}
 		const { plan, status, advisorDecisions } = result;
 		const published = generation;
+		discussing = false;
 		todoItems = plan.steps;
 		persistState();
 		if (!flow.print)
@@ -1452,6 +1488,8 @@ export function installPlanMode(pi: ExtensionAPI) {
 				? (entry.data as PlanModeState | undefined)
 				: undefined;
 		planModeEnabled = forcePlan || state?.enabled === true;
+		discussing =
+			planModeEnabled && state?.enabled === true && state.discussing === true;
 		executionMode = !planModeEnabled && state?.executing === true;
 		todoItems =
 			forcePlan && !state?.enabled

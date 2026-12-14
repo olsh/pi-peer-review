@@ -807,18 +807,16 @@ await test("brainstorming can inspect and publish a discussion before a later re
 	await f.enable();
 	await f.session.prompt("/plan");
 	const discussion =
-		"A keyword baseline is easy to audit.\n\nA classifier handles paraphrases better.";
+		"A keyword baseline is easy to audit.\n\nA classifier handles paraphrases better. Which filtering errors matter most?";
 	const attributedDiscussion = `**Planner discussion — suggestions, not user decisions**\n\n${discussion}`;
 	f.primary.setResponses([
 		(ctx) => {
 			assert.match(
 				getCurrentSystemPrompt(ctx.messages),
-				/brainstorm[\s\S]*Discussion:/,
+				/brainstorm first[\s\S]*Ask focused questions/,
 			);
-			assert.match(
-				JSON.stringify(ctx.messages.at(-1)),
-				/brainstorm media filters/,
-			);
+			assert.ok(!names(ctx).includes(submitPlan));
+			assert.match(JSON.stringify(ctx.messages.at(-1)), /Let.s brainstorm/);
 			return reply(
 				[
 					fauxText("PRIVATE_INSPECTION_PREAMBLE"),
@@ -829,13 +827,16 @@ await test("brainstorming can inspect and publish a discussion before a later re
 		},
 		(ctx) => {
 			assert.equal(ctx.messages.at(-1)?.role, "toolResult");
+			assert.ok(!names(ctx).includes(submitPlan));
 			return reply([
 				fauxThinking("PRIVATE_BRAINSTORM_THINKING"),
-				fauxText(`Discussion:\n\n${discussion}`),
+				fauxText(discussion),
 			]);
 		},
 	]);
-	await f.session.prompt("Let's brainstorm media filters.");
+	await f.session.prompt(
+		"I'd like to filter out low-value stories. A small classifier is one option.\n\nLet’s brainstorm.",
+	);
 	await f.session.waitForIdle();
 	assert.equal(f.primary.state.callCount, 2, f.notifications.join("\n"));
 	assert.equal(f.advisor.state.callCount, 0);
@@ -851,23 +852,64 @@ await test("brainstorming can inspect and publish a discussion before a later re
 	);
 	assert.match(f.status.get("plan-mode") ?? "", /plan/);
 	await f.resume();
+	const followup = "Should filtering be enabled by default or opt-in?";
+	f.primary.setResponses([
+		(ctx) => {
+			assert.match(
+				getCurrentSystemPrompt(ctx.messages),
+				/choices are still open[\s\S]*enough to propose a plan/,
+			);
+			assert.ok(names(ctx).includes(submitPlan));
+			const messages = ctx.messages.filter((message) =>
+				JSON.stringify(message.content).includes(
+					"A keyword baseline is easy to audit.",
+				),
+			);
+			assert.equal(messages.length, 1);
+			const [previous] = messages;
+			assert.ok(previous.role === "user");
+			assert.deepEqual(previous.content, [
+				{ type: "text", text: attributedDiscussion },
+			]);
+			return reply(followup);
+		},
+	]);
+	await f.session.prompt(
+		"Missing useful news is worse than letting some low-value stories through.",
+	);
+	await f.session.waitForIdle();
+	assert.equal(f.advisor.state.callCount, 0);
+	assert.equal(f.menus, 0);
+	assert.match(
+		JSON.stringify(f.session.sessionManager.getBranch().at(-1)),
+		/enabled by default or opt-in/,
+	);
 	f.advisor.setResponses([approve()]);
-	await f.plan((ctx) => {
-		const messages = ctx.messages.filter((message) =>
-			JSON.stringify(message.content).includes(
-				"A keyword baseline is easy to audit.",
-			),
-		);
-		assert.equal(messages.length, 1);
-		const [previous] = messages;
-		assert.ok(previous.role === "user");
-		assert.deepEqual(previous.content, [
-			{ type: "text", text: attributedDiscussion },
-		]);
-		return submit();
-	});
+	f.primary.setResponses([
+		(ctx) => {
+			assert.match(JSON.stringify(ctx.messages.at(-1)), /Opt-in only/);
+			return submit();
+		},
+	]);
+	await f.session.prompt("Opt-in only.");
+	await f.session.waitForIdle();
 	assert.equal(f.advisor.state.callCount, 1);
 	assert.equal(f.menus, 1);
+	await f.plan(reply("An unsolicited unstructured migration plan."));
+	assert.match(f.notifications.at(-1) ?? "", /invalid plan draft/);
+	assert.equal(f.menus, 1);
+});
+
+await test("an opening brainstorm cannot submit a plan even if the provider emits a tool call", async (t) => {
+	const f = await setup(t);
+	await f.enable();
+	await f.session.prompt("/plan");
+	f.primary.setResponses([submit()]);
+	await f.session.prompt("Can we brainstorm options first?");
+	await f.session.waitForIdle();
+	assert.match(f.notifications.at(-1) ?? "", /Plan submission is unavailable/);
+	assert.equal(f.advisor.state.callCount, 0);
+	assert.equal(f.menus, 0);
 });
 
 await test("refining uses only the preceding clean plan and the refinement; no second checklist", async (t) => {
@@ -1915,7 +1957,10 @@ await test(
 		const { stdout, stderr } = await run("print");
 		assert.equal(stdout.trim().replace(/\r\n/g, "\n"), processFinalPlan);
 		const discussion = await run("print-discussion");
-		assert.equal(discussion.stdout.trim(), "Start with a keyword baseline.");
+		assert.equal(
+			discussion.stdout.trim(),
+			"Start with a keyword baseline. Which errors matter most?",
+		);
 		assert.equal(discussion.stderr.trim(), "");
 		assert.doesNotMatch(
 			stderr,

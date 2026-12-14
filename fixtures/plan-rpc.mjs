@@ -49,7 +49,9 @@ if (mode === "print-draft-fail") {
 	primary.setResponses([fauxAssistantMessage("PRIVATE_RPC_INVALID_DRAFT")]);
 } else if (mode === "print-discussion") {
 	primary.setResponses([
-		fauxAssistantMessage("Discussion: Start with a keyword baseline."),
+		fauxAssistantMessage(
+			"Start with a keyword baseline. Which errors matter most?",
+		),
 	]);
 } else {
 	primary.setResponses([

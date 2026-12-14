@@ -3,7 +3,7 @@
 Adapted from Pi 1.8.0’s [Plan Mode](https://github.com/earendil-works/pi/tree/800bd82733d8ef7bbface0d9dc687b9bb857af19/packages/coding-agent/examples/extensions/plan-mode) under the [MIT license](LICENSE). Loaded by default with `pi-peer-review`. See the [package README](../../README.md#plan-mode-and-plan-advisor) for configuration.
 
 - Run `/plan` (Ctrl+Alt+P or `--plan`) and describe what to plan. `/plan <goal>` supplies a separate goal. Plan Mode numbers the steps and uses their titles as progress labels.
-- If you ask to brainstorm or compare options first, Plan Mode can reply with a discussion without leaving Plan Mode, consulting the advisor, or offering to execute anything. Ask for a plan when you’re ready.
+- Start with an explicit request such as “Let’s brainstorm.” Plan Mode discusses options and asks focused questions without submitting a plan on that turn. Continue the discussion by answering normally. Once the planner has enough answers, it can submit a plan for approval; the advisor and Execute menu only apply to that plan. The discussion carries across session resume.
 - Automatic feedback is off by default. Use `/plan-advisor-settings` to select a model and turn the advisor On. Legacy settings keep their model but start Off.
 - **Execute**, **Stay**, and **Refine** operate on the clean plan. `/todos` shows progress. Standalone `<!-- [DONE:n] -->` comments (or legacy `[DONE:n]`) mark steps complete and update the checklist. Mode and progress follow the active branch.
 
