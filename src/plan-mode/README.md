@@ -19,7 +19,9 @@ The primary submits drafts and revisions as structured steps through `plan_submi
 
 An invalid-draft warning means Plan Mode did not accept the primary planner’s submission, not that the advisor rejected it. Plan Mode saves the failure reason as a `plan-failure` entry in Pi session history, without quoting the private reply or provider diagnostics. An invalid draft or an unsuccessful or cancelled review or revision never offers a plan for execution.
 
-For a reproducible invalid draft, run `/plan-debug on` in the local Pi terminal before retrying, then `/plan-debug` to inspect the rejected draft’s visible text. The preview may contain sensitive content; it is clipped, kept only in memory, and never sent to a model or saved to the transcript. It does not capture reasoning, tool calls or results, or advisor and revision replies. The preview is cleared on the next planning request, on a branch or session change, or with `/plan-debug off`.
+To diagnose **Not reported**, run `/plan-debug on` in the local Pi terminal before reproducing it. After the revised plan appears, choose **Stay** and run `/plan-debug`. The advisor diagnostics show whether the revision supplied a decisions array, how many entries were valid, and why suggestions were not reported. They contain only counts and fixed labels, not critique, plan text, or model-supplied values. Debugging does not retry or change the plan.
+
+The same command previews the visible text of a rejected draft. That text may contain sensitive content and is clipped. Neither preview captures reasoning, tool calls or results, or raw advisor and revision replies. Previews are kept in memory, never sent to a model or saved to the transcript, and cleared on the next planning request, a branch or session change, or with `/plan-debug off`.
 
 ## Tools and data
 

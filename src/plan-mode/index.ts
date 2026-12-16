@@ -51,9 +51,10 @@ import {
 import {
 	planningText,
 	rejectedDraftPreview,
-	showRejectedDraft,
+	showPlanDebug,
 	visibleText,
 	within,
+	type PlanDebugPreview,
 } from "./private-planner.ts";
 import {
 	askTool,
@@ -135,6 +136,7 @@ type Planning = {
 	bridgeId?: string;
 	callId?: string;
 	rejectedText?: string;
+	advisorDiagnostics?: string;
 	result?:
 		| {
 				plan: Plan;
@@ -210,8 +212,8 @@ export function installPlanMode(pi: ExtensionAPI) {
 	let pendingRefinement: string | undefined;
 	let resources: Resources | undefined;
 	let generation = 0;
-	let debugDrafts = false;
-	let lastRejectedDraft: string | undefined;
+	let debugEnabled = false;
+	let lastDebugPreview: PlanDebugPreview | undefined;
 	const provider = `${dispatchPrefix}-${randomUUID()}`;
 	type Selection = {
 		model: NonNullable<ExtensionContext["model"]>;
@@ -524,7 +526,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 				);
 				verifyEvidence(inspection);
 				flow.retriedProse = true;
-				if (debugDrafts && !revising)
+				if (debugEnabled && !revising)
 					flow.rejectedText = rejectedDraftPreview(response);
 				tools = [];
 				if (
@@ -542,7 +544,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 			}
 			const invalid = (reason: string) => {
 				// The failure entry and warning contain only local validation diagnostics.
-				if (debugDrafts && !revising)
+				if (debugEnabled && !revising)
 					flow.rejectedText =
 						rejectedDraftPreview(response) || flow.rejectedText;
 				const summary = revising
@@ -608,13 +610,15 @@ export function installPlanMode(pi: ExtensionAPI) {
 					);
 					if ("error" in parsed) return invalid(parsed.error);
 					if (revising) {
+						const report = withDecisions
+							? advisorDecisions(concerns, parsed.decisions, debugEnabled)
+							: undefined;
+						flow.advisorDiagnostics = report?.diagnostics;
 						flow.result = {
 							plan: parsed.plan,
 							status:
 								"Plan mode — revised after advisor feedback (not re-reviewed)",
-							advisorDecisions: withDecisions
-								? advisorDecisions(concerns, parsed.decisions)
-								: undefined,
+							advisorDecisions: report?.decisions,
 						};
 						return localResult(flow);
 					}
@@ -961,7 +965,8 @@ export function installPlanMode(pi: ExtensionAPI) {
 		},
 	});
 	pi.registerCommand("plan-debug", {
-		description: "Inspect the last rejected draft in memory (on | off)",
+		description:
+			"Inspect a rejected draft or advisor diagnostics in memory (on | off)",
 		handler: async (args, ctx) => {
 			if (ctx.mode !== "tui") {
 				ctx.ui.notify("Plan debug preview is local terminal only.", "warning");
@@ -971,26 +976,28 @@ export function installPlanMode(pi: ExtensionAPI) {
 			switch (action) {
 				case "on":
 				case "off":
-					debugDrafts = action === "on";
-					if (!debugDrafts) {
-						lastRejectedDraft = undefined;
-						if (planning) planning.rejectedText = undefined;
+					debugEnabled = action === "on";
+					if (!debugEnabled) {
+						lastDebugPreview = undefined;
+						if (planning) {
+							planning.rejectedText = undefined;
+							planning.advisorDiagnostics = undefined;
+						}
 					}
 					ctx.ui.notify(
-						debugDrafts
-							? "Plan debug enabled. Rejected draft text may contain sensitive content; it stays in memory."
+						debugEnabled
+							? "Plan debug enabled. Advisor diagnostics show only counts and validation outcomes. Rejected draft text may be sensitive and stays in memory."
 							: "Plan debug disabled; the preview was cleared.",
 						"info",
 					);
 					return;
 				case "":
-					if (lastRejectedDraft)
-						await showRejectedDraft(ctx, lastRejectedDraft);
+					if (lastDebugPreview) await showPlanDebug(ctx, lastDebugPreview);
 					else
 						ctx.ui.notify(
-							debugDrafts
-								? "No rejected draft text to preview."
-								: "Run /plan-debug on before reproducing a failure.",
+							debugEnabled
+								? "No rejected draft or advisor diagnostics to preview."
+								: "Run /plan-debug on before reproducing the issue.",
 							"info",
 						);
 					return;
@@ -1336,7 +1343,7 @@ export function installPlanMode(pi: ExtensionAPI) {
 		if (executionMode && ctx.hasUI && isAssistantMessage(message))
 			progressStream = new CompletionScanner();
 		if (!planModeEnabled || message.role !== "user") return;
-		lastRejectedDraft = undefined;
+		lastDebugPreview = undefined;
 		const text = userText(message).trim();
 		const refinement =
 			pendingRefinement === text
@@ -1503,11 +1510,21 @@ export function installPlanMode(pi: ExtensionAPI) {
 				result?.error ??
 				"Private planning could not start. No plan was published; check that the planning tool is active.";
 			pi.appendEntry(failureType, { reason });
-			if (debugDrafts && !event.aborted && !flow.turn.aborted)
-				lastRejectedDraft = flow.rejectedText;
+			if (
+				debugEnabled &&
+				flow.rejectedText &&
+				!event.aborted &&
+				!flow.turn.aborted
+			)
+				lastDebugPreview = { title: "Rejected draft", text: flow.rejectedText };
 			ctx.ui.notify(reason, "warning");
 			return;
 		}
+		if (debugEnabled && flow.advisorDiagnostics)
+			lastDebugPreview = {
+				title: "Plan Advisor diagnostics",
+				text: flow.advisorDiagnostics,
+			};
 		const { plan, status, advisorDecisions } = result;
 		const published = generation;
 		todoItems = plan.steps;
@@ -1549,8 +1566,8 @@ export function installPlanMode(pi: ExtensionAPI) {
 	function restoreState(ctx: ExtensionContext, forcePlan = false) {
 		clearPlanning();
 		ctx.ui.setStatus(clarificationStatus, undefined);
-		debugDrafts = false;
-		lastRejectedDraft = undefined;
+		debugEnabled = false;
+		lastDebugPreview = undefined;
 		previewDone.clear();
 		const entries = ctx.sessionManager.getBranch();
 		const index = entries.findLastIndex(
@@ -1590,8 +1607,8 @@ export function installPlanMode(pi: ExtensionAPI) {
 	});
 	pi.on("session_shutdown", async (_event, ctx) => {
 		clearPlanning();
-		debugDrafts = false;
-		lastRejectedDraft = undefined;
+		debugEnabled = false;
+		lastDebugPreview = undefined;
 		await teardownDispatch(ctx);
 	});
 	return async (ctx: ExtensionContext) => {

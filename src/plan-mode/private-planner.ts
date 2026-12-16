@@ -46,7 +46,12 @@ export function rejectedDraftPreview(message: AssistantMessage) {
 	return raw.length > limit ? `${text}\n[Preview clipped]` : text;
 }
 
-export async function showRejectedDraft(ctx: ExtensionContext, text: string) {
+export type PlanDebugPreview = { title: string; text: string };
+
+export async function showPlanDebug(
+	ctx: ExtensionContext,
+	{ title, text }: PlanDebugPreview,
+) {
 	// Don't use the extension editor: it can open an external editor via a temporary file.
 	await ctx.ui.custom<void>(
 		(tui, theme, _keys, done) => {
@@ -60,7 +65,7 @@ export async function showRejectedDraft(ctx: ExtensionContext, text: string) {
 					top = Math.min(top, Math.max(0, lines.length - size));
 					return [
 						truncateToWidth(
-							theme.fg("warning", "Rejected draft (session only)"),
+							theme.fg("warning", `${title} (session only)`),
 							width,
 						),
 						...lines.slice(top, top + size),

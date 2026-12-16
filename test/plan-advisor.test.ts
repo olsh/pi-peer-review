@@ -1590,6 +1590,108 @@ await test("plan debug only previews opt-in rejected draft text in local memory"
 	assert.equal(f.menus, 0);
 });
 
+await test("plan debug explains advisor recap validation without exposing revision data", async (t) => {
+	const f = await setup(t, "standalone", undefined, "tui");
+	await f.enable();
+	await f.session.prompt("/plan");
+	const advisor = () =>
+		f.advisor.setResponses([
+			approve(concern, "PRIVATE_SECOND_CONCERN", "PRIVATE_THIRD_CONCERN"),
+		]);
+	advisor();
+	await f.plan(submit(), revise());
+	await f.session.prompt("/plan-debug on");
+	await f.session.prompt("/plan-debug");
+	assert.equal(
+		f.previews.length,
+		0,
+		"Do not recover a report from before opt-in",
+	);
+
+	const cases = [
+		{
+			decisions: undefined,
+			expected: [
+				"Valid decisions: 0/3",
+				"decisions field: missing",
+				"Suggestion 3: No matching entry",
+			],
+		},
+		{
+			decisions: "PRIVATE_INVALID_DECISIONS",
+			expected: ["decisions field: not an array"],
+		},
+		{
+			decisions: [
+				accepted,
+				{ ...discarded, outcome: "PRIVATE_INVALID_OUTCOME" },
+				{ ...discarded, id: 3, reason: "risk" },
+				{ ...accepted, id: "PRIVATE_INVALID_ID" },
+				null,
+			],
+			expected: [
+				"Valid decisions: 1/3",
+				"decisions field: array with 5 entries",
+				"Entries that were not objects: 1",
+				"Entries with missing or invalid IDs: 1",
+				"Suggestion 1: Valid",
+				"Suggestion 2: Missing or invalid outcome",
+				"Suggestion 3: Missing or invalid reason code for this outcome",
+			],
+		},
+		{
+			decisions: [
+				accepted,
+				accepted,
+				{ ...discarded, suggestion: "PRIVATE_INVALID_CODE" },
+			],
+			expected: [
+				"Suggestion 1: Duplicate ID",
+				"Suggestion 2: Missing or invalid suggestion code",
+			],
+		},
+	];
+	for (const { decisions, expected } of cases) {
+		advisor();
+		const calls = f.primary.state.callCount;
+		await f.plan(submit(), revise(decisions));
+		assert.equal(
+			f.primary.state.callCount - calls,
+			2,
+			"Debug never retries the revision",
+		);
+		assert.equal(f.presentedPlans.at(-1), revised);
+		await f.session.prompt("/plan-debug");
+		const preview = f.previews.at(-1) ?? "";
+		assert.match(preview, /Plan Advisor diagnostics/);
+		for (const line of expected) assert.ok(preview.includes(line), preview);
+		assert.doesNotMatch(preview, /SECRET_CRITIQUE|PRIVATE_|Roll out gradually/);
+	}
+	assert.equal(f.previews.length, cases.length);
+	assert.doesNotMatch(
+		JSON.stringify([
+			f.notifications,
+			f.publicEvents,
+			f.session.sessionManager.getBranch(),
+		]),
+		/decisions field:|Duplicate ID|SECRET_CRITIQUE|PRIVATE_INVALID_/,
+	);
+
+	f.advisor.setResponses([approve()]);
+	await f.plan(submit());
+	await f.session.prompt("/plan-debug");
+	assert.equal(
+		f.previews.length,
+		cases.length,
+		"The next plan clears the report",
+	);
+	advisor();
+	await f.plan(submit(), revise());
+	await f.session.prompt("/plan-debug off");
+	await f.session.prompt("/plan-debug");
+	assert.equal(f.previews.length, cases.length, "Opting out clears the report");
+});
+
 await test(
 	"disabling plan debug clears rejected prose even during a pending retry",
 	{ timeout: 8_000 },
@@ -1623,7 +1725,7 @@ await test(
 		assert.equal(f.previews.length, 0);
 		assert.match(
 			f.notifications.at(-1) ?? "",
-			/No rejected draft text to preview/,
+			/No rejected draft or advisor diagnostics to preview/,
 		);
 	},
 );

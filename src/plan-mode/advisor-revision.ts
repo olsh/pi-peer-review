@@ -57,38 +57,82 @@ Suggestion codes: ${choices(suggestions)}.
 Accepted reason codes: ${choices(acceptedReasons)}.
 Discarded reason codes: ${choices(discardedReasons)}.`;
 
+type DecisionProblem =
+	| "Duplicate ID"
+	| "Missing or invalid outcome"
+	| "Missing or invalid suggestion code"
+	| "Missing or invalid reason code for this outcome";
+
 export function advisorDecisions(
 	concerns: readonly AdvisorConcern[],
 	value: unknown,
+	debug: boolean,
 ) {
-	const rows = new Map<number, AdvisorDecision | undefined>();
+	const rows = new Map<number, AdvisorDecision | DecisionProblem>();
 	const ids = new Set(concerns.map(({ id }) => id));
+	let malformed = 0;
+	let badId = 0;
 	if (Array.isArray(value)) {
 		for (const item of value as unknown[]) {
-			if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+			if (!item || typeof item !== "object" || Array.isArray(item)) {
+				malformed++;
+				continue;
+			}
 			const { id, outcome, suggestion, reason } = item as Record<
 				string,
 				unknown
 			>;
-			if (typeof id !== "number" || !ids.has(id)) continue;
-			if (rows.has(id)) {
-				rows.set(id, undefined);
+			if (typeof id !== "number" || !ids.has(id)) {
+				badId++;
 				continue;
 			}
-			rows.set(id, undefined);
-			if (
-				(outcome !== "accepted" && outcome !== "discarded") ||
-				typeof suggestion !== "string" ||
-				typeof reason !== "string"
-			)
+			if (rows.has(id)) {
+				rows.set(id, "Duplicate ID");
 				continue;
-			const category = suggestions.get(suggestion);
-			const why = (
-				outcome === "accepted" ? acceptedReasons : discardedReasons
-			).get(reason);
-			if (category && why)
-				rows.set(id, { outcome, suggestion: category, reason: why });
+			}
+			if (outcome !== "accepted" && outcome !== "discarded") {
+				rows.set(id, "Missing or invalid outcome");
+				continue;
+			}
+			const category =
+				typeof suggestion === "string"
+					? suggestions.get(suggestion)
+					: undefined;
+			if (!category) {
+				rows.set(id, "Missing or invalid suggestion code");
+				continue;
+			}
+			const reasons =
+				outcome === "accepted" ? acceptedReasons : discardedReasons;
+			const why = typeof reason === "string" ? reasons.get(reason) : undefined;
+			rows.set(
+				id,
+				why
+					? { outcome, suggestion: category, reason: why }
+					: "Missing or invalid reason code for this outcome",
+			);
 		}
 	}
-	return concerns.map(({ id }) => rows.get(id));
+	const results = concerns.map(({ id }) => rows.get(id));
+	const decisions = results.map((row) =>
+		typeof row === "object" ? row : undefined,
+	);
+	// Report the same validation that drives the recap, never model-supplied values.
+	const diagnostics = debug
+		? [
+				`Valid decisions: ${decisions.filter(Boolean).length}/${concerns.length}`,
+				value === undefined
+					? "decisions field: missing"
+					: Array.isArray(value)
+						? `decisions field: array with ${value.length} entries`
+						: "decisions field: not an array",
+				...(malformed ? [`Entries that were not objects: ${malformed}`] : []),
+				...(badId ? [`Entries with missing or invalid IDs: ${badId}`] : []),
+				...results.map(
+					(row, index) =>
+						`Suggestion ${index + 1}: ${typeof row === "object" ? "Valid" : (row ?? "No matching entry")}`,
+				),
+			].join("\n")
+		: undefined;
+	return { decisions, diagnostics };
 }
