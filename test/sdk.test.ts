@@ -24,6 +24,51 @@ import extension from "../src/extension.ts";
 import { git } from "../src/git.ts";
 import { save, defaults } from "../src/config.ts";
 import { message } from "../src/protocol.ts";
+
+await test("native Pi: package discovery loads peer review without Plan Mode", async (t) => {
+	const cwd = await mkdtemp(join(tmpdir(), "pi peer package "));
+	t.after(() => rm(cwd, { recursive: true, force: true }));
+	const agentDir = join(cwd, "agent");
+	const settingsManager = SettingsManager.inMemory({
+		packages: [fileURLToPath(new URL("../", import.meta.url))],
+	});
+	const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });
+	await loader.reload();
+	assert.deepEqual(loader.getExtensions().errors, []);
+
+	const primary = fauxProvider({
+		provider: "author",
+		models: [{ id: "test" }],
+	});
+	const modelRuntime = await ModelRuntime.create({ refreshOnCreate: false });
+	modelRuntime.registerNativeProvider(primary.provider);
+	const { session } = await createAgentSession({
+		cwd,
+		agentDir,
+		model: primary.getModel(),
+		modelRuntime,
+		resourceLoader: loader,
+		settingsManager,
+		sessionManager: SessionManager.inMemory(cwd),
+	});
+	try {
+		await session.bindExtensions({ mode: "tui" });
+		const runner = session.extensionRunner;
+		assert.ok(runner.getCommand("peer-review"));
+		assert.ok(runner.getCommand("peer-review-settings"));
+		assert.ok(runner.getCommand("peer-review-stop"));
+		assert.equal(runner.getCommand("plan"), undefined);
+		assert.equal(runner.getCommand("plan-advisor-settings"), undefined);
+		assert.equal(runner.getFlags().has("plan"), false);
+	} finally {
+		await session.extensionRunner.emit({
+			type: "session_shutdown",
+			reason: "quit",
+		});
+		session.dispose();
+	}
+});
+
 // Real Pi agent loop, extension runner, hooks, MCP connection, and primary shell. Only model responses are scripted.
 await test("native Pi: deferred push â†’ independent MCP review and discussion â†’ main session pushes", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "pi peer sdk ")),
@@ -236,6 +281,7 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 		retry: { enabled: false },
 	});
 	let settleTrace: string[] | undefined;
+	let externalPlanInvoked = false;
 	const loader = new DefaultResourceLoader({
 		cwd: work,
 		agentDir: home,
@@ -243,6 +289,14 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 		extensionFactories: [
 			extension,
 			createMcpExtension(),
+			(pi) => {
+				pi.registerCommand("plan", {
+					description: "Independent planning extension fixture",
+					async handler() {
+						externalPlanInvoked = true;
+					},
+				});
+			},
 			(pi) => {
 				pi.on("agent_before_settle", (e) => {
 					settleTrace?.push(
@@ -256,6 +310,9 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 		],
 	});
 	await loader.reload();
+	const sessionManager = SessionManager.inMemory(work);
+	// Resuming an old session must not couple review to an independent /plan.
+	sessionManager.appendCustomEntry("plan-mode", { enabled: true });
 	const { session } = await createAgentSession({
 		cwd: work,
 		agentDir: home,
@@ -263,7 +320,7 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 		modelRuntime,
 		resourceLoader: loader,
 		settingsManager,
-		sessionManager: SessionManager.inMemory(work),
+		sessionManager,
 	});
 	let panel: (Component & { dispose?(): void }) | undefined;
 	const renderPanel = () => panel?.render(85).join("\n") ?? "";
@@ -340,6 +397,8 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 			uiContext: ui as ExtensionUIContext,
 			mode: "tui",
 		});
+		await session.prompt("/plan");
+		assert.equal(externalPlanInvoked, true);
 		await session.prompt("PRIMARY_ONLY push committed work");
 		assert.equal(footerStatus, "PR (test ~$0.024): P1 1");
 		assert.match(

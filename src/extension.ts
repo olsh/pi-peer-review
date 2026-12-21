@@ -148,19 +148,6 @@ export default function extension(pi: ExtensionAPI) {
 			"Wait for the pending push check or attempt",
 		);
 		const intent = push?.intent;
-		const planState = ctx.sessionManager
-			.getBranch()
-			.findLast(
-				(entry) => entry.type === "custom" && entry.customType === "plan-mode",
-			);
-		check(
-			!(
-				pi.getCommands().some(({ name }) => name === "plan") &&
-				planState?.type === "custom" &&
-				(planState.data as { enabled?: boolean } | undefined)?.enabled === true
-			),
-			"Exit Plan Mode before starting peer review.",
-		);
 		transcript.reset(true);
 		ctx.ui.setStatus(statusKey, undefined);
 		const r: Run = {
