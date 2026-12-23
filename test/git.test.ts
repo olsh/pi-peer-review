@@ -569,6 +569,38 @@ await test("fork sync requires an exact configured upstream fast-forward", async
 		await expectReview(`unusable mapping: ${extra}`);
 		await g("config", "--fixed-value", "--unset-all", fetchKey, extra);
 	}
+	await g("push", "mainline", `${divergent}:refs/heads/staging`);
+	const shared = `+refs/heads/staging:${trustedRef}`;
+	await g("config", "--add", fetchKey, shared);
+	await g("fetch", "mainline", "staging");
+	assert.equal(await g("rev-parse", trustedRef), divergent);
+	await g("reset", "--hard", divergent);
+	await expectReview("another upstream branch can write the same tracking ref");
+	await g("config", "--fixed-value", "--unset-all", fetchKey, shared);
+	await g("fetch", "mainline");
+	await g("reset", "--hard", syncTip);
+
+	const captured = await pushTarget(work, args);
+	await g("switch", "-c", "elsewhere", divergent);
+	assert.equal(await g("rev-parse", "refs/heads/main"), syncTip);
+	await assert.rejects(
+		preparePush(captured),
+		/checked-out branch or tip changed/,
+	);
+	await g("switch", "main");
+
+	await g("config", "--local", key, `${dest} mainline refs/heads/build$$`);
+	await g("push", "mainline", "HEAD:refs/heads/build$");
+	await expectReview(
+		"a single dollar is not the configured double-dollar branch",
+	);
+	await g("push", "mainline", "HEAD:refs/heads/build$$");
+	assert.deepEqual(await prepare(), {
+		kind: "fork-sync",
+		upstream: { remote: "mainline", ref: "refs/heads/build$$" },
+	});
+	await g("config", "--local", key, rule);
+
 	const shallowPath = join(work, ".git", "shallow");
 	await writeFile(shallowPath, `${base}\n`);
 	await expectReview("shallow checkout cannot skip");

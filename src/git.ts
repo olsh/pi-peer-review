@@ -337,27 +337,34 @@ export const pushTargetKey = ({
 const config = (root: string, key: string, s?: AbortSignal) =>
 	localGit(root, ["config", "--get-all", key], s, true);
 
+function fetchSpecs(fetch: string) {
+	return fetch.split(/\r?\n/).map((spec) => {
+		const [source, local = ""] = spec.replace(/^[+^]/, "").split(":");
+		return { source, local, exclude: spec.startsWith("^") };
+	});
+}
+function mapRef(pattern: string, replacement: string, ref: string) {
+	const star = pattern.indexOf("*");
+	if (star === -1) return pattern === ref ? replacement : undefined;
+	const prefix = pattern.slice(0, star),
+		suffix = pattern.slice(star + 1);
+	if (
+		ref.length < prefix.length + suffix.length ||
+		!ref.startsWith(prefix) ||
+		!ref.endsWith(suffix)
+	)
+		return;
+	return replacement.replace("*", () =>
+		ref.slice(prefix.length, ref.length - suffix.length),
+	);
+}
 function trackingRefs(fetch: string, dest: string) {
 	const mapped = new Set<string>();
-	for (const spec of fetch.split(/\r?\n/)) {
-		const [pattern, local] = spec.replace(/^[+^]/, "").split(":");
-		const star = pattern.indexOf("*");
-		let capture = "";
-		if (star === -1) {
-			if (pattern !== dest) continue;
-		} else {
-			const prefix = pattern.slice(0, star),
-				suffix = pattern.slice(star + 1);
-			if (
-				dest.length < prefix.length + suffix.length ||
-				!dest.startsWith(prefix) ||
-				!dest.endsWith(suffix)
-			)
-				continue;
-			capture = dest.slice(prefix.length, dest.length - suffix.length);
-		}
-		if (spec.startsWith("^")) return [];
-		if (local) mapped.add(local.replace("*", capture));
+	for (const { source, local, exclude } of fetchSpecs(fetch)) {
+		const tracking = mapRef(source, local, dest);
+		if (tracking === undefined) continue;
+		if (exclude) return [];
+		if (tracking) mapped.add(tracking);
 	}
 	return [...mapped];
 }
@@ -598,7 +605,7 @@ async function exactRef(
 	inspectType = false,
 ) {
 	// Revision lookup can DWIM even a fully qualified but missing ref name.
-	const format = `%(refname) %(objectname)${inspectType ? " %(objecttype) %(symref)" : ""}`;
+	const format = `%(refname) %(objectname)${inspectType ? " %(objecttype) %(symref) %(HEAD)" : ""}`;
 	const rows = await localGit(
 		root,
 		["for-each-ref", `--format=${format}`, "--", ref],
@@ -607,8 +614,12 @@ async function exactRef(
 	const prefix = `${ref} `;
 	const row = rows.split("\n").find((row) => row.startsWith(prefix));
 	if (!row) return;
-	const [oid, type, symref] = row.slice(prefix.length).split(" ");
-	return { oid, directCommit: type === "commit" && !symref };
+	const [oid, type, symref, head] = row.slice(prefix.length).split(" ");
+	return {
+		oid,
+		directCommit: type === "commit" && !symref,
+		isHead: head === "*",
+	};
 }
 async function pushRefs(target: PushTarget, signal?: AbortSignal) {
 	const { root, remote, dest } = target;
@@ -633,9 +644,10 @@ async function pushRefs(target: PushTarget, signal?: AbortSignal) {
 		: "";
 	return { tip, old, tracking, fetch };
 }
+type PushRefs = Awaited<ReturnType<typeof pushRefs>>;
 async function scopeFromPushRefs(
 	target: PushTarget,
-	{ tip, old, fetch }: Awaited<ReturnType<typeof pushRefs>>,
+	{ tip, old, fetch }: PushRefs,
 	signal?: AbortSignal,
 ): Promise<Scope> {
 	const { root, remote } = target;
@@ -673,8 +685,8 @@ export async function pushScope(
 }
 
 async function forkSync(
-	{ root, source, remote, dest }: PushTarget,
-	{ tip, old, tracking }: Awaited<ReturnType<typeof pushRefs>>,
+	{ root, remote, dest }: PushTarget,
+	{ tip, old, tracking }: PushRefs,
 	signal?: AbortSignal,
 ) {
 	if (!tracking || !old || old === tip) return;
@@ -715,6 +727,12 @@ async function forkSync(
 	)
 		return;
 	await g(["check-ref-format", upstreamTracking]);
+	// An explicit fetch of another branch can also write this tracking ref.
+	for (const { source, local, exclude } of fetchSpecs(fetch)) {
+		if (!local || exclude) continue;
+		const mapped = mapRef(local, source, upstreamTracking);
+		if (mapped !== undefined && mapped !== ref) return;
+	}
 	if ((await g(["rev-parse", "--is-shallow-repository"])) !== "false") return;
 	// Local grafts can fabricate ancestry even with replacement objects disabled.
 	if (process.env.GIT_GRAFT_FILE !== undefined) return;
@@ -725,19 +743,12 @@ async function forkSync(
 		})
 	)
 		return;
-	const [head, fork, trusted] = await Promise.all(
-		[source, tracking, upstreamTracking].map((name) =>
+	const [fork, trusted] = await Promise.all(
+		[tracking, upstreamTracking].map((name) =>
 			exactRef(root, name, signal, true),
 		),
 	);
-	if (
-		!head?.directCommit ||
-		head.oid !== tip ||
-		!fork?.directCommit ||
-		fork.oid !== old ||
-		!trusted?.directCommit
-	)
-		return;
+	if (!fork?.directCommit || fork.oid !== old || !trusted?.directCommit) return;
 	const ancestor = async (a: string, b: string) =>
 		(await g(["merge-base", "--all", a, b], true)) === a;
 	if ((await ancestor(old, tip)) && (await ancestor(tip, trusted.oid)))
@@ -752,12 +763,18 @@ export async function preparePush(target: PushTarget, signal?: AbortSignal) {
 		return undefined;
 	});
 	signal?.throwIfAborted();
-	return sync
-		? { kind: "fork-sync" as const, upstream: sync }
-		: {
-				kind: "review" as const,
-				scope: await scopeFromPushRefs(target, refs, signal),
-			};
+	if (!sync)
+		return {
+			kind: "review" as const,
+			scope: await scopeFromPushRefs(target, refs, signal),
+		};
+	// A HEAD-based push must still name the branch and tip we verified.
+	const head = await exactRef(target.root, target.source, signal, true);
+	check(
+		head?.isHead && head.directCommit && head.oid === refs.tip,
+		"The checked-out branch or tip changed during fork-sync preflight. Check the intended source and retry.",
+	);
+	return { kind: "fork-sync" as const, upstream: sync };
 }
 const range = (base: string, tip: string) => (base ? `${base}..${tip}` : tip);
 
