@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { realpath, readFile } from "node:fs/promises";
+import { lstat, realpath, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -591,25 +591,29 @@ export async function resolvePushTarget(
 	await g(["check-ref-format", dest]);
 	return { root, source, remote, dest, endpoint, upstream: i.upstream };
 }
-export async function pushScope(
-	target: PushTarget,
+async function exactRef(
+	root: string,
+	ref: string,
 	signal?: AbortSignal,
-): Promise<Scope> {
+	inspectType = false,
+) {
+	// Revision lookup can DWIM even a fully qualified but missing ref name.
+	const format = `%(refname) %(objectname)${inspectType ? " %(objecttype) %(symref)" : ""}`;
+	const rows = await localGit(
+		root,
+		["for-each-ref", `--format=${format}`, "--", ref],
+		signal,
+	);
+	const prefix = `${ref} `;
+	const row = rows.split("\n").find((row) => row.startsWith(prefix));
+	if (!row) return;
+	const [oid, type, symref] = row.slice(prefix.length).split(" ");
+	return { oid, directCommit: type === "commit" && !symref };
+}
+async function pushRefs(target: PushTarget, signal?: AbortSignal) {
 	const { root, remote, dest } = target;
 	const g = (a: string[]) => localGit(root, a, signal);
 	const tip = await g(["rev-parse", "--verify", target.source]);
-	const exactCommit = async (ref: string) => {
-		// Revision lookup can DWIM even a fully qualified but missing ref name.
-		const rows = await g([
-			"for-each-ref",
-			"--format=%(refname) %(objectname)",
-			"--",
-			ref,
-		]);
-		const prefix = `${ref} `;
-		const match = rows.split("\n").find((row) => row.startsWith(prefix));
-		return match ? commit(root, match.slice(prefix.length), signal) : "";
-	};
 	// Use local tracking data for review scope. Git checks the live remote when the primary pushes.
 	const fetch = await config(root, `remote.${remote}.fetch`, signal);
 	const mappings = trackingRefs(fetch, dest);
@@ -627,6 +631,19 @@ export async function pushScope(
 				true,
 			)
 		: "";
+	return { tip, old, tracking, fetch };
+}
+async function scopeFromPushRefs(
+	target: PushTarget,
+	{ tip, old, fetch }: Awaited<ReturnType<typeof pushRefs>>,
+	signal?: AbortSignal,
+): Promise<Scope> {
+	const { root, remote } = target;
+	const g = (a: string[]) => localGit(root, a, signal);
+	const exactCommit = async (ref: string) => {
+		const match = await exactRef(root, ref, signal);
+		return match ? commit(root, match.oid, signal) : "";
+	};
 	// A new destination uses a review baseline, not an expected remote tip.
 	let baseline = old;
 	if (!baseline) {
@@ -647,6 +664,100 @@ export async function pushScope(
 		base: fork || (await emptyTree(root, signal)),
 		historyBase: old || fork,
 	};
+}
+export async function pushScope(
+	target: PushTarget,
+	signal?: AbortSignal,
+): Promise<Scope> {
+	return scopeFromPushRefs(target, await pushRefs(target, signal), signal);
+}
+
+async function forkSync(
+	{ root, source, remote, dest }: PushTarget,
+	{ tip, old, tracking }: Awaited<ReturnType<typeof pushRefs>>,
+	signal?: AbortSignal,
+) {
+	if (!tracking || !old || old === tip) return;
+	const g = (args: string[], absent = false) =>
+		localGit(root, args, signal, absent);
+	const values = await g(
+		[
+			"config",
+			"--local",
+			"--no-includes",
+			"--null",
+			"--get-all",
+			`remote.${remote}.peerReviewSyncUpstream`,
+		],
+		true,
+	);
+	// One NUL-terminated value, containing exactly three literal fields.
+	const rule = /^([^\s\0]+)[ \t]+([^\s\0]+)[ \t]+([^\s\0]+)\0$/.exec(values);
+	if (!rule) return;
+	const [, forkDest, upstream, ref] = rule;
+	if (
+		forkDest !== dest ||
+		upstream === remote ||
+		!ref.startsWith("refs/heads/")
+	)
+		return;
+	await g(["check-ref-format", ref]);
+	if (!(await g(["remote"])).split(/\r?\n/).includes(upstream)) return;
+	const fetch = await config(root, `remote.${upstream}.fetch`, signal);
+	const mappings = trackingRefs(fetch, ref);
+	if (mappings.length !== 1) return;
+	const [upstreamTracking] = mappings;
+	const namespace = `refs/remotes/${upstream}/`;
+	if (
+		!upstreamTracking.startsWith(namespace) ||
+		upstreamTracking === tracking ||
+		upstreamTracking === `${namespace}HEAD`
+	)
+		return;
+	await g(["check-ref-format", upstreamTracking]);
+	if ((await g(["rev-parse", "--is-shallow-repository"])) !== "false") return;
+	// Local grafts can fabricate ancestry even with replacement objects disabled.
+	if (process.env.GIT_GRAFT_FILE !== undefined) return;
+	const grafts = await g(["rev-parse", "--git-path", "info/grafts"]);
+	if (
+		await lstat(resolve(root, grafts)).catch((e: NodeJS.ErrnoException) => {
+			if (e.code !== "ENOENT") throw e;
+		})
+	)
+		return;
+	const [head, fork, trusted] = await Promise.all(
+		[source, tracking, upstreamTracking].map((name) =>
+			exactRef(root, name, signal, true),
+		),
+	);
+	if (
+		!head?.directCommit ||
+		head.oid !== tip ||
+		!fork?.directCommit ||
+		fork.oid !== old ||
+		!trusted?.directCommit
+	)
+		return;
+	const ancestor = async (a: string, b: string) =>
+		(await g(["merge-base", "--all", a, b], true)) === a;
+	if ((await ancestor(old, tip)) && (await ancestor(tip, trusted.oid)))
+		return { remote: upstream, ref };
+}
+
+export async function preparePush(target: PushTarget, signal?: AbortSignal) {
+	const refs = await pushRefs(target, signal);
+	const sync = await forkSync(target, refs, signal).catch(() => {
+		signal?.throwIfAborted();
+		// Failure to prove the exception is not an exception to review.
+		return undefined;
+	});
+	signal?.throwIfAborted();
+	return sync
+		? { kind: "fork-sync" as const, upstream: sync }
+		: {
+				kind: "review" as const,
+				scope: await scopeFromPushRefs(target, refs, signal),
+			};
 }
 const range = (base: string, tip: string) => (base ? `${base}..${tip}` : tip);
 

@@ -69,6 +69,150 @@ await test("native Pi: package discovery loads peer review without Plan Mode", a
 	}
 });
 
+await test("native Pi: a verified fork sync pushes without granting a review handoff", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "pi sdk fork sync "));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const work = join(dir, "work"),
+		home = join(dir, "agent"),
+		fork = join(dir, "fork.git"),
+		upstream = join(dir, "upstream.git");
+	process.env.PI_CODING_AGENT_DIR = home;
+	process.env.GIT_CONFIG_GLOBAL = join(dir, "empty");
+	process.env.GIT_CONFIG_NOSYSTEM = "1";
+	await git(dir, ["init", "-b", "main", work]);
+	await git(dir, ["init", "--bare", fork]);
+	await git(dir, ["init", "--bare", upstream]);
+	const g = (...args: string[]) => git(work, args);
+	const dest = "refs/heads/main";
+	const forkTip = () => git(fork, ["rev-parse", dest]);
+	const commit = async (text: string) => {
+		await writeFile(join(work, "value"), `${text}\n`);
+		await g("add", "value");
+		await g("commit", "-m", text);
+		return g("rev-parse", "HEAD");
+	};
+	await g("config", "user.name", "Fixture");
+	await g("config", "user.email", "fixture@example.invalid");
+	await g("remote", "add", "origin", fork);
+	await g("remote", "add", "upstream", upstream);
+	const base = await commit("fork base");
+	await g("push", "origin", `HEAD:${dest}`);
+	await commit("upstream first");
+	const syncTip = await commit("upstream second");
+	await g("push", "upstream", `HEAD:${dest}`);
+	await g("fetch", "upstream");
+	await g(
+		"config",
+		"--local",
+		"remote.origin.peerReviewSyncUpstream",
+		`${dest} upstream ${dest}`,
+	);
+
+	const primary = fauxProvider({
+		provider: "author",
+		models: [{ id: "test" }],
+	});
+	const peer = fauxProvider({ provider: "reviewer", models: [{ id: "test" }] });
+	const modelRuntime = await ModelRuntime.create({ refreshOnCreate: false });
+	modelRuntime.registerNativeProvider(primary.provider);
+	modelRuntime.registerNativeProvider(peer.provider);
+	await save(home, {
+		...defaults,
+		reviewer: { provider: "reviewer", model: "test", thinkingLevel: "off" },
+	});
+	const settingsManager = SettingsManager.inMemory({
+		retry: { enabled: false },
+	});
+	const loader = new DefaultResourceLoader({
+		cwd: work,
+		agentDir: home,
+		settingsManager,
+		extensionFactories: [extension],
+	});
+	await loader.reload();
+	const { session } = await createAgentSession({
+		cwd: work,
+		agentDir: home,
+		model: primary.getModel(),
+		modelRuntime,
+		resourceLoader: loader,
+		settingsManager,
+		sessionManager: SessionManager.inMemory(work),
+	});
+	const notifications: string[] = [];
+	const ui: Pick<ExtensionUIContext, "notify" | "setStatus"> = {
+		notify(text) {
+			notifications.push(text);
+		},
+		setStatus() {},
+	};
+	const push = reply(
+		tool("bash", { command: `git push origin HEAD:${dest}` }),
+		{ stopReason: "toolUse" },
+	);
+	let reviews = 0;
+	const verdict = () => {
+		reviews++;
+		return reply(
+			JSON.stringify({
+				findings: [],
+				overall_correctness: "patch is correct",
+				overall_explanation: "Verified the fixture.",
+				overall_confidence_score: 1,
+			}),
+		);
+	};
+	try {
+		await session.bindExtensions({
+			mode: "tui",
+			uiContext: ui as ExtensionUIContext,
+		});
+		assert.equal(await forkTip(), base);
+		peer.setResponses([verdict]);
+		primary.setResponses([push, reply("Fork synced.")]);
+		await session.prompt("Push the published upstream commits");
+		assert.equal(await forkTip(), syncTip);
+		assert.equal(reviews, 0);
+		assert.deepEqual(notifications, [
+			`Skipping automatic peer review for fork sync origin:${dest} from upstream:${dest}.`,
+		]);
+
+		const local = await commit("fork-only edit");
+		primary.setResponses([
+			push,
+			async (ctx) => {
+				assert.match(
+					JSON.stringify(ctx.messages.at(-1)),
+					/Push deferred for peer review/,
+				);
+				assert.equal(await forkTip(), syncTip);
+				return reply(tool("peer_review_exchange", { reply: {} }), {
+					stopReason: "toolUse",
+				});
+			},
+			async (ctx) => {
+				assert.match(JSON.stringify(ctx.messages.at(-1)), /REVIEW_COMPLETED/);
+				assert.equal(await forkTip(), syncTip);
+				return push;
+			},
+			reply("Reviewed and pushed."),
+		]);
+		await session.prompt("Review and push the local edit");
+		assert.equal(reviews, 1);
+		assert.equal(
+			await forkTip(),
+			local,
+			JSON.stringify(session.messages.at(-1)),
+		);
+	} finally {
+		await session.extensionRunner.emit({
+			type: "session_shutdown",
+			reason: "quit",
+		});
+		session.dispose();
+	}
+});
+
 // Real Pi agent loop, extension runner, hooks, MCP connection, and primary shell. Only model responses are scripted.
 await test("native Pi: deferred push → independent MCP review and discussion → main session pushes", async (t) => {
 	const dir = await mkdtemp(join(tmpdir(), "pi peer sdk ")),

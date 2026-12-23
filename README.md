@@ -60,6 +60,20 @@ The primary can call `peer_review` with an optional `base`. `peer_review_exchang
 4. The primary tries to disprove **every** finding before accepting. It records what it checked and what that establishes, challenges with counterevidence, and asks a specific question if a material premise is still unverified. A confirmed defect doesn't endorse a particular fix. The same reviewer addresses the evidence or question and confirms, withdraws or revises. A revision goes back to the author; it isn't silently accepted. Outstanding disagreement at the turn limit is a visible dispute.
 5. Once discussion ends, the main session fixes or explicitly discards each finding and applies or discards optional simplifications without debate. It confirms it is on the reviewed branch before editing, preserves any pre-existing local changes, and commits only isolated, authorized fixes without rewriting history. If changes overlap and cannot be isolated safely, it asks the operator. It then retries the original push if still requested. The extension hands off the target without checking the tip again or tracking dispositions. Git owns authentication, hooks, timeouts, and diagnostics.
 
+### Syncing a fork without reviewing upstream commits
+
+If `origin` is your fork and `upstream` is an existing, trusted remote, opt in for that destination branch in this clone:
+
+```sh
+git config --local remote.origin.peerReviewSyncUpstream "refs/heads/main upstream refs/heads/main"
+git fetch origin
+git fetch upstream
+```
+
+The value is the fork destination ref, upstream remote name, and upstream branch ref. Use one rule per fork remote. With automatic review enabled, a supported agent push to that exact destination skips review only if it advances the fork by fast-forward and the tip is already in the fetched upstream branch’s history. The extension uses local tracking refs and does not fetch or check the server itself; keep those refs current. The original push still runs normally, with Git’s usual hooks and remote checks.
+
+If the push includes any commit not in the configured upstream branch (including a local merge or cherry-pick), targets a different or new branch, or cannot be verified, the normal review behavior applies. Manual review is unchanged. Remove the opt-in with `git config --local --unset remote.origin.peerReviewSyncUpstream`.
+
 ### Scope, permission and enforcement boundaries
 
 - Supports a checked-out branch, a named remote and one branch refspec, with optional `-u`/`--set-upstream`. Supports ordinary `simple`, `upstream` and `current` modes subject to unambiguous tracking. For a new branch use an explicit remote and source/destination. Review compares HEAD to its common ancestor with the local destination tracking ref. If there is no cached destination commit, it uses the selected remote’s local `HEAD` or, if unavailable, the unique local ref mapped from `refs/heads/main` by the remote’s fetch refspecs. The patch and outgoing history start at that common ancestor; without one, review uses the empty tree and all of HEAD’s history. If shallow history hides pending commits, deepen the checkout. If there are multiple common ancestors, supply a base explicitly to `/peer-review`. This shows the pending changes on your branch even if the destination has advanced. A divergent branch is reviewable, but it cannot be pushed until it can fast-forward. Diff and history reads ignore the working tree and index. Older Git versions without committed attribute lookup use Git's normal binary detection.

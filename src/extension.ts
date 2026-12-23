@@ -13,8 +13,8 @@ import {
 	checkoutRoot,
 	hasGhRepoCreatePush,
 	intercept,
+	preparePush,
 	PushOutsideReview,
-	pushScope,
 	pushTargetKey,
 	resolvePushTarget,
 	scope,
@@ -56,7 +56,7 @@ export default function extension(pi: ExtensionAPI) {
 	let run: Run | undefined,
 		preflight: AbortController | undefined,
 		resources: Resources | undefined,
-		pushAttempt: { id: string; target: string } | undefined;
+		pushAttempt: { id: string; target?: string } | undefined;
 	const failedCheckouts = new Set<string>();
 	const discussedTargets = new Map<string, string>();
 	const transcript = new Transcript();
@@ -327,7 +327,8 @@ export default function extension(pi: ExtensionAPI) {
 	});
 	pi.on("tool_execution_end", (e) => {
 		if (!pushAttempt || e.toolCallId !== pushAttempt.id) return;
-		if (!e.isError) discussedTargets.delete(pushAttempt.target);
+		if (!e.isError && pushAttempt.target)
+			discussedTargets.delete(pushAttempt.target);
 		pushAttempt = undefined;
 	});
 	pi.on("tool_call", async (e, ctx) => {
@@ -399,10 +400,18 @@ export default function extension(pi: ExtensionAPI) {
 				pushAttempt = { id: e.toolCallId, target: key };
 				return;
 			}
-			const outgoing = await pushScope(target, signal);
+			const outgoing = await preparePush(target, signal);
 			signal.throwIfAborted();
+			if (outgoing.kind === "fork-sync") {
+				ctx.ui.notify(
+					`Skipping automatic peer review for fork sync ${target.remote}:${target.dest} from ${outgoing.upstream.remote}:${outgoing.upstream.ref}.`,
+					"info",
+				);
+				pushAttempt = { id: e.toolCallId };
+				return;
+			}
 			preflight = undefined;
-			const next = await start(ctx, { intent, scope: outgoing });
+			const next = await start(ctx, { intent, scope: outgoing.scope });
 			return { block: true, reason: `Push deferred for peer review. ${next}` };
 		} catch (e) {
 			if (signal.aborted) {

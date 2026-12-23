@@ -16,6 +16,7 @@ import {
 	changedFiles,
 	committedBlobId,
 	fileDiff,
+	preparePush,
 	PushOutsideReview,
 	pushTarget,
 	pushTargetKey,
@@ -469,6 +470,127 @@ await test("new branch review uses the fork and keeps the cached destination sep
 	const shadowed = await scope(work, newBranch("custom"));
 	assert.equal(shadowed.historyBase, "");
 	assert.match(await diff(shadowed), /\+topic-second/);
+});
+
+await test("fork sync requires an exact configured upstream fast-forward", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "pi fork sync "));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	process.env.GIT_CONFIG_GLOBAL = join(dir, "global");
+	process.env.GIT_CONFIG_NOSYSTEM = "1";
+	const work = join(dir, "work"),
+		fork = join(dir, "fork.git"),
+		mainline = join(dir, "mainline.git");
+	await git(dir, ["init", "-b", "main", work]);
+	await git(dir, ["init", "--bare", fork]);
+	await git(dir, ["init", "--bare", mainline]);
+	const g = (...args: string[]) => git(work, args);
+	await g("config", "user.name", "Fixture");
+	await g("config", "user.email", "fixture@example.invalid");
+	await g("remote", "add", "origin", fork);
+	await g("remote", "add", "mainline", mainline);
+	const tip = () => g("rev-parse", "HEAD");
+	await g("commit", "--allow-empty", "-m", "fork base");
+	const base = await tip();
+	const dest = "refs/heads/main",
+		trustedRef = "refs/remotes/mainline/trunk",
+		forkRef = "refs/remotes/origin/main";
+	await g("push", "origin", `HEAD:${dest}`);
+	for (let i = 1; i <= 8; i++)
+		await g("commit", "--allow-empty", "-m", `mainline change ${i}`);
+	const upstreamTip = await tip();
+	await g("push", "mainline", "HEAD:refs/heads/trunk");
+	await g("fetch", "mainline");
+	await g("reset", "--hard", "HEAD^");
+	const syncTip = await tip();
+	const args = { ...intent, dst: dest };
+	const prepare = async (dst = dest) =>
+		preparePush(await pushTarget(work, { ...args, dst }));
+	const sync = {
+		kind: "fork-sync",
+		upstream: { remote: "mainline", ref: "refs/heads/trunk" },
+	};
+	const key = "remote.origin.peerReviewSyncUpstream";
+	const rule = `${dest} mainline refs/heads/trunk`;
+	const expectReview = async (why: string, dst = dest) => {
+		assert.equal((await prepare(dst)).kind, "review", why);
+	};
+
+	await expectReview("no rule");
+	await g("config", "--global", key, rule);
+	await expectReview("global setting is not explicit local opt-in");
+	await g("config", "--local", key, `${rule} extra`);
+	await expectReview("malformed rule");
+	await g("config", "--local", key, rule);
+	await g("config", "--local", "--add", key, rule);
+	await expectReview("duplicate values");
+	await g("config", "--local", "--replace-all", key, rule);
+	assert.deepEqual(
+		await prepare(),
+		sync,
+		"a source tip behind upstream can be synced",
+	);
+	await g("reset", "--hard", upstreamTip);
+	assert.deepEqual(
+		await prepare(),
+		sync,
+		"the exact upstream tip can be synced",
+	);
+	await g("reset", "--hard", syncTip);
+	await expectReview("other destinations are not opted in", "refs/heads/other");
+	await g("update-ref", "-d", forkRef);
+	await expectReview("new destination with no exact cached fork ref");
+	const divergent = await g(
+		"commit-tree",
+		"HEAD^{tree}",
+		"-p",
+		base,
+		"-m",
+		"fork-only divergence",
+	);
+	await g("update-ref", forkRef, divergent);
+	await expectReview("diverged fork destination");
+	await g("update-ref", forkRef, base);
+
+	await g("update-ref", trustedRef, base);
+	await expectReview("stale tracking ref does not contain the sync tip");
+	await g("update-ref", "-d", trustedRef);
+	await g("update-ref", `refs/tags/${trustedRef}`, upstreamTip);
+	await expectReview("missing tracking ref cannot be replaced by a DWIM tag");
+	await g("symbolic-ref", trustedRef, "refs/heads/main");
+	await expectReview("a symbolic upstream ref is not tracking evidence");
+	await g("symbolic-ref", "--delete", trustedRef);
+	await g("fetch", "mainline");
+	const fetchKey = "remote.mainline.fetch";
+	for (const extra of [
+		"^refs/heads/trunk",
+		"+refs/heads/trunk:refs/remotes/mainline/other",
+	]) {
+		await g("config", "--add", fetchKey, extra);
+		await expectReview(`unusable mapping: ${extra}`);
+		await g("config", "--fixed-value", "--unset-all", fetchKey, extra);
+	}
+	const shallowPath = join(work, ".git", "shallow");
+	await writeFile(shallowPath, `${base}\n`);
+	await expectReview("shallow checkout cannot skip");
+	await rm(shallowPath);
+
+	await g("commit", "--allow-empty", "-m", "fork-only change");
+	const mixed = await prepare();
+	assert.deepEqual(mixed, { kind: "review", scope: await scope(work, args) });
+	if (mixed.kind === "review")
+		assert.match(await changesets(mixed.scope, 0), /fork-only change/);
+	await g("reset", "--hard", syncTip);
+	assert.deepEqual(await prepare(), sync);
+	assert.equal(
+		await git(fork, ["rev-parse", dest]),
+		base,
+		"classification did not push",
+	);
+	await g("push", "origin", `HEAD:${dest}`);
+	assert.equal(await git(fork, ["rev-parse", dest]), syncTip);
+	await expectReview("no-op is not a sync advance");
+	await g("commit", "--allow-empty", "-m", "new work after sync");
+	await expectReview("local-only change after the fork caught up");
 });
 
 await test("local Git reads do not fetch missing promised blobs even without the lazy-fetch flag", async (t) => {
