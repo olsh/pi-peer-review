@@ -721,11 +721,17 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 		await g("fetch", "origin");
 		await g("config", "push.pushOption", "ci.skip");
 		const releasePush = call("bash", {
-			command: "git push origin HEAD:refs/heads/release",
+			command: "git push --porcelain origin HEAD:refs/heads/release",
 		});
 		primary.setResponses([
 			releasePush,
-			exchange({}),
+			(ctx) => {
+				assert.match(
+					JSON.stringify(ctx.messages.at(-1)),
+					/Push deferred for peer review/,
+				);
+				return exchange({});
+			},
 			async (ctx) => {
 				assert.match(JSON.stringify(ctx), /may run the original git push/);
 				assert.equal(
@@ -746,7 +752,15 @@ await test("native Pi: deferred push â†’ independent MCP review and discussion â
 				await g("config", "--unset", "push.pushOption");
 				return releasePush;
 			},
-			reply("Push retried without another review."),
+			(ctx) => {
+				assert.match(
+					JSON.stringify(ctx.messages.at(-1)),
+					/:refs\/heads\/release\\t/,
+				);
+				return reply(
+					"Push retried without another review, with porcelain output.",
+				);
+			},
 		]);
 		let reviewedWithoutPushPlan = false;
 		peer.setResponses([

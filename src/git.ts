@@ -88,7 +88,10 @@ export function intercept(
 	}
 	const args: string[] = tail.match(/[\w./:-]+/g) ?? [];
 	const upstream = args.includes("-u") || args.includes("--set-upstream");
-	const pos = args.filter((a) => a !== "-u" && a !== "--set-upstream");
+	// --porcelain changes only Git's output; the original retry keeps the flag.
+	const pos = args.filter(
+		(a) => a !== "-u" && a !== "--set-upstream" && a !== "--porcelain",
+	);
 	if (pos.length > 2 || (pos[0] && !simple.test(pos[0]))) return "unsupported";
 	const refs = pos[1]?.split(":");
 	if (refs && (refs.length > 2 || refs.some((s) => !simple.test(s))))

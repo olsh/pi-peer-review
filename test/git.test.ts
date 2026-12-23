@@ -895,6 +895,36 @@ await test("shell interpretation is restricted to a standalone supported refspec
 	});
 });
 
+await test("standalone porcelain pushes have the same review scope as plain pushes", () => {
+	for (const shell of ["bash", "powershell"] as const) {
+		const plain = intercept("git push -u origin HEAD:refs/heads/topic", shell);
+		for (const command of [
+			"git push --porcelain -u origin HEAD:refs/heads/topic",
+			"git push -u origin '--porcelain' HEAD:refs/heads/topic",
+			'git push -u origin HEAD:refs/heads/topic "--porcelain"',
+		])
+			assert.deepEqual(intercept(command, shell), plain, command);
+		assert.deepEqual(
+			intercept("git push --porcelain", shell),
+			intercept("git push", shell),
+		);
+		for (const command of [
+			"git push --porcelain --dry-run origin HEAD:topic",
+			"git push --porcelain --tags origin",
+			"git push --porcelain origin HEAD:topic HEAD:other",
+			"git push --porcelain origin HEAD:topic && echo done",
+		])
+			assert.equal(intercept(command, shell), "unsupported", command);
+		assert.equal(
+			blockedPushKind(
+				"git push --porcelain origin HEAD:topic && echo done",
+				shell,
+			),
+			"compound",
+		);
+	}
+});
+
 await test("direct compound pushes are distinguished from literal text and standalone pushes", () => {
 	for (const command of [
 		"set -e\ngit fetch origin\ngit add .\ngit commit -m 'change'\ngit push origin main",
