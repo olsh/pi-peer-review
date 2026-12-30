@@ -796,6 +796,57 @@ await test("file patches exclude descendants but retain overlapping rename endpo
 	assert.doesNotMatch(renamePatch, /sibling/);
 });
 
+await test("file patches retain gitlinks and exclude descendants with literal glob characters", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "pi gitlink patch "));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const work = join(dir, "work");
+	const linked = join(dir, "linked");
+	await git(dir, ["init", "-b", "main", work]);
+	const g = (...args: string[]) => git(work, args);
+	await g("config", "user.name", "Fixture");
+	await g("config", "user.email", "fixture@example.invalid");
+	const oidLength = (await g("hash-object", ".git/HEAD")).length;
+	const before = "1".repeat(oidLength);
+	const after = "2".repeat(oidLength);
+	const changed = "modules/skill [v1]";
+	const removed = "modules/legacy [v1]";
+	await g(
+		"update-index",
+		"--add",
+		"--cacheinfo",
+		`160000,${before},${changed}`,
+	);
+	await g(
+		"update-index",
+		"--add",
+		"--cacheinfo",
+		`160000,${before},${removed}`,
+	);
+	await g("commit", "-m", "base gitlinks");
+	const base = await g("rev-parse", "HEAD");
+	await g("update-index", "--cacheinfo", `160000,${after},${changed}`);
+	await g("update-index", "--force-remove", "--", removed);
+	await mkdir(join(work, removed), { recursive: true });
+	await writeFile(join(work, removed, "child.txt"), "replacement child\n");
+	await g("add", "--", `${removed}/child.txt`);
+	await g("commit", "-m", "update and replace gitlinks");
+	await g("worktree", "add", "-b", "review-linked", linked, "HEAD");
+
+	const s = await scope(linked, undefined, undefined, base);
+	const files = await changedFiles(s);
+	const modified = files.find((f) => f.path === changed);
+	const deleted = files.find((f) => f.path === removed);
+	assert.ok(modified && deleted);
+	assert.equal(modified.status, "M");
+	assert.equal(deleted.status, "D");
+	const updatedPatch = await fileDiff(s, modified);
+	assert.ok(updatedPatch.includes(`-Subproject commit ${before}`));
+	assert.ok(updatedPatch.includes(`+Subproject commit ${after}`));
+	const deletedPatch = await fileDiff(s, deleted);
+	assert.ok(deletedPatch.includes(`-Subproject commit ${before}`));
+	assert.doesNotMatch(deletedPatch, /child\.txt|replacement child/);
+});
+
 await test("quoted change selectors distinguish non-UTF-8 Git names from replacement characters", async (t) => {
 	const work = await mkdtemp(join(tmpdir(), "pi raw git path "));
 	t.after(() => rm(work, { recursive: true, force: true }));

@@ -926,7 +926,9 @@ export async function fileDiff(
 			signal,
 			paths.flatMap((path) => [
 				`:(top,literal)${path}`,
-				`:(top,exclude,literal)${path}/`,
+				// Git also matches a trailing-slash literal against the gitlink
+				// itself. Exclude only entries below the path, not the gitlink.
+				`:(top,exclude,glob)${path.replace(/[\\*?[\]]/g, "\\$&")}/**`,
 			]),
 		);
 	}
